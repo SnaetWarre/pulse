@@ -252,14 +252,9 @@ pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fail
     let i = idx ?? 0
     let es = db.map.values_view_mut()
     if es[i].kind != .Hash { fail WrongType {} }
-    if es[i].hash[0].index_of_slice_opt(field) is .Some(j) {
-        let hv = es[i].hash[0].values_view_mut()
-        hv[j].clear()
-        hv[j].push_bytes(v)
-        return false
-    }
-    es[i].hash[0].insert(copy_bytes(field), copy_bytes(v))
-    true
+    let before = es[i].hash[0].len()
+    let _ = es[i].hash[0].put(copy_bytes(field), copy_bytes(v))
+    before != es[i].hash[0].len()
 }
 
 pub fn Db.hget(mut db: Db, k: [u8], field: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
