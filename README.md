@@ -96,6 +96,7 @@ Not measured yet. This section will hold `redis-benchmark` results for Pulse and
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
 - Inline requests, the kind you type into `nc`, can't contain quotes.
 - Pulse reads only its own append-only files, not Redis's.
+- A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 7.0.15 did the same in our test.
 
 ## Development
 
@@ -106,13 +107,13 @@ python3 tests/integration.py --pulse ./pulse
 
 The integration tests need Python 3, `redis-server` and `redis-cli`. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts with `--aof`, and shutdown. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone.
 
-The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.20/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client and the kernel can send, read, half-close, reset and fill buffers. In all 63,754 states:
+The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.20/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client and the kernel can send, read, half-close, reset and fill buffers. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
 
 - replies are correct, in order, and never sent before their change is logged
-- the server never loops without progress, and never drops replies it owes to a client that is still there
+- the server never loops without progress, and never closes on a client that is still owed replies
 - if the client keeps reading, it gets every reply it is owed, and a finished connection is closed
 
-This is a proof for small sizes only: one client that sends four `INCR`s, with or without a `QUIT` or a malformed line after them, and buffers of a few bytes. It does not cover several clients at once, commands with binary values, the `--aof` file itself, or the real kernel. The other tests cover those by example.
+This is a proof for small cases only: one client that sends four inline `INCR` commands, with or without a `QUIT` or a malformed line after them, and buffers of a few bytes. It does not cover several clients at once, the RESP arrays that client libraries send, the `--aof` file itself, or the real kernel, including the `QUIT` case under [Known limitations](#known-limitations). The other tests cover arrays, many clients and the file by example.
 
 | Path | Contents |
 |---|---|

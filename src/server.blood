@@ -289,6 +289,11 @@ priv fn handle_client(
     if failed {
         return false
     }
+    // kqueue can report a read and a write in one batch. Replies made by the first must not go out
+    // before the AOF has their changes, so the second waits for the next batch.
+    if c.queued {
+        return true
+    }
     if c.paused {
         // Keep reading, or a client that sends its whole pipeline before it reads would never finish.
         if readable && wants_read(c, lim) {
@@ -316,10 +321,6 @@ priv fn handle_client(
                 if c.closing && unsent(c) == 0 {
                     return false
                 }
-                if c.paused {
-                    c.write_wanted = true
-                    return sync_interest(mut poll, mut c, lim)
-                }
                 if unsent(c) > 0 {
                     queue_send(mut send_list, mut c)
                 }
@@ -333,10 +334,6 @@ priv fn handle_client(
                 process(mut c, mut db, now, lim)
                 if c.closing && unsent(c) == 0 {
                     return false
-                }
-                if c.paused {
-                    c.write_wanted = true
-                    return sync_interest(mut poll, mut c, lim)
                 }
                 if unsent(c) > 0 {
                     queue_send(mut send_list, mut c)

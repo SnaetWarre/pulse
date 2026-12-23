@@ -51,7 +51,8 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - A layer with state keeps it in a `Shared<Mutex<..>>` field with a `defer` to release it. See `FakeKernel`.
 - Limits are in `Limits`, not constants, so the model can use tiny ones. Keep the state small: offsets into a fixed stream, not bytes.
 - Add an action that does nothing (`Idle`). Without it a stuck connection looks like the end of a run, not a hang.
-- **A model that passes proves nothing until it has failed.** Plant bugs and check that each is caught. With `run: 8` the model never paused twice on one connection, so it missed a planted bug that dropped commands after a half-close. `run: 7` catches it.
+- **A model that passes proves nothing until it has failed.** Plant bugs and check that each is caught. With `run: 8` the model never paused twice on one connection, so it missed a planted bug that dropped commands after a half-close. `run: 7` catches it, but then no turn runs two commands, so a second test uses larger sizes.
+- kqueue can report a read and a write for one socket in a single batch, where epoll merges them. The model found that Pulse could then send replies before logging them. `handle_client` now leaves a client alone until the next batch once it has replies queued.
 - `blood lint` also prints advice about the `verify` package's own source. Ignore findings that name `.blood/pkgs` or `verify.`.
 
 ## Compiler limits and workarounds
