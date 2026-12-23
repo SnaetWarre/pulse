@@ -206,6 +206,12 @@ pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
     slow_next(mut p, buf)
 }
 
+/// Parses the request at `pos` if it is a whole array of at most nine arguments. A quick look for
+/// `Db.warm`, which may skip anything else.
+pub fn Parser.whole(mut p: Parser, buf: [u8]) -> bool {
+    p.pos < buf.len() && buf[p.pos] == 42u8 && fast_multibulk(mut p, buf) is .Done
+}
+
 @cold
 priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
     loop {

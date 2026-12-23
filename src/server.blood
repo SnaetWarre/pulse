@@ -390,7 +390,10 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
 
 priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64, lim: Limits) {
     let from = c.parser.start
+    let warmed: u64 = 1
     while !c.closing {
+        if warmed == 0 { warmed = db.warm(c.inbox.view_of(), c.parser.start) }
+        if warmed > 0 { warmed -= 1 }
         match c.parser.next(c.inbox.view_of()) {
             .Need => break,
             .Ready => {
