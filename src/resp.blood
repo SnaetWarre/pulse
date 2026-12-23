@@ -130,8 +130,72 @@ priv fn expected_dollar(got: u8) -> str {
     b.to_str() ?? "Protocol error: expected '$', got '?'"
 }
 
+@derive(Copy)
+priv enum Fast {
+    Done
+    Miss
+}
+
+/// One pass over a complete multibulk request with one-digit counts and up to two-digit lengths.
+/// Anything else, including a request split across reads, falls back to the general parser for
+/// the exact reply.
+@inline
+priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
+    let n: u64 = buf.len()
+    let start: u64 = p.pos
+    if n - start < 4u64 { return .Miss }
+    let c1 = buf[start + 1u64]
+    if c1 < 49u8 || c1 > 57u8 { return .Miss }
+    if buf[start + 2u64] != 13u8 || buf[start + 3u64] != 10u8 { return .Miss }
+    let argc: u64 = (c1 - 48u8).to_u64()
+    let i: u64 = start + 4u64
+    let k: u64 = 0u64
+    while k < argc {
+        if n - i < 5u64 || buf[i] != 36u8 { return .Miss }
+        let d0 = buf[i + 1u64]
+        if d0 < 48u8 || d0 > 57u8 { return .Miss }
+        let d1 = buf[i + 2u64]
+        let len: u64 = 0u64
+        let data_start: u64 = 0u64
+        if d1 == 13u8 {
+            if buf[i + 3u64] != 10u8 { return .Miss }
+            len = (d0 - 48u8).to_u64()
+            data_start = i + 4u64
+        } else {
+            if d1 < 48u8 || d1 > 57u8 || d0 == 48u8 { return .Miss }
+            if buf[i + 3u64] != 13u8 || buf[i + 4u64] != 10u8 { return .Miss }
+            len = (d0 - 48u8).to_u64() * 10u64 + (d1 - 48u8).to_u64()
+            data_start = i + 5u64
+        }
+        if n - data_start < len + 2u64 { return .Miss }
+        let data_end: u64 = data_start + len
+        if buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 { return .Miss }
+        p.args.push(std.bytes.Span {
+            off: (data_start - p.start).to_u32(),
+            len: len.to_u32(),
+        })
+        i = data_end + 2u64
+        k += 1u64
+    }
+    if i - p.start > p.max { return .Miss }
+    p.pos = i
+    .Done
+}
+
 /// Parses on from `pos`. Empty requests (`*0`, `*-1`, a blank line) are skipped, as Redis does.
 pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
+    if p.left == 0u64 && p.args.len() == 0u64 && p.bulk is .None {
+        let pos = p.pos
+        if pos < buf.len() && buf[pos] == 42u8 {
+            if fast_multibulk(mut p, buf) is .Done { return .Ready }
+            p.args.clear()
+        }
+    }
+    slow_next(mut p, buf)
+}
+
+@cold
+priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
     loop {
         if p.left > 0u64 {
             if p.bulk is .Some(len) {
