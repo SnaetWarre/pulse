@@ -16,6 +16,7 @@ if [[ ! -x "$PULSE_BIN" ]]; then
   exit 1
 fi
 
+# Requests per run with -P 16. Runs with -P 1 send a fifth as many.
 N="${N:-1000000}"
 RUNS="${RUNS:-3}"
 if ! [[ "$N" =~ ^[1-9][0-9]*$ ]]; then
@@ -188,8 +189,19 @@ run_bench() {
   fi
   local port="$SERVER_PORT"
   local csv="$dir/bench.csv"
+  local n="$N"
+  if [[ "$pipe" == 1 ]]; then n=$(( (N + 4) / 5 )); fi
+  local fill=()
+  # A fresh server is empty, so give GET keys to hit (over 99% of the 100,000) and the pops items to take.
+  case "$cmd" in
+    get) fill=(-n 500000 -r 100000 SET key:__rand_int__ "$(printf 'x%.0s' {1..64})") ;;
+    lpop|rpop) fill=(-n "$n" -d 64 -t lpush) ;;
+  esac
+  if (( ${#fill[@]} )); then
+    taskset -c "$CLIENT_CPU" redis-benchmark -h 127.0.0.1 -p "$port" -c 50 -P 16 -q "${fill[@]}" >/dev/null 2>"$dir/bench.err"
+  fi
   taskset -c "$CLIENT_CPU" redis-benchmark \
-    -h 127.0.0.1 -p "$port" -n "$N" -c 50 -d 64 -r 100000 \
+    -h 127.0.0.1 -p "$port" -n "$n" -c 50 -d 64 -r 100000 \
     -P "$pipe" -t "$cmd" --csv >"$csv" 2>"$dir/bench.err"
   stop_server
   local rps p99 parsed
@@ -235,7 +247,8 @@ echo "- redis-benchmark: $BENCH_VERSION"
 echo "- CPU: $CPU_MODEL"
 echo "- Kernel: $KERNEL"
 echo "- CPUs: server pinned to $SERVER_CPU, client pinned to $CLIENT_CPU"
-echo "- Settings: N=$N, c=50, d=64, r=100000, runs=$RUNS (median reported)"
+echo "- Settings: N=$N with -P 16 and N/5 with -P 1, c=50, d=64, r=100000, runs=$RUNS (median reported)"
+echo "- Before GET, 500,000 random SETs fill the keys. Before LPOP and RPOP, LPUSH adds one item per pop."
 echo "- Persistence: off and AOF everysec"
 echo
 echo "Command lines:"
@@ -245,7 +258,7 @@ echo "taskset -c $SERVER_CPU $PULSE_BIN --host 127.0.0.1 --port <port>"
 echo "taskset -c $SERVER_CPU $PULSE_BIN --host 127.0.0.1 --port <port> --aof <dir>/appendonly.aof"
 echo "taskset -c $SERVER_CPU redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly no"
 echo "taskset -c $SERVER_CPU redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly yes --appendfsync everysec"
-echo "taskset -c $CLIENT_CPU redis-benchmark -h 127.0.0.1 -p <port> -n $N -c 50 -d 64 -r 100000 -P <1|16> -t <command> --csv"
+echo "taskset -c $CLIENT_CPU redis-benchmark -h 127.0.0.1 -p <port> -n <N> -c 50 -d 64 -r 100000 -P <1|16> -t <command> --csv"
 echo '```'
 echo
 python3 - "$RESULTS" "$RUNS" <<'PY'
