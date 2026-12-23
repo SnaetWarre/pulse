@@ -41,6 +41,13 @@ pub struct NotInteger {}
 @derive(Copy)
 pub struct WouldOverflow {}
 
+/// One exact-size copy; `[u8].to_vec()` pushes byte by byte.
+priv fn copy_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    out.push_bytes(s)
+    out
+}
+
 pub fn Db.new(key: std.crypto.SipKey) -> Db {
     Db { key, map: std.SecureMap.with_key(key), journal: std.bytes.Bytes.new() }
 }
@@ -98,7 +105,7 @@ pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool {
 /// Sets `k` to the string `v` whatever it held, expiring at `expire_ms` (0 for never).
 pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     let .Some(i) = db.map.index_of_slice_opt(k) else {
-        db.map.insert(k.to_vec(), Entry { kind: .Str, expire_ms, text: v.to_vec() })
+        db.map.insert(copy_bytes(k), Entry { kind: .Str, expire_ms, text: copy_bytes(v) })
         if expire_ms != 0 { db.volatile += 1 }
         return
     }
@@ -118,7 +125,7 @@ pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
             es[i].text.push_bytes(v)
         }
     } else {
-        es[i] = Entry { kind: .Str, expire_ms, text: v.to_vec() }
+        es[i] = Entry { kind: .Str, expire_ms, text: copy_bytes(v) }
     }
 }
 
@@ -162,7 +169,7 @@ pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongTy
     if idx is .None {
         let text: Vec<u8> = []
         text.push_i64(delta)
-        db.map.insert(k.to_vec(), Entry { kind: .Str, text: move text })
+        db.map.insert(copy_bytes(k), Entry { kind: .Str, text: move text })
         return delta
     }
     let i = idx ?? 0
@@ -200,14 +207,14 @@ pub fn Db.push(mut db: Db, k: [u8], item: [u8], front: bool, now: i64) -> u64 fa
     let idx = Db.find(mut db, k, now)
     if idx is .None {
         let dq: std.VecDeque<Vec<u8>> = std.VecDeque.new()
-        if front { dq.push_front(item.to_vec()) } else { dq.push_back(item.to_vec()) }
-        db.map.insert(k.to_vec(), Entry { kind: .List, list: [dq] })
+        if front { dq.push_front(copy_bytes(item)) } else { dq.push_back(copy_bytes(item)) }
+        db.map.insert(copy_bytes(k), Entry { kind: .List, list: [dq] })
         return 1
     }
     let i = idx ?? 0
     let es = db.map.values_view_mut()
     if es[i].kind != .List { fail WrongType {} }
-    if front { es[i].list[0].push_front(item.to_vec()) } else { es[i].list[0].push_back(item.to_vec()) }
+    if front { es[i].list[0].push_front(copy_bytes(item)) } else { es[i].list[0].push_back(copy_bytes(item)) }
     es[i].list[0].len()
 }
 
@@ -238,8 +245,8 @@ pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fail
     let idx = Db.find(mut db, k, now)
     if idx is .None {
         let h: std.SecureMap<Vec<u8>, Vec<u8>> = std.SecureMap.with_key(db.key)
-        h.insert(field.to_vec(), v.to_vec())
-        db.map.insert(k.to_vec(), Entry { kind: .Hash, hash: [h] })
+        h.insert(copy_bytes(field), copy_bytes(v))
+        db.map.insert(copy_bytes(k), Entry { kind: .Hash, hash: [h] })
         return true
     }
     let i = idx ?? 0
@@ -247,10 +254,10 @@ pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fail
     if es[i].kind != .Hash { fail WrongType {} }
     if es[i].hash[0].index_of_slice_opt(field) is .Some(j) {
         let hv = es[i].hash[0].values_view_mut()
-        hv[j] = v.to_vec()
+        hv[j] = copy_bytes(v)
         return false
     }
-    es[i].hash[0].insert(field.to_vec(), v.to_vec())
+    es[i].hash[0].insert(copy_bytes(field), copy_bytes(v))
     true
 }
 
@@ -270,7 +277,7 @@ pub fn Db.hdel(mut db: Db, k: [u8], field: [u8], now: i64) -> bool fails { Wrong
     let removed = {
         let es = db.map.values_view_mut()
         if es[i].kind != .Hash { fail WrongType {} }
-        let r = es[i].hash[0].remove(field.to_vec())
+        let r = es[i].hash[0].remove(copy_bytes(field))
         empty = es[i].hash[0].len() == 0
         r
     }
