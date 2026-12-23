@@ -107,13 +107,13 @@ python3 tests/integration.py --pulse ./pulse
 
 The integration tests need Python 3, `redis-server` and `redis-cli`. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts with `--aof`, and shutdown. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone.
 
-The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.20/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client and the kernel can send, read, half-close, reset and fill buffers. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
+The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.20/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client can send, read, half-close and reset while the kernel's buffers fill and drain. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
 
 - replies are correct, in order, and never sent before their change is logged
 - the server never loops without progress, and never closes on a client that is still owed replies
 - if the client keeps reading, it gets every reply it is owed, and a finished connection is closed
 
-This is a proof for small cases only: one client that sends four inline `INCR` commands, with or without a `QUIT` or a malformed line after them, and buffers of a few bytes. It does not cover several clients at once, the RESP arrays that client libraries send, the `--aof` file itself, or the real kernel, including the `QUIT` case under [Known limitations](#known-limitations). The other tests cover arrays, many clients and the file by example.
+This is a proof for small cases only: one client that sends four inline `INCR` commands, with or without a `QUIT` or a malformed line after them, and buffers of a few bytes. The client sends 4 bytes at a time and reads up to 3. The event loop writes the log before it sends replies, and the check assumes that order. It does not cover several clients at once, the RESP arrays that client libraries send, the `--aof` file itself, or the real kernel, including the `QUIT` case under [Known limitations](#known-limitations). The other tests cover arrays, many clients and the file by example.
 
 | Path | Contents |
 |---|---|

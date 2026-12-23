@@ -14,7 +14,7 @@ priv enum Tail { Plain, Quit, Bad }
 
 /// What a turn did wrong, as the fakes and `save` saw it.
 @derive(Copy, Eq, Hash)
-priv enum Fault { None, WrongReply, ReplyBeforeLog, LostInput, Unlogged, OddParser, Spin }
+priv enum Fault { None, WrongReply, ReplyBeforeLog, LostInput, Unlogged, OddParser, Spin, LeftQueued }
 
 /// Offsets count bytes from the start of the client's stream or of the replies to it.
 @derive(Copy, Eq, Hash)
@@ -52,8 +52,8 @@ priv struct Net1 {
 priv enum Act {
     Send, Read, Fin, Reset
     /// The server handles what the poller reports: all at once as epoll does, or one of a pair of
-    /// events as kqueue does. `BothTurns` gets the pair in one batch, before the AOF is written.
-    Turn, ReadTurn, WriteTurn, BothTurns
+    /// events as kqueue does. The last two get the pair in one batch, before the AOF is written.
+    Turn, ReadTurn, WriteTurn, ReadThenWrite, WriteThenRead
     /// The client resets after the poller returned and before the server gets to it.
     LateReset
     /// Time passes. Without it a stuck connection would look like the end of the run.
@@ -254,8 +254,8 @@ priv fn events(w: World, s: Net1) -> (bool, bool, bool, bool) {
     (readable, s.reset || (s.write_on && room), hangup, s.reset)
 }
 
-/// Runs the server's code once, on the events given. `split` gives it the read and the write separately.
-priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), split: bool, reset: bool) -> Net1 {
+/// Runs the server's code once, on the events given. `later` is a second event in the same batch.
+priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(bool, bool, bool, bool)>, reset: bool) -> Net1 {
     let lim = w.lim
     if s.eager { lim.input = w.eager_input }
     let input = stream(w, s.tail)
@@ -291,8 +291,10 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), split: bool, reset
             let poll = std.sys.test_poller()
             let queue: Vec<i32> = []
             let (readable, writable, hangup, failed) = ev
-            let keep = handle_client(mut poll, mut c, mut db, 1, readable, writable && !split, hangup, failed, mut queue, lim)
-            if keep && split { keep = handle_client(mut poll, mut c, mut db, 1, false, true, false, false, mut queue, lim) }
+            let keep = handle_client(mut poll, mut c, mut db, 1, readable, writable, hangup, failed, mut queue, lim)
+            if keep && later is .Some((r2, w2, h2, e2)) {
+                keep = handle_client(mut poll, mut c, mut db, 1, r2, w2, h2, e2, mut queue, lim)
+            }
 
             // `serve` appends the journal here, between running commands and sending replies.
             let count = db.get(b"n", 1) ?? .None
@@ -328,6 +330,8 @@ priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), split: bool, reset
                     n.fault = .WrongReply
                 } else if !c.inbox.view_of().eq(input[n.in_from.to_u64()..k.taken]) {
                     n.fault = .LostInput
+                } else if c.queued {
+                    n.fault = .LeftQueued
                 } else if n == s {
                     // The poller would report the same events again at once, for ever.
                     n.fault = .Spin
@@ -369,18 +373,24 @@ priv fn next(w: World, s: Net1, a: Act) -> Option<Net1> {
             if s.closed || s.reset { return .None }
             n.reset = true
         }
-        .Turn | .ReadTurn | .WriteTurn | .BothTurns | .LateReset => {
+        .Turn | .ReadTurn | .WriteTurn | .ReadThenWrite | .WriteThenRead | .LateReset => {
             if s.closed { return .None }
             let (r, wr, h, e) = events(w, s)
             if !r && !wr { return .None }
             if a == .LateReset {
                 if s.reset { return .None }
-                return .Some(turn(w, s, (r, wr, h, e), false, true))
+                return .Some(turn(w, s, (r, wr, h, e), .None, true))
             }
-            if a == .Turn { return .Some(turn(w, s, (r, wr, h, e), false, s.reset)) }
+            if a == .Turn { return .Some(turn(w, s, (r, wr, h, e), .None, s.reset)) }
             if !(r && wr) || e { return .None }
-            if a == .BothTurns { return .Some(turn(w, s, (r, wr, h, e), true, false)) }
-            return .Some(turn(w, s, (a == .ReadTurn, a == .WriteTurn, h && a == .ReadTurn, false), false, false))
+            let read = (true, false, h, false)
+            let write = (false, true, false, false)
+            return .Some(match a {
+                .ReadTurn => turn(w, s, read, .None, false),
+                .WriteTurn => turn(w, s, write, .None, false),
+                .ReadThenWrite => turn(w, s, read, .Some(write), false),
+                _ => turn(w, s, write, .Some(read), false),
+            })
         }
     }
     .Some(n)
@@ -391,7 +401,7 @@ impl verify.Named<Act> for World {
         match a {
             .Send => "send", .Read => "read", .Fin => "fin", .Reset => "reset", .Turn => "turn",
             .ReadTurn => "read_turn", .WriteTurn => "write_turn",
-            .BothTurns => "both_turns", .LateReset => "late_reset", .Idle => "idle",
+            .ReadThenWrite => "read_then_write", .WriteThenRead => "write_then_read", .LateReset => "late_reset", .Idle => "idle",
         }
     }
 }
@@ -404,7 +414,7 @@ impl verify.Model<Net1, Act> for World {
     }
     fn actions(m: Self, s: Net1, mut out: Vec<Act>) {
         if s.fault != .None { return }
-        for a in [Act.Send, Act.Read, Act.Fin, Act.Reset, Act.Turn, Act.ReadTurn, Act.WriteTurn, Act.BothTurns, Act.LateReset] {
+        for a in [Act.Send, Act.Read, Act.Fin, Act.Reset, Act.Turn, Act.ReadTurn, Act.WriteTurn, Act.ReadThenWrite, Act.WriteThenRead, Act.LateReset] {
             if may(m, s, a) { out.push(a) }
         }
         out.push(.Idle)
@@ -415,7 +425,7 @@ impl verify.Model<Net1, Act> for World {
             let what = match s.fault {
                 .None => "", .WrongReply => "wrong reply", .ReplyBeforeLog => "reply sent before its change was logged",
                 .LostInput => "input lost", .Unlogged => "change not logged", .OddParser => "parser stopped mid-request",
-                .Spin => "busy loop",
+                .Spin => "busy loop", .LeftQueued => "client left marked as queued",
             }
             broken.push(verify.FailureId.invariant("server", verify.FailureKind.Custom(what)))
             return
@@ -443,7 +453,7 @@ impl verify.Model<Net1, Act> for World {
 /// Whether `next` allows `a`, without running the server.
 priv fn may(w: World, s: Net1, a: Act) -> bool {
     match a {
-        .Turn | .ReadTurn | .WriteTurn | .BothTurns | .LateReset => {
+        .Turn | .ReadTurn | .WriteTurn | .ReadThenWrite | .WriteThenRead | .LateReset => {
             if s.closed { return false }
             let (r, wr, _, e) = events(w, s)
             if a == .Turn { return r || wr }
@@ -468,7 +478,7 @@ impl verify.Temporal<Net1, Act, Pred, Law> for World {
     }
     fn law(_m: Self, a: Act) -> Option<Law> {
         match a {
-            .Turn | .ReadTurn | .WriteTurn | .BothTurns => .Some(.Server),
+            .Turn | .ReadTurn | .WriteTurn | .ReadThenWrite | .WriteThenRead => .Some(.Server),
             .Send => .Some(.Send),
             .Read => .Some(.Read),
             .Fin | .Reset | .LateReset | .Idle => .None,
