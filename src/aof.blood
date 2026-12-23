@@ -1,0 +1,166 @@
+/// The append-only file: RESP requests in the order they changed the keyspace.
+namespace pulse.aof
+
+/// The file is damaged before its last request, so it must not be loaded or appended to.
+@derive(Copy, Show)
+pub struct Corrupt {
+    /// Offset of the first request that can't be replayed.
+    at: u64
+}
+
+/// An open, exclusively locked append-only file.
+pub linear struct Aof {
+    fd: std.os.Fd
+    /// Whether bytes were written since the last sync.
+    dirty: bool
+    path: str = ""
+    /// Offset where the next append writes.
+    end: u64 = 0
+}
+
+const CHUNK: u64 = 1_048_576
+const JOURNAL_CAP: u64 = 1_048_576
+/// `SET k v EX 1` is journaled as `SET k v PXAT <ms>`, up to 21 bytes longer than the client sent.
+const REWRITE_SLACK: u64 = 64
+
+priv fn named(e: std.sys.IoError, path: str) -> std.sys.IoError {
+    e.with_path(path)
+}
+
+priv fn truncate_quiet(fd: std.os.Fd, len: u64) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.truncate(fd, len)?
+    } catch {
+        e => { let _ = e.kind }
+    }
+}
+
+/// Reads every whole request into `db` and cuts off a crash tail at the end.
+priv fn replay(fd: std.os.Fd, path: str, mut db: pulse.db.Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let parser = pulse.resp.Parser { max: pulse.resp.MAX_REQUEST + REWRITE_SLACK }
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let base: u64 = 0
+    let end: u64 = 0
+    let eof: bool = false
+    loop {
+        if buf.len() > 0 && parser.start < buf.len() && buf.view_of()[parser.start] != '*' {
+            fail Corrupt { at: base + parser.start }
+        }
+        match parser.next(buf.view_of()) {
+            .Ready => {
+                let at: u64 = base + parser.start
+                if parser.start >= buf.len() || buf.view_of()[parser.start] != '*' {
+                    fail Corrupt { at }
+                }
+                if !pulse.cmd.replay(mut db, parser, buf.view_of()) {
+                    fail Corrupt { at }
+                }
+                parser.finish()
+            }
+            .Bad(_) => {
+                fail Corrupt { at: base + parser.start }
+            }
+            .Need => {
+                let gone: u64 = parser.compact()
+                buf.consume(gone)
+                base = base + gone
+                if eof {
+                    let start: u64 = base + parser.start
+                    let dropped: u64 = end - start
+                    if dropped > 0 {
+                        try {
+                            std.sys.Fs.truncate(fd, start)?
+                        } catch {
+                            e => fail named(e, path)
+                        }
+                        try {
+                            std.sys.Fs.sync(fd, .Ordered)?
+                        } catch {
+                            e => fail named(e, path)
+                        }
+                    }
+                    return dropped
+                }
+                let n: u64 = try {
+                    std.sys.Fs.read_at(fd, end, CHUNK, mut buf)?
+                } catch {
+                    e => fail named(e, path)
+                }
+                if n == 0 { eof = true }
+                end = end + n
+            }
+        }
+    }
+}
+
+/// Opens (or creates) and locks the file at `path`, then replays it into `db`. A request cut short at
+/// the end, as a crash leaves, is cut off the file; its size in bytes is returned beside the handle.
+pub fn Aof.open(path: str, mut db: pulse.db.Db) -> (Aof, u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    } catch {
+        e => fail named(e, path)
+    }
+    let size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        e => fail named(e, path)
+    }
+    if size == 0 {
+        // Without this, a power cut could lose the name of a file just created. Syncing a directory
+        // needs read permission on it, which appending to the file doesn't.
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(std.path.OsPath.from_str(path).parent() ?? b""))?
+        } catch {
+            e => if e.kind is .Denied {} else { fail named(e, path) }
+        }
+    }
+    let dropped: u64 = replay(fd, path, mut db)?
+    let end: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        e => fail named(e, path)
+    }
+    (Aof { fd: move fd, dirty: false, path: path.clone(), end: end }, dropped)
+}
+
+/// Writes `db.journal` to the end of the file and clears it. Call it before sending the replies the
+/// journal belongs to.
+pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = db.journal.len()
+    if n == 0 { return }
+    let at: u64 = a.end
+    let written: u64 = try {
+        std.sys.Fs.write_at(a.fd, at, db.journal.view_of())?
+    } catch {
+        e => {
+            truncate_quiet(a.fd, at)
+            fail named(e, a.path)
+        }
+    }
+    a.end = at + written
+    a.dirty = true
+    let keep: bool = db.journal.cap() > JOURNAL_CAP
+    db.journal.clear()
+    if keep {
+        db.journal = std.bytes.Bytes.new()
+    }
+}
+
+/// Pushes written bytes to disk; does nothing when there are none.
+pub fn Aof.sync(mut a: Aof) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !a.dirty { return }
+    try {
+        std.sys.Fs.sync(a.fd, .Ordered)?
+    } catch {
+        e => fail named(e, a.path)
+    }
+    a.dirty = false
+}
+
+pub fn Aof.close(move a: Aof) needs { std.sys.Fs } {
+    let Aof { fd, dirty: _, path: _, end: _ } = move a
+    std.sys.Fs.close_quiet(move fd)
+}

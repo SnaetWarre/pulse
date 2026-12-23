@@ -1,0 +1,628 @@
+/// Tests for the storage engine and expiry.
+namespace pulse.db
+
+priv fn empty_vec() -> Vec<u8> {
+    []
+}
+
+priv fn fresh() -> Db {
+    Db.new(std.crypto.SipKey.from_bytes([7; 16]))
+}
+
+priv fn str_is(mut db: Db, k: [u8], now: i64, want: [u8]) -> bool fails { WrongType } {
+    let got = db.get(k, now)?
+    if got is .Some(v) { v.eq(want) } else { false }
+}
+
+priv fn wrong_get(mut db: Db, k: [u8], now: i64) -> bool {
+    try { let _ = db.get(k, now)?; false } catch { WrongType { .. } => true }
+}
+
+priv fn wrong_incr(mut db: Db, k: [u8], now: i64) -> bool {
+    try { let _ = db.incr(k, 1, now)?; false } catch {
+        WrongType { .. } => true,
+        NotInteger { .. } | WouldOverflow { .. } => false,
+    }
+}
+
+priv fn overflow_incr(mut db: Db, k: [u8], delta: i64, now: i64) -> bool {
+    try { let _ = db.incr(k, delta, now)?; false } catch {
+        WouldOverflow { .. } => true,
+        WrongType { .. } | NotInteger { .. } => false,
+    }
+}
+
+priv fn notint_incr(mut db: Db, k: [u8], now: i64) -> bool {
+    try { let _ = db.incr(k, 1, now)?; false } catch {
+        NotInteger { .. } => true,
+        WrongType { .. } | WouldOverflow { .. } => false,
+    }
+}
+
+priv fn wrong_push(mut db: Db, k: [u8], v: [u8], now: i64) -> bool {
+    try { let _ = db.push(k, v, false, now)?; false } catch { WrongType { .. } => true }
+}
+
+priv fn wrong_pop(mut db: Db, k: [u8], now: i64) -> bool {
+    try { let _ = db.pop(k, false, now)?; false } catch { WrongType { .. } => true }
+}
+
+priv fn wrong_list(mut db: Db, k: [u8], now: i64) -> bool {
+    try { let _ = db.list(k, now)?; false } catch { WrongType { .. } => true }
+}
+
+priv fn wrong_hset(mut db: Db, k: [u8], f: [u8], v: [u8], now: i64) -> bool {
+    try { let _ = db.hset(k, f, v, now)?; false } catch { WrongType { .. } => true }
+}
+
+priv fn wrong_hget(mut db: Db, k: [u8], f: [u8], now: i64) -> bool {
+    try { let _ = db.hget(k, f, now)?; false } catch { WrongType { .. } => true }
+}
+
+priv fn wrong_hdel(mut db: Db, k: [u8], f: [u8], now: i64) -> bool {
+    try { let _ = db.hdel(k, f, now)?; false } catch { WrongType { .. } => true }
+}
+
+priv fn wrong_hash(mut db: Db, k: [u8], now: i64) -> bool {
+    try { let _ = db.hash(k, now)?; false } catch { WrongType { .. } => true }
+}
+
+priv fn journal_is(db: Db, want: [u8]) -> bool {
+    db.journal.view_of().eq(want)
+}
+
+test "strings: missing, empty, binary and wrong type" {
+    let db = fresh()
+    assert db.get(b"missing", 10)? is .None
+    assert !db.remove(b"missing", 10)
+    assert db.expiry(b"missing", 10) is .None
+    assert !db.set_expiry(b"missing", 50, 10)
+
+    let empty: [u8] = []
+    db.set(empty, empty, 0)
+    assert str_is(mut db, empty, 10, empty)?
+    assert db.len() == 1
+    assert db.expiry(empty, 10) is .Some(0)
+    assert db.volatile == 0
+
+    db.set(b"\x00\xff", b"\x00\x01\xff", 0)
+    assert str_is(mut db, b"\x00\xff", 10, b"\x00\x01\xff")?
+    assert db.len() == 2
+
+    db.set(empty, b"hello", 0)
+    assert str_is(mut db, empty, 10, b"hello")?
+
+    // Overwriting with a different kind replaces the entry.
+    db.push(b"l", b"a", false, 10)?
+    assert wrong_get(mut db, b"l", 10)
+    assert wrong_incr(mut db, b"l", 10)
+    assert wrong_hset(mut db, b"l", b"f", b"v", 10)
+    assert wrong_hget(mut db, b"l", b"f", 10)
+    assert wrong_hdel(mut db, b"l", b"f", 10)
+    assert wrong_hash(mut db, b"l", 10)
+    assert !wrong_list(mut db, b"l", 10)
+    db.set(b"l", b"now a string", 0)
+    assert str_is(mut db, b"l", 10, b"now a string")?
+    assert wrong_list(mut db, b"l", 10)
+    assert wrong_push(mut db, b"l", b"x", 10)
+    assert wrong_pop(mut db, b"l", 10)
+
+    // String-only operations fail on a list.
+    db.push(b"list", b"x", false, 10)?
+    assert !wrong_push(mut db, b"list", b"y", 10)
+    assert str_is(mut db, empty, 10, b"hello")?
+
+    // Missing list and hash operations.
+    assert db.list(b"none", 10)? is .None
+    assert db.pop(b"none", true, 10)? is .None
+    assert db.hget(b"none", b"f", 10)? is .None
+    assert !db.hdel(b"none", b"f", 10)?
+    assert db.hash(b"none", 10)? is .None
+}
+
+test "expiry boundaries, now zero and volatile count" {
+    let db = fresh()
+    db.set(b"k", b"v", 100)
+    assert db.volatile == 1
+    assert db.expiry(b"k", 0) is .Some(100)
+    assert db.expiry(b"k", 99) is .Some(100)
+    assert str_is(mut db, b"k", 0, b"v")?
+    assert str_is(mut db, b"k", 99, b"v")?
+    assert db.len() == 1
+
+    // now == expire_ms is expired.
+    assert db.get(b"k", 100)? is .None
+    assert db.len() == 0
+    assert db.volatile == 0
+    assert db.expiry(b"k", 100) is .None
+
+    // remove of an expired key returns false.
+    db.set(b"k", b"v", 100)
+    assert db.volatile == 1
+    assert !db.remove(b"k", 100)
+    assert db.volatile == 0
+    assert db.len() == 0
+
+    // 1 ms before expiry is alive.
+    db.set(b"k", b"v", 100)
+    assert db.remove(b"k", 99)
+    assert db.volatile == 0
+    assert db.len() == 0
+
+    // now == 0 never expires.
+    db.set(b"z", b"v", 5)
+    assert str_is(mut db, b"z", 0, b"v")?
+    assert db.expiry(b"z", 0) is .Some(5)
+    assert db.remove(b"z", 0)
+    assert db.volatile == 0
+
+    // set_expiry and volatile transitions.
+    db.set(b"s", b"v", 0)
+    assert db.volatile == 0
+    assert db.set_expiry(b"s", 50, 10)
+    assert db.volatile == 1
+    assert db.expiry(b"s", 10) is .Some(50)
+    assert db.set_expiry(b"s", 0, 10)
+    assert db.volatile == 0
+    assert db.expiry(b"s", 10) is .Some(0)
+    assert db.set_expiry(b"s", -7, 10)
+    assert db.volatile == 1
+    assert db.get(b"s", 10)? is .None
+    assert db.volatile == 0
+
+    // overwrite expiry changes.
+    db.set(b"o", b"1", 100)
+    assert db.volatile == 1
+    db.set(b"o", b"2", 0)
+    assert db.volatile == 0
+    db.set(b"o", b"3", 100)
+    assert db.volatile == 1
+    db.set(b"o", b"4", 200)
+    assert db.volatile == 1
+    db.set(b"o", b"5", 0)
+    assert db.volatile == 0
+    db.set(b"o", b"6", 100)
+    assert db.remove(b"o", 10)
+    assert db.volatile == 0
+
+    // containers emptying and flush keep volatile right.
+    assert db.push(b"l", b"a", false, 10)? == 1
+    assert db.set_expiry(b"l", 500, 10)
+    assert db.volatile == 1
+    assert db.pop(b"l", false, 10)? is .Some(_)
+    assert db.len() == 0
+    assert db.volatile == 0
+
+    assert db.hset(b"h", b"f", b"v", 10)?
+    assert db.set_expiry(b"h", 500, 10)
+    assert db.volatile == 1
+    assert db.hdel(b"h", b"f", 10)?
+    assert db.len() == 0
+    assert db.volatile == 0
+
+    db.set(b"a", b"1", 10)
+    db.set(b"b", b"2", 0)
+    db.set(b"c", b"3", 20)
+    db.cursor = 99
+    assert db.volatile == 2
+    db.flush()
+    assert db.len() == 0
+    assert db.volatile == 0
+    assert db.cursor == 0
+    assert db.get(b"a", 0)? is .None
+}
+
+test "journal bytes for expiry by access and sweep" {
+    let db = fresh()
+    db.journaling = true
+    db.set(b"a", b"x", 100)
+    db.set(b"b", b"y", 200)
+    db.set(b"c", b"z", 50)
+    assert journal_is(db, b"")
+
+    // Journaled expiry by access.
+    assert db.get(b"a", 100)? is .None
+    assert journal_is(db, b"*2\r\n$3\r\nDEL\r\n$1\r\na\r\n")
+    // Missing again writes nothing.
+    assert db.get(b"a", 100)? is .None
+    assert journal_is(db, b"*2\r\n$3\r\nDEL\r\n$1\r\na\r\n")
+
+    // remove of an expired key still journals through find.
+    assert !db.remove(b"b", 200)
+    assert journal_is(db, b"*2\r\n$3\r\nDEL\r\n$1\r\na\r\n*2\r\n$3\r\nDEL\r\n$1\r\nb\r\n")
+
+    // now == 0 does not expire or journal.
+    assert str_is(mut db, b"c", 0, b"z")?
+    assert db.expiry(b"c", 0) is .Some(50)
+    assert journal_is(db, b"*2\r\n$3\r\nDEL\r\n$1\r\na\r\n*2\r\n$3\r\nDEL\r\n$1\r\nb\r\n")
+
+    // Sweep journals its removals.
+    assert db.sweep(50, 10) == 1
+    assert journal_is(db, b"*2\r\n$3\r\nDEL\r\n$1\r\na\r\n*2\r\n$3\r\nDEL\r\n$1\r\nb\r\n*2\r\n$3\r\nDEL\r\n$1\r\nc\r\n")
+
+    // Binary key journal.
+    db.journal.clear()
+    db.set(b"\x00\xff", b"v", 5)
+    assert db.get(b"\x00\xff", 5)? is .None
+    assert journal_is(db, b"*2\r\n$3\r\nDEL\r\n$2\r\n\x00\xff\r\n")
+
+    // Empty key journal.
+    db.journal.clear()
+    db.set(b"", b"v", 5)
+    assert db.get(b"", 5)? is .None
+    assert journal_is(db, b"*2\r\n$3\r\nDEL\r\n$0\r\n\r\n")
+
+    // Journaling off writes nothing.
+    db.journaling = false
+    db.journal.clear()
+    db.set(b"q", b"1", 10)
+    assert db.get(b"q", 10)? is .None
+    db.set(b"r", b"1", 10)
+    assert db.sweep(10, 10) == 1
+    assert db.journal.len() == 0
+}
+
+test "sweep small budget removes all expired and only those" {
+    let db = fresh()
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..10 {
+        let key: Vec<u8> = []
+        key.push_byte('k')
+        key.push_u64(i)
+        keys.push(move key)
+    }
+    for i in 0..10 {
+        if i % 2 == 0 {
+            db.set(keys[i], b"exp", 100)
+        } else {
+            db.set(keys[i], b"live", 500)
+        }
+    }
+    db.set(b"forever", b"v", 0)
+    assert db.len() == 11
+    assert db.volatile == 10
+
+    let total: u64 = 0
+    for _ in 0..200 {
+        total += db.sweep(200, 1)
+    }
+    assert total == 5
+    assert db.len() == 6
+    assert db.volatile == 5
+    assert str_is(mut db, b"forever", 200, b"v")?
+    for i in 0..10 {
+        if i % 2 == 0 {
+            assert db.get(keys[i], 200)? is .None
+        } else {
+            assert str_is(mut db, keys[i], 200, b"live")?
+        }
+    }
+
+    // Budget bounds one call.
+    db.flush()
+    db.set(b"a", b"1", 10)
+    db.set(b"b", b"2", 10)
+    db.set(b"c", b"3", 10)
+    assert db.volatile == 3
+    assert db.sweep(20, 2) == 2
+    assert db.volatile == 1
+    assert db.len() == 1
+    assert db.sweep(20, 2) == 1
+    assert db.volatile == 0
+    assert db.sweep(20, 2) == 0
+
+    // Empty map, cursor past the end and now == 0 are all harmless.
+    db.flush()
+    assert db.sweep(20, 5) == 0
+    db.set(b"x", b"1", 10)
+    db.cursor = 1000
+    assert db.sweep(0, 5) == 0
+    assert db.len() == 1
+    assert db.sweep(20, 5) == 1
+    assert db.len() == 0
+    assert db.volatile == 0
+}
+
+test "incr edges, strict parse and errors change nothing" {
+    let db = fresh()
+    assert db.incr(b"n", 5, 10)? == 5
+    assert str_is(mut db, b"n", 10, b"5")?
+    assert db.incr(b"n", -7, 10)? == -2
+    assert str_is(mut db, b"n", 10, b"-2")?
+    assert db.expiry(b"n", 10) is .Some(0)
+
+    // i64 min and max.
+    db.set(b"min", b"-9223372036854775808", 0)
+    assert db.incr(b"min", 0, 10)? == std.i64.MIN
+    assert db.incr(b"min", 1, 10)? == -9_223_372_036_854_775_807
+    db.set(b"max", b"9223372036854775807", 0)
+    assert db.incr(b"max", 0, 10)? == std.i64.MAX
+    assert db.incr(b"max", -1, 10)? == 9_223_372_036_854_775_806
+
+    // Overflow both ways does not trap and changes nothing.
+    db.set(b"hi", b"9223372036854775807", 77)
+    assert overflow_incr(mut db, b"hi", 1, 10)
+    assert str_is(mut db, b"hi", 10, b"9223372036854775807")?
+    assert db.expiry(b"hi", 10) is .Some(77)
+    db.set(b"lo", b"-9223372036854775808", 77)
+    assert overflow_incr(mut db, b"lo", -1, 10)
+    assert str_is(mut db, b"lo", 10, b"-9223372036854775808")?
+    assert db.expiry(b"lo", 10) is .Some(77)
+
+    // Expiry stays on success.
+    db.set(b"ex", b"10", 100)
+    assert db.incr(b"ex", 5, 50)? == 15
+    assert db.expiry(b"ex", 50) is .Some(100)
+    // Expired key is missing for incr.
+    assert db.incr(b"ex", 5, 100)? == 5
+    assert db.expiry(b"ex", 100) is .Some(0)
+
+    // Strict decimal parse rejects all these.
+    let bad: Vec<Vec<u8>> = []
+    bad.push(b"01".to_vec())
+    bad.push(b"+1".to_vec())
+    bad.push(b" 1".to_vec())
+    bad.push(empty_vec())
+    bad.push(b"-0".to_vec())
+    bad.push(b"-".to_vec())
+    bad.push(b"00".to_vec())
+    bad.push(b"-01".to_vec())
+    bad.push(b"1 ".to_vec())
+    bad.push(b"1.0".to_vec())
+    bad.push(b"9223372036854775808".to_vec())
+    bad.push(b"-9223372036854775809".to_vec())
+    bad.push(b"1a".to_vec())
+    for i in 0..bad.len() {
+        db.set(b"bad", bad[i], 999)
+        assert notint_incr(mut db, b"bad", 10)
+        assert str_is(mut db, b"bad", 10, bad[i])?
+        assert db.expiry(b"bad", 10) is .Some(999)
+    }
+
+    // Wrong type leaves the list alone.
+    db.push(b"l", b"a", false, 10)?
+    assert wrong_incr(mut db, b"l", 10)
+    assert db.list(b"l", 10)? is .Some(l) && l.len() == 1
+}
+
+test "lists and hashes keep expiry until containers empty" {
+    let db = fresh()
+    assert db.push(b"l", b"one", false, 10)? == 1
+    assert db.push(b"l", b"\x00two", false, 10)? == 2
+    assert db.push(b"l", b"", true, 10)? == 3
+    assert db.expiry(b"l", 10) is .Some(0)
+    assert db.set_expiry(b"l", 500, 10)
+    assert db.volatile == 1
+    assert db.push(b"l", b"tail", false, 10)? == 4
+    assert db.expiry(b"l", 10) is .Some(500)
+    assert db.list(b"l", 10)? is .Some(l) && l.len() == 4
+
+    let got = db.pop(b"l", true, 10)?
+    if got is .Some(v) { assert v.view_of().eq(b"") } else { assert false }
+    let got2 = db.pop(b"l", false, 10)?
+    if got2 is .Some(v) { assert v.view_of().eq(b"tail") } else { assert false }
+    assert db.pop(b"l", true, 10)? is .Some(_)
+    assert db.pop(b"l", false, 10)? is .Some(_)
+    assert db.list(b"l", 10)? is .None
+    assert db.len() == 0
+    assert db.volatile == 0
+
+    // Empty key and binary item in a list.
+    db.push(b"", b"", false, 10)?
+    db.push(b"", b"\xff", false, 10)?
+    assert db.list(b"", 10)? is .Some(l) && l.len() == 2
+    assert db.pop(b"", true, 10)? is .Some(_)
+    let bin = db.pop(b"", true, 10)?
+    if bin is .Some(v) { assert v.view_of().eq(b"\xff") } else { assert false }
+    assert db.len() == 0
+
+    // Hashes.
+    assert db.hset(b"h", b"", b"", 10)?
+    assert db.hset(b"h", b"\x00f", b"\x00v", 10)?
+    assert !db.hset(b"h", b"\x00f", b"v2", 10)?
+    assert db.set_expiry(b"h", 500, 10)
+    assert db.volatile == 1
+    assert db.hset(b"h", b"f3", b"v3", 10)?
+    assert db.expiry(b"h", 10) is .Some(500)
+    assert db.hash(b"h", 10)? is .Some(m) && m.len() == 3
+    assert db.hget(b"h", b"", 10)? is .Some(v) && v.eq(b"")
+    assert db.hget(b"h", b"\x00f", 10)? is .Some(v) && v.eq(b"v2")
+    assert db.hget(b"h", b"nope", 10)? is .None
+    assert db.hdel(b"h", b"nope", 10)? == false
+    assert db.hdel(b"h", b"", 10)?
+    assert db.hdel(b"h", b"\x00f", 10)?
+    assert db.volatile == 1
+    assert db.hdel(b"h", b"f3", 10)?
+    assert db.hash(b"h", 10)? is .None
+    assert db.len() == 0
+    assert db.volatile == 0
+
+    // Early pop on an expired list returns None and removes it.
+    db.push(b"e", b"x", false, 10)?
+    assert db.set_expiry(b"e", 50, 10)
+    assert db.pop(b"e", false, 50)? is .None
+    assert db.len() == 0
+    assert db.volatile == 0
+
+    // hset on a string fails WrongType.
+    db.set(b"s", b"v", 0)
+    assert wrong_hset(mut db, b"s", b"f", b"v", 10)
+    assert wrong_hdel(mut db, b"s", b"f", 10)
+    assert wrong_hash(mut db, b"s", 10)
+}
+
+priv struct ModelEntry {
+    present: bool = false
+    kind: u64 = 0
+    count: u64 = 0
+    expiry: i64 = 0
+    text: Vec<u8> = []
+}
+
+priv struct Model {
+    entries: Vec<ModelEntry>
+}
+
+@overflow(wrap)
+priv fn next_rand(x: u64) -> u64 {
+    x * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+}
+
+priv fn model_clear(mut m: Model, i: u64) {
+    m.entries[i].present = false
+    m.entries[i].kind = 0
+    m.entries[i].count = 0
+    m.entries[i].expiry = 0
+    m.entries[i].text.clear()
+}
+
+priv fn model_find(mut m: Model, i: u64, now: i64) {
+    if m.entries[i].present && m.entries[i].expiry != 0 && now != 0 && m.entries[i].expiry <= now {
+        model_clear(mut m, i)
+    }
+}
+
+priv fn check_model(mut db: Db, m: Model, keys: Vec<Vec<u8>>) needs { std.test.Asserts } {
+    let n: u64 = 0
+    let vol: u64 = 0
+    for i in 0..keys.len() {
+        let exp = db.expiry(keys[i], 0)
+        if m.entries[i].present {
+            n += 1
+            if m.entries[i].expiry != 0 { vol += 1 }
+            if exp is .Some(e) { assert e == m.entries[i].expiry } else { assert false }
+        } else {
+            assert exp is .None
+        }
+    }
+    assert db.len() == n
+    assert db.volatile == vol
+}
+
+test "seeded random run against model recounts volatile" (seed: u64) {
+    let db = fresh()
+    let keys: Vec<Vec<u8>> = [empty_vec(), b"a".to_vec(), b"\x00\xff".to_vec(), b"bb".to_vec(), b"ccc".to_vec()]
+    let vals: Vec<Vec<u8>> = [empty_vec(), b"7".to_vec(), b"\x00\xff".to_vec()]
+    let entries: Vec<ModelEntry> = []
+    for _ in 0..keys.len() { entries.push(ModelEntry {}) }
+    let m = Model { entries: move entries }
+    let state = seed ^ 0x9e37_79b9_7f4a_7c15
+
+    for _ in 0..400 {
+        state = next_rand(state)
+        let op = (state >> 32) % 10
+        state = next_rand(state)
+        let ki = (state >> 32) % keys.len()
+        state = next_rand(state)
+        let nsel = (state >> 32) % 4
+        let now: i64 = if nsel == 0 { 0 } else if nsel == 1 { 50 } else if nsel == 2 { 100 } else { 150 }
+        state = next_rand(state)
+        let esel = (state >> 32) % 5
+        let expiry: i64 = if esel == 0 { 0 } else if esel == 1 { 50 } else if esel == 2 { 100 } else if esel == 3 { 200 } else { -5 }
+        state = next_rand(state)
+        let vi = (state >> 32) % vals.len()
+        state = next_rand(state)
+        let front = ((state >> 32) & 1) == 1
+        let key = keys[ki]
+        let val = vals[vi]
+
+        if op == 0 {
+            model_find(mut m, ki, now)
+            db.set(key, val, expiry)
+            m.entries[ki].present = true
+            m.entries[ki].kind = 0
+            m.entries[ki].count = 0
+            m.entries[ki].expiry = expiry
+            m.entries[ki].text.clear()
+            m.entries[ki].text.push_bytes(val)
+        } else if op == 1 {
+            model_find(mut m, ki, now)
+            let expected = m.entries[ki].present
+            assert db.remove(key, now) == expected
+            if expected { model_clear(mut m, ki) }
+        } else if op == 2 {
+            model_find(mut m, ki, now)
+            let expected = m.entries[ki].present
+            assert db.set_expiry(key, expiry, now) == expected
+            if expected { m.entries[ki].expiry = expiry }
+        } else if op == 3 {
+            model_find(mut m, ki, now)
+            if !m.entries[ki].present {
+                assert db.get(key, now)? is .None
+            } else if m.entries[ki].kind != 0 {
+                assert wrong_get(mut db, key, now)
+            } else {
+                let got = db.get(key, now)?
+                if got is .Some(v) { assert v.eq(m.entries[ki].text.view_of()) } else { assert false }
+            }
+        } else if op == 4 {
+            model_find(mut m, ki, now)
+            if !m.entries[ki].present {
+                assert db.push(key, val, front, now)? == 1
+                m.entries[ki].present = true
+                m.entries[ki].kind = 1
+                m.entries[ki].count = 1
+                m.entries[ki].expiry = 0
+                m.entries[ki].text.clear()
+            } else if m.entries[ki].kind != 1 {
+                assert wrong_push(mut db, key, val, now)
+            } else {
+                let want = m.entries[ki].count + 1
+                assert db.push(key, val, front, now)? == want
+                m.entries[ki].count = want
+            }
+        } else if op == 5 {
+            model_find(mut m, ki, now)
+            if !m.entries[ki].present {
+                assert db.pop(key, front, now)? is .None
+            } else if m.entries[ki].kind != 1 {
+                assert wrong_pop(mut db, key, now)
+            } else {
+                let got = db.pop(key, front, now)?
+                assert got is .Some(_)
+                m.entries[ki].count -= 1
+                if m.entries[ki].count == 0 { model_clear(mut m, ki) }
+            }
+        } else if op == 6 {
+            model_find(mut m, ki, now)
+            if !m.entries[ki].present {
+                assert db.hset(key, b"f", val, now)?
+                m.entries[ki].present = true
+                m.entries[ki].kind = 2
+                m.entries[ki].count = 1
+                m.entries[ki].expiry = 0
+                m.entries[ki].text.clear()
+            } else if m.entries[ki].kind != 2 {
+                assert wrong_hset(mut db, key, b"f", val, now)
+            } else {
+                assert !db.hset(key, b"f", val, now)?
+            }
+        } else if op == 7 {
+            model_find(mut m, ki, now)
+            if !m.entries[ki].present {
+                assert !db.hdel(key, b"f", now)?
+            } else if m.entries[ki].kind != 2 {
+                assert wrong_hdel(mut db, key, b"f", now)
+            } else {
+                assert db.hdel(key, b"f", now)?
+                model_clear(mut m, ki)
+            }
+        } else if op == 8 {
+            let removed = db.sweep(now, 1000)
+            let expected: u64 = 0
+            if now != 0 {
+                for i in 0..keys.len() {
+                    if m.entries[i].present && m.entries[i].expiry != 0 && m.entries[i].expiry <= now {
+                        expected += 1
+                        model_clear(mut m, i)
+                    }
+                }
+            }
+            assert removed == expected
+        } else {
+            db.flush()
+            for i in 0..keys.len() { model_clear(mut m, i) }
+        }
+        check_model(mut db, m, keys)
+    }
+}

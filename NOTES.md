@@ -1,0 +1,56 @@
+# Notes on Blood
+
+What we learned building Pulse. Read this before writing code here. Don't guess syntax from Rust, Zig or Go: look it up.
+
+## Toolchain
+
+- Blood 0.0.20 (`blood --version` prints `#46d1449e`), pinned by `toolchain` in `package.blood`.
+- Blood needs Clang 16+ (`$BLOOD_CC` or `clang` on `PATH`) and an x86-64-v3 CPU. We used Clang 18.1.3 on Ubuntu 24.04.
+- Look things up offline: `blood guide list`, `blood guide std`, `blood show std.sys.Net` (definition and docs), `blood map --sig 'std.VecDeque*'` (signatures by name).
+- Run one `blood` command at a time per checkout. A second one cancels the first (`superseded`), so use separate clones to run them in parallel.
+- After an edit: `blood test`. Before a commit: `blood check && blood lint && blood test && blood build pulse.main -o pulse`.
+
+## Networking and concurrency work
+
+A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served 100 concurrent clients 200 random binary messages each with no wrong bytes, and stopped cleanly on SIGINT through `std.sys.Signals`. The release binary was 364 KB. Pulse uses the same design, so the keyspace needs no locks.
+
+## Patterns that compile
+
+- There are no imports. Name things in full (`pulse.db.Db`). Only `@prelude` items are bare (`Vec`, `Option`, `Map`). `SecureMap`, `VecDeque`, `size_of` need their full names: `std.SecureMap`, `std.VecDeque`, `std.mem.size_of`.
+- `let` is mutable. Parameters borrow unless marked `mut` or `move`, and the call repeats the marker: `f(mut x, move y)`. A method receiver needs no marker.
+- `let .Some(i) = f() else { return }`, `if f() is .Some(v) { .. }`, `f() ?? 0`.
+- Catch a struct error with `std.sys.IoError { kind, .. } => kind is .WouldBlock`.
+- Copy a slice into an owner: `k.to_vec()`. Compare slices: `a.eq(b)`. `[u8]` fills from `b"a\x00\xff"`.
+- To fill a `Vec<u8>` struct field from a byte literal, bind it first: `let t: Vec<u8> = b"xy"`.
+- Untrusted keys go in `std.SecureMap` (keyed SipHash). Plain `Map` has no seed. Look up by slice without allocating: `m.index_of_slice_opt(k)`, then `m.values_view()[i]` or `let vs = m.values_view_mut()` and `vs[i].field.push(..)`.
+- `SecureMap` keeps insertion order until a `remove`, which moves the last entry into the hole.
+- Take a non-`Copy` value out of a slot: `let c = std.mem.take(mut slots[i])`, then `let .Some(k) = move c else { .. }`.
+- Raw descriptors are sealed (`fd.raw` is refused). Register with `std.sys.Poll.register_fd(mut poll, fd.borrow(), ..)`. To keep sockets in a table, store `std.os.into_raw(move fd)` (`i32`) and wrap it for one call: `let f = std.os.from_raw(raw)` .. `let _ = std.os.into_raw(move f)`.
+- Wall-clock milliseconds: `std.sys.Clock.wall().ns / 1_000_000` (`i64`).
+- A function that returns a value can't end in `while true { .. return .. }` (`type_mismatch`). Use `loop { .. }`.
+- Return a view into a parameter with `from`: `fn get(db: Db) -> Option<[u8]> from { db }`.
+- Turn a checked-arithmetic failure into your own error: `try { a.checked_add(b)? } catch { std.Overflow { .. } => fail WouldOverflow {} }`.
+- `SecureMap.remove(key)` borrows an owned key, so to remove by index clone `keys_view()[i]` first.
+- `b"".to_vec()` is refused (`type_mismatch`, no element type). Write `let v: Vec<u8> = []`.
+- Put `@derive(Copy)` on small private enums and structs, or lint reports `unmarked_copy`.
+- A test helper that uses `assert` needs `needs { std.test.Asserts }`. `test "name" (seed: u64)` runs 8 seeds by default.
+- `try { f()? } catch { .. }` needs the `?` inside, or the compiler reports `unhandled_failure`. For a default, `a.checked_sub(b) ?? 0` is enough.
+- `for x in xs` borrows each element. To move one into an array literal, `.clone()` it.
+- `Bytes.consume(n)` moves the whole tail unless it empties the buffer. Don't call it once per request: finish every request in the buffer, then consume once.
+- `Bytes` can't shrink. Replace it with `Bytes.new()` to give the memory back.
+- Close an fd on failure but keep it on success: `errdefer std.sys.Fs.close_quiet(move fd)`. A linear value in a test needs `defer Aof.close(move a)`.
+- Tests on real files: `provide { std.sys.SystemFs, std.sys.SystemEnv } { .. }` with `std.r#test.TempDir`.
+- A linear local, `Option<linear T>` included, can't be reassigned with `=`. Use `std.mem.replace(mut x, new)` and consume what it returns. Write its `defer close(move x)` right after creating it, before any `?`.
+- A `catch` arm that returns an `Option` needs the type spelled out: `let x: Option<T> = try { .. } catch { .. => .None }`.
+- Tests sit in a sibling `foo_tests.blood` with the same `namespace`: `test "title" { assert x == y }`.
+
+## Compiler limits and workarounds
+
+- **No in-place change of an enum payload.** `match v { .Str(s) => s.push_byte(x) }` is refused with `cannot_mutate_immutable_borrow: pattern binding in match holds a copy of the scrutinee`. Workaround: `pulse.db.Entry` is a struct with a `kind` and one field per kind, where lists and hashes are 0- or 1-element `Vec`s.
+
+  ```blood
+  enum V { Str(Vec<u8>) }
+  fn push(mut v: V, x: u8) { match v { .Str(s) => s.push_byte(x) } } // refused
+  ```
+- **`+`, `-` and `*` trap on overflow in release builds**, and a trap ends the process. Use `checked_add` or test the range first on anything a client controls. `v[i]` out of bounds traps too.
+- **Narrowing conversions wrap silently.** `(-4).to_u64()` is 18446744073709551612.

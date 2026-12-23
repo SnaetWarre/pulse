@@ -1,0 +1,650 @@
+/// The TCP server: one thread, non-blocking sockets and one readiness queue.
+namespace pulse.server
+
+/// Sentinel token for the listening socket (raw descriptors stay below 2^31).
+priv const LISTENER: u64 = 9223372036854775808
+/// Sentinel token for the signal watcher's descriptor.
+priv const SIGNALS: u64 = 9223372036854775809
+priv const MAX_CLIENTS: u64 = 10_000
+/// Unsent output that pauses a client's pipeline.
+priv const MAX_OUTPUT: u64 = 1_048_576
+priv const RECV_MAX: u64 = 65_536
+/// Input bytes one client may run before the others get a turn.
+priv const MAX_RUN: u64 = 262_144
+priv const SWEEP_NS: u64 = 100_000_000
+priv const SYNC_NS: u64 = 1_000_000_000
+
+pub struct Config {
+    host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+    port: u16 = 6379
+    aof: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Mode {
+    ReadOnly,
+    WriteBoth,
+    WriteOnly
+}
+
+priv struct Conn {
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    parser: pulse.resp.Parser
+    out_at: u64 = 0
+    mode: Mode = .ReadOnly
+    write_wanted: bool = false
+    paused: bool = false
+    /// The client sent everything it will. Run what is buffered, send the replies, then close.
+    eof: bool = false
+    closing: bool = false
+    queued: bool = false
+}
+
+priv fn conn_new(fd: i32) -> Conn {
+    Conn {
+        fd
+        inbox: std.bytes.Bytes.with_capacity(4096)
+        outbox: std.bytes.Bytes.with_capacity(4096)
+        parser: pulse.resp.Parser.new()
+    }
+}
+
+@derive(Copy)
+priv enum Accept {
+    Client(i32),
+    Blocked,
+    Failed
+}
+
+@derive(Copy)
+priv enum Recv {
+    Data,
+    Blocked,
+    Closed
+}
+
+@derive(Copy)
+priv enum Flush {
+    Done,
+    Blocked,
+    Failed
+}
+
+@derive(Copy)
+priv enum SendStep {
+    Moved(u64),
+    Blocked,
+    Failed
+}
+
+/// Serves until SIGINT or SIGTERM, then returns once every written change is on disk.
+pub fn run(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pulse.aof.Corrupt } {
+    serve(cfg)?
+    std.sys.Stdio.eprintln("pulse: stopped")
+}
+
+priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pulse.aof.Corrupt } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+
+    let sig = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer std.sys.Signals.close(move sig) ?? ()
+
+    let key = try {
+        std.crypto.SipKey.random()?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "")
+    }
+    let db = pulse.db.Db.new(key)
+
+    let aof: Option<pulse.aof.Aof> = .None
+    defer close_aof(move aof)
+    if cfg.aof is .Some(path) {
+        let (opened, lost) = pulse.aof.Aof.open(path, mut db)?
+        if lost > 0 {
+            std.sys.Stdio.eprintln("pulse: AOF had a cut-short tail of $lost bytes")
+        }
+        db.journaling = true
+        let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut aof, .Some(move opened))
+        close_aof(move evicted)
+    }
+
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.v4(cfg.host, cfg.port), std.sys.ListenOptions {})?
+    } catch {
+        err => fail std.sys.IoError { kind: err.kind, path: "can't listen on ${cfg.host.text()}:${cfg.port}" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+
+    let conns: Vec<Option<Conn>> = Vec.with_capacity(64)
+    defer close_conns(mut conns)
+    let client_count: u64 = 0
+
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
+    let send_list: Vec<i32> = Vec.with_capacity(256)
+    let closed_batch: Vec<i32> = Vec.with_capacity(32)
+
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let listener_watched = true
+    if std.sys.Signals.poll_fd(sig) is .Some(sig_fd) {
+        std.sys.Poll.register_fd(mut poll, sig_fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
+    }
+
+    std.sys.Stdio.eprintln("pulse: ready on ${cfg.host.text()}:$port")
+
+    let start_ns = std.sys.Clock.now()
+    let next_sweep = start_ns + SWEEP_NS
+    let next_sync = start_ns + SYNC_NS
+    let stopped = false
+
+    while true {
+        let timeout = next_timeout(aof.is_some(), db.volatile, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
+        let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
+        let now_ns = std.sys.Clock.now()
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        send_list.clear()
+        closed_batch.clear()
+
+        if now_ns >= next_sweep {
+            if db.volatile > 0 {
+                let _ = db.sweep(now_ms, 20000)
+            }
+            next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
+            if !listener_watched {
+                std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+                listener_watched = true
+            }
+        }
+
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == SIGNALS {
+                if std.sys.Signals.try_recv(sig)? is .Some(_) {
+                    stopped = true
+                    break
+                }
+            } else if ev.token.raw == LISTENER {
+                if !listener_watched {
+                    continue
+                }
+                loop {
+                    match accept_some(listener) {
+                        .Blocked => break,
+                        .Failed => {
+                            std.sys.Poll.deregister_fd(mut poll, listener.borrow()) ?? ()
+                            listener_watched = false
+                            break
+                        },
+                        .Client(fd) => {
+                            if client_count >= MAX_CLIENTS {
+                                reject_client(fd)
+                            } else {
+                                let ok = try {
+                                    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
+                                    true
+                                } catch {
+                                    std.sys.IoError { .. } => false
+                                }
+                                if ok {
+                                    while conns.len() <= fd.to_u64() {
+                                        conns.push(.None)
+                                    }
+                                    conns[fd.to_u64()] = .Some(conn_new(fd))
+                                    client_count += 1
+                                } else {
+                                    close_raw(fd)
+                                }
+                            }
+                        },
+                    }
+                }
+            } else {
+                if ev.token.raw > 0x7fff_ffff {
+                    continue
+                }
+                let fd = ev.token.raw.to_i32()
+                let idx = ev.token.raw
+                if idx >= conns.len() || closed_batch_has(closed_batch, fd) {
+                    continue
+                }
+                let held = std.mem.take(mut conns[idx])
+                let .Some(c) = move held else { continue }
+                let keep = handle_client(mut poll, mut c, mut db, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list)
+                if keep {
+                    conns[idx] = .Some(move c)
+                } else {
+                    close_registered(mut poll, fd)
+                    closed_batch.push(fd)
+                    client_count -= 1
+                }
+            }
+        }
+        if stopped {
+            break
+        }
+
+        if aof.is_some() {
+            append_aof(mut aof, mut db)?
+        }
+        if aof.is_some() && now_ns >= next_sync {
+            sync_aof(mut aof)?
+            next_sync = advance(next_sync, now_ns, SYNC_NS)
+        }
+
+        for i in 0..send_list.len() {
+            let fd = send_list[i]
+            let idx = fd.to_u64()
+            if idx >= conns.len() {
+                continue
+            }
+            let held = std.mem.take(mut conns[idx])
+            let .Some(c) = move held else { continue }
+            if !c.queued {
+                conns[idx] = .Some(move c)
+                continue
+            }
+            c.queued = false
+            let ok = true
+            if c.paused {
+                ok = sync_interest(mut poll, mut c)
+            } else {
+                if unsent(c) > 0 {
+                    match flush(mut c) {
+                        .Done => {
+                            c.write_wanted = false
+                            if c.closing {
+                                ok = false
+                            }
+                        },
+                        .Blocked => {
+                            c.write_wanted = true
+                        },
+                        .Failed => {
+                            ok = false
+                        },
+                    }
+                } else if c.closing {
+                    ok = false
+                }
+                if ok {
+                    ok = sync_interest(mut poll, mut c)
+                }
+            }
+            if ok {
+                conns[idx] = .Some(move c)
+            } else {
+                close_registered(mut poll, fd)
+                closed_batch.push(fd)
+                client_count -= 1
+            }
+        }
+    }
+
+    if aof.is_some() {
+        append_aof(mut aof, mut db)?
+        sync_aof(mut aof)?
+    }
+    flush_pending_once(mut conns)
+    let _ = client_count
+}
+
+priv fn handle_client(
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    mut db: pulse.db.Db,
+    now: i64,
+    readable: bool,
+    writable: bool,
+    hangup: bool,
+    failed: bool,
+    mut send_list: Vec<i32>,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if failed {
+        return false
+    }
+    if c.paused {
+        // Keep reading, or a client that sends its whole pipeline before it reads would never finish.
+        if readable && wants_read(c) {
+            match recv_some(c.fd, mut c.inbox) {
+                .Data | .Blocked => {},
+                .Closed => c.eof = true,
+            }
+        }
+        if !writable {
+            return sync_interest(mut poll, mut c)
+        }
+        match flush(mut c) {
+            .Failed => return false,
+            .Blocked => {
+                c.write_wanted = true
+                return sync_interest(mut poll, mut c)
+            },
+            .Done => {
+                c.write_wanted = false
+                c.paused = false
+                process(mut c, mut db, now)
+                if c.eof && !c.paused {
+                    c.closing = true
+                }
+                if c.closing && unsent(c) == 0 {
+                    return false
+                }
+                if c.paused {
+                    c.write_wanted = true
+                    return sync_interest(mut poll, mut c)
+                }
+                if unsent(c) > 0 {
+                    queue_send(mut send_list, mut c)
+                }
+                return sync_interest(mut poll, mut c)
+            },
+        }
+    }
+    if readable {
+        match recv_some(c.fd, mut c.inbox) {
+            .Data => {
+                process(mut c, mut db, now)
+                if c.closing && unsent(c) == 0 {
+                    return false
+                }
+                if c.paused {
+                    c.write_wanted = true
+                    return sync_interest(mut poll, mut c)
+                }
+                if unsent(c) > 0 {
+                    queue_send(mut send_list, mut c)
+                }
+                return sync_interest(mut poll, mut c)
+            },
+            .Blocked => {
+                if hangup {
+                    return false
+                }
+                if writable && unsent(c) > 0 {
+                    queue_send(mut send_list, mut c)
+                }
+                return sync_interest(mut poll, mut c)
+            },
+            .Closed => {
+                if unsent(c) == 0 {
+                    return false
+                }
+                c.closing = true
+                queue_send(mut send_list, mut c)
+                return sync_interest(mut poll, mut c)
+            },
+        }
+    }
+    if writable {
+        if unsent(c) > 0 {
+            queue_send(mut send_list, mut c)
+        } else if c.write_wanted {
+            c.write_wanted = false
+        }
+        return sync_interest(mut poll, mut c)
+    }
+    if hangup {
+        return false
+    }
+    sync_interest(mut poll, mut c)
+}
+
+priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
+    let from = c.parser.start
+    while !c.closing {
+        match c.parser.next(c.inbox.view_of()) {
+            .Need => break,
+            .Ready => {
+                let action = pulse.cmd.exec(mut db, c.parser, c.inbox.view_of(), now, mut c.outbox)
+                c.parser.finish()
+                if action is .Close {
+                    c.closing = true
+                    break
+                }
+                // The second test lets other clients in between the parts of a long pipeline.
+                if unsent(c) > MAX_OUTPUT
+                    || (c.parser.start - from > MAX_RUN && c.parser.start < c.inbox.len()) {
+                    c.paused = true
+                    c.write_wanted = true
+                    break
+                }
+            },
+            .Bad(reason) => {
+                let msg = std.bytes.Bytes.with_capacity(reason.len + 16)
+                msg.push_str("ERR ")
+                msg.push_str(reason)
+                pulse.resp.error(mut c.outbox, msg.view_of())
+                c.closing = true
+                break
+            },
+        }
+    }
+    // Moving a long unread pipeline after every pause would cost more than running it.
+    if !c.paused || c.parser.start > c.inbox.len() / 2 {
+        let gone = c.parser.compact()
+        c.inbox.consume(gone)
+    }
+    if c.inbox.cap() > MAX_OUTPUT && c.inbox.len() < RECV_MAX {
+        let rest = std.bytes.Bytes.with_capacity(c.inbox.len())
+        rest.push_bytes(c.inbox.view_of())
+        c.inbox = move rest
+    }
+}
+
+/// Paused clients may still buffer as much input as one request may take.
+priv fn wants_read(c: Conn) -> bool {
+    !c.closing && !c.eof && (!c.paused || c.inbox.len() < pulse.resp.MAX_REQUEST)
+}
+
+priv fn unsent(c: Conn) -> u64 {
+    c.outbox.len() - c.out_at
+}
+
+priv fn queue_send(mut send_list: Vec<i32>, mut c: Conn) {
+    if !c.queued {
+        c.queued = true
+        send_list.push(c.fd)
+    }
+}
+
+priv fn sync_interest(mut poll: std.sys.Poller, mut c: Conn) -> bool needs { std.sys.Poll } {
+    let want_write = c.write_wanted && unsent(c) > 0
+    let want_read = wants_read(c)
+    let want: Mode = if want_write {
+        if want_read { .WriteBoth } else { .WriteOnly }
+    } else {
+        .ReadOnly
+    }
+    if want == c.mode {
+        return true
+    }
+    let interest = match want {
+        .ReadOnly => std.sys.Interest.of(.Readable),
+        .WriteBoth => std.sys.Interest.of(.Readable).with(.Writable),
+        .WriteOnly => std.sys.Interest.of(.Writable),
+    }
+    let ok = try {
+        std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: c.fd.to_u64() }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        c.mode = want
+    }
+    ok
+}
+
+priv fn flush(mut c: Conn) -> Flush needs { std.sys.Net } {
+    while c.out_at < c.outbox.len() {
+        match send_some(c.fd, c.outbox, c.out_at) {
+            .Moved(n) => c.out_at += n,
+            .Blocked => {
+                // Give back the sent part once it outweighs the rest, so it can't pile up.
+                if c.out_at > unsent(c) {
+                    c.outbox.consume(c.out_at)
+                    c.out_at = 0
+                }
+                return .Blocked
+            },
+            .Failed => return .Failed,
+        }
+    }
+    c.outbox.clear()
+    c.out_at = 0
+    if c.outbox.cap() > MAX_OUTPUT {
+        c.outbox = std.bytes.Bytes.new()
+    }
+    .Done
+}
+
+priv fn accept_some(listener: std.os.Fd) -> Accept needs { std.sys.Net } {
+    let got: Accept = try {
+        let fd = std.sys.Net.accept_nonblocking(listener)?
+        .Client(std.os.into_raw(move fd))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Blocked } else { .Failed }
+    }
+    got
+}
+
+priv fn recv_some(fd: i32, mut into: std.bytes.Bytes) -> Recv needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Recv = try {
+        let n = std.sys.Net.recv_upto(f, mut into, RECV_MAX)?
+        if n == 0 { .Closed } else { .Data }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Blocked } else { .Closed }
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn send_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> SendStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: SendStep = try {
+        let n = std.sys.Net.send_from(f, tx, from)?
+        if n == 0 { .Failed } else { .Moved(n) }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Blocked } else { .Failed }
+    }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn close_registered(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_raw(fd)
+}
+
+priv fn reject_client(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let _ = try {
+        std.sys.Net.send(f, b"-ERR max number of clients reached\r\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn closed_batch_has(list: Vec<i32>, fd: i32) -> bool {
+    for i in 0..list.len() {
+        if list[i] == fd {
+            return true
+        }
+    }
+    false
+}
+
+priv fn close_conns(mut conns: Vec<Option<Conn>>) needs { std.sys.Net } {
+    for i in 0..conns.len() {
+        let held = std.mem.take(mut conns[i])
+        let .Some(c) = move held else { continue }
+        close_raw(c.fd)
+    }
+}
+
+priv fn flush_pending_once(mut conns: Vec<Option<Conn>>) needs { std.sys.Net } {
+    for i in 0..conns.len() {
+        let held = std.mem.take(mut conns[i])
+        let .Some(c) = move held else { continue }
+        if c.outbox.len() > c.out_at {
+            let _ = flush(mut c)
+        }
+        conns[i] = .Some(move c)
+    }
+}
+
+priv fn next_timeout(aof_on: bool, volatile: u64, listener_stopped: bool, next_sweep: u64, next_sync: u64, now_ns: u64) -> Option<u64> {
+    let due: Option<u64> = .None
+    if volatile > 0 || listener_stopped {
+        due = .Some(next_sweep)
+    }
+    if aof_on {
+        due = match due {
+            .None => .Some(next_sync),
+            .Some(d) => .Some(if next_sync < d { next_sync } else { d }),
+        }
+    }
+    match due {
+        .None => .None,
+        .Some(d) => if d <= now_ns { .Some(0) } else { .Some(d - now_ns) },
+    }
+}
+
+priv fn advance(deadline: u64, now_ns: u64, interval: u64) -> u64 {
+    if deadline > now_ns {
+        return deadline
+    }
+    let behind = now_ns - deadline
+    let steps = behind / interval + 1
+    deadline + steps * interval
+}
+
+priv fn close_aof(move aof: Option<pulse.aof.Aof>) needs { std.sys.Fs } {
+    let .Some(a) = move aof else { return }
+    pulse.aof.Aof.close(move a)
+}
+
+priv fn append_aof(mut aof: Option<pulse.aof.Aof>, mut db: pulse.db.Db) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = std.mem.take(mut aof)
+    let .Some(a) = move held else { return }
+    let outcome: Option<std.sys.IoError> = try {
+        a.append(mut db)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut aof, .Some(move a))
+    close_aof(move evicted)
+    match outcome {
+        .None => {}
+        .Some(err) => fail err,
+    }
+}
+
+priv fn sync_aof(mut aof: Option<pulse.aof.Aof>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = std.mem.take(mut aof)
+    let .Some(a) = move held else { return }
+    let outcome: Option<std.sys.IoError> = try {
+        a.sync()?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut aof, .Some(move a))
+    close_aof(move evicted)
+    match outcome {
+        .None => {}
+        .Some(err) => fail err,
+    }
+}

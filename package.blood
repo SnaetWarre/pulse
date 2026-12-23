@@ -1,0 +1,7 @@
+Package {
+    name: "pulse"
+    version: "0.1.0"
+    src: "src"
+    entry: "pulse.main"
+    toolchain: "0.0.20"
+}

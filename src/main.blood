@@ -1,0 +1,122 @@
+namespace pulse
+
+priv const HELP: str = "Usage: pulse [options]\n  --host <ipv4|localhost>  bind address (default 127.0.0.1)\n  --port <0..65535>        listen port (default 6379)\n  --aof <path>             append-only file\n  --help                   show this help\n  --version                show the version\n"
+
+pub enum Command {
+    Run(pulse.server.Config)
+    Help
+    Version
+    Error(str)
+}
+
+priv fn parse_port(s: str) -> Option<u16> {
+    if s.len == 0 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..s.len {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        n = n * 10 + (b - 48u8).to_u64()
+        if n > 65535 {
+            return .None
+        }
+    }
+    .Some(n.to_u16())
+}
+
+/// Parses the process arguments after the program name. Pure, so it is unit tested directly.
+pub fn parse_args(args: Vec<str>) -> Command {
+    let host = std.sys.Ipv4Addr.LOCALHOST
+    let port: u16 = 6379
+    let aof: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--help" {
+            return .Help
+        } else if arg == "--version" {
+            return .Version
+        } else if arg == "--host" {
+            if args.len() - i < 2 {
+                return .Error("missing value for --host")
+            }
+            let text = args[i + 1]
+            if text == "localhost" {
+                host = std.sys.Ipv4Addr.LOCALHOST
+            } else {
+                let parsed: Option<std.sys.Ipv4Addr> = try {
+                    Option.Some(std.sys.Ipv4Addr.parse(text)?)
+                } catch {
+                    std.Malformed { .. } => Option.None
+                }
+                match parsed {
+                    .None => return .Error("invalid host: $text"),
+                    .Some(value) => host = value,
+                }
+            }
+            i += 2
+        } else if arg == "--port" {
+            if args.len() - i < 2 {
+                return .Error("missing value for --port")
+            }
+            let text = args[i + 1]
+            match parse_port(text) {
+                .None => return .Error("invalid port: $text"),
+                .Some(value) => port = value,
+            }
+            i += 2
+        } else if arg == "--aof" {
+            if args.len() - i < 2 {
+                return .Error("missing value for --aof")
+            }
+            let text = args[i + 1]
+            if text.len == 0 {
+                return .Error("invalid AOF path")
+            }
+            aof = .Some(text.clone())
+            i += 2
+        } else {
+            return .Error("unknown option: $arg")
+        }
+    }
+    .Run(pulse.server.Config { host, port, aof })
+}
+
+priv fn print_out(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    match parse_args(args) {
+        .Help => print_out(HELP),
+        .Version => print_out("pulse 0.1.0\n"),
+        .Error(message) => {
+            std.sys.Stdio.eprintln("pulse: $message")
+            2
+        },
+        .Run(cfg) => {
+            try {
+                pulse.server.run(cfg)?
+                0
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("pulse: ${std.sys.IoError { path: path.clone(), kind }}")
+                    1
+                },
+                pulse.aof.Corrupt { at } => {
+                    std.sys.Stdio.eprintln("pulse: AOF is corrupt at byte $at")
+                    1
+                },
+            }
+        },
+    }
+}
