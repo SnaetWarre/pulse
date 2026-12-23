@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 PULSE_BIN="$ROOT/pulse"
 
-for cmd in redis-server redis-benchmark python3 taskset; do
+for cmd in redis-server redis-benchmark python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "bench.sh: missing $cmd on PATH (redis-server and redis-tools packages, or brew install redis)" >&2
     exit 1
@@ -28,18 +28,20 @@ if ! [[ "$RUNS" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
-mapfile -t CPUS < <(python3 - <<'PY'
-import os
-for cpu in sorted(os.sched_getaffinity(0))[:2]:
-    print(cpu)
-PY
-)
-if (( ${#CPUS[@]} < 2 )); then
-  echo "bench.sh: need at least two CPUs to pin server and client separately" >&2
-  exit 1
+# Linux can pin the server and the client to one CPU each. macOS can't.
+PIN_SERVER=()
+PIN_CLIENT=()
+PINNING="not pinned"
+if command -v taskset >/dev/null 2>&1; then
+  read -r SERVER_CPU CLIENT_CPU < <(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+  if [[ -z "${CLIENT_CPU:-}" ]]; then
+    echo "bench.sh: need at least two CPUs to pin server and client separately" >&2
+    exit 1
+  fi
+  PIN_SERVER=(taskset -c "$SERVER_CPU")
+  PIN_CLIENT=(taskset -c "$CLIENT_CPU")
+  PINNING="server pinned to $SERVER_CPU, client pinned to $CLIENT_CPU"
 fi
-SERVER_CPU="${CPUS[0]}"
-CLIENT_CPU="${CPUS[1]}"
 
 TMPROOT="$(mktemp -d "${TMPDIR:-/tmp}/pulse-bench.XXXXXX")"
 RESULTS="$TMPROOT/results.tsv"
@@ -51,8 +53,8 @@ is_alive() {
   local pid="$1"
   kill -0 "$pid" 2>/dev/null || return 1
   local state
-  state="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)"
-  [[ "$state" != "Z" ]]
+  state="$(ps -o state= -p "$pid" 2>/dev/null || true)"
+  [[ -n "$state" && "$state" != Z* ]]
 }
 
 stop_server() {
@@ -128,7 +130,7 @@ start_pulse() {
   if [[ "$persistence" == "aof" ]]; then
     args+=(--aof "$dir/appendonly.aof")
   fi
-  taskset -c "$SERVER_CPU" "$PULSE_BIN" "${args[@]}" >"$dir/out" 2>"$dir/err" &
+  ${PIN_SERVER[@]+"${PIN_SERVER[@]}"} "$PULSE_BIN" "${args[@]}" >"$dir/out" 2>"$dir/err" &
   SERVER_PID=$!
   local i
   for ((i = 0; i < 500; i++)); do
@@ -158,7 +160,7 @@ start_redis() {
   else
     args+=(--appendonly no)
   fi
-  taskset -c "$SERVER_CPU" redis-server "${args[@]}" >"$dir/out" 2>"$dir/err" &
+  ${PIN_SERVER[@]+"${PIN_SERVER[@]}"} redis-server "${args[@]}" >"$dir/out" 2>"$dir/err" &
   SERVER_PID=$!
   local i
   for ((i = 0; i < 500; i++)); do
@@ -198,9 +200,9 @@ run_bench() {
     lpop|rpop) fill=(-n "$n" -d 64 -t lpush) ;;
   esac
   if (( ${#fill[@]} )); then
-    taskset -c "$CLIENT_CPU" redis-benchmark -h 127.0.0.1 -p "$port" -c 50 -P 16 -q "${fill[@]}" >/dev/null 2>"$dir/bench.err"
+    ${PIN_CLIENT[@]+"${PIN_CLIENT[@]}"} redis-benchmark -h 127.0.0.1 -p "$port" -c 50 -P 16 -q "${fill[@]}" >/dev/null 2>"$dir/bench.err"
   fi
-  taskset -c "$CLIENT_CPU" redis-benchmark \
+  ${PIN_CLIENT[@]+"${PIN_CLIENT[@]}"} redis-benchmark \
     -h 127.0.0.1 -p "$port" -n "$n" -c 50 -d 64 -r 100000 \
     -P "$pipe" -t "$cmd" --csv >"$csv" 2>"$dir/bench.err"
   stop_server
@@ -233,7 +235,10 @@ done
 PULSE_VERSION="$("$PULSE_BIN" --version 2>&1 || true)"
 REDIS_VERSION="$(redis-server --version 2>&1 || true)"
 BENCH_VERSION="$(redis-benchmark --version 2>&1 || true)"
-CPU_MODEL="$(awk -F: '/model name/ {sub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo || true)"
+CPU_MODEL="$(awk -F: '/model name/ {sub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+if [[ -z "$CPU_MODEL" ]]; then
+  CPU_MODEL="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+fi
 if [[ -z "$CPU_MODEL" ]]; then
   CPU_MODEL="$(uname -m)"
 fi
@@ -246,7 +251,7 @@ echo "- Redis server: $REDIS_VERSION"
 echo "- redis-benchmark: $BENCH_VERSION"
 echo "- CPU: $CPU_MODEL"
 echo "- Kernel: $KERNEL"
-echo "- CPUs: server pinned to $SERVER_CPU, client pinned to $CLIENT_CPU"
+echo "- CPUs: $PINNING"
 echo "- Settings: N=$N with -P 16 and N/5 with -P 1, c=50, d=64, r=100000, runs=$RUNS (median reported)"
 echo "- Before GET, 500,000 random SETs fill the keys. Before LPOP and RPOP, LPUSH adds one item per pop."
 echo "- Persistence: off and AOF everysec"
@@ -254,11 +259,11 @@ echo
 echo "Command lines:"
 echo
 echo '```'
-echo "taskset -c $SERVER_CPU $PULSE_BIN --host 127.0.0.1 --port <port>"
-echo "taskset -c $SERVER_CPU $PULSE_BIN --host 127.0.0.1 --port <port> --aof <dir>/appendonly.aof"
-echo "taskset -c $SERVER_CPU redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly no"
-echo "taskset -c $SERVER_CPU redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly yes --appendfsync everysec"
-echo "taskset -c $CLIENT_CPU redis-benchmark -h 127.0.0.1 -p <port> -n <N> -c 50 -d 64 -r 100000 -P <1|16> -t <command> --csv"
+echo "./pulse --host 127.0.0.1 --port <port>"
+echo "./pulse --host 127.0.0.1 --port <port> --aof <dir>/appendonly.aof"
+echo "redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly no"
+echo "redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly yes --appendfsync everysec"
+echo "redis-benchmark -h 127.0.0.1 -p <port> -n <N> -c 50 -d 64 -r 100000 -P <1|16> -t <command> --csv"
 echo '```'
 echo
 python3 - "$RESULTS" "$RUNS" <<'PY'
