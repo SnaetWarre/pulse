@@ -204,7 +204,10 @@ pub fn Db.warm(mut db: Db, buf: [u8], from: u64) -> u64 {
     db.peek.pos = from
     let seen: u64 = 0
     while seen < 16 && db.peek.whole(buf) {
-        if db.peek.argc() > 1 { db.ahead.push(hash_of(db, db.peek.arg(buf, 1))) }
+        // Hashing a long argument costs more than the wait it could save, and it may not be a key.
+        if db.peek.argc() > 1 && db.peek.arg(buf, 1).len() <= 256 {
+            db.ahead.push(hash_of(db, db.peek.arg(buf, 1)))
+        }
         db.peek.finish()
         seen += 1
     }

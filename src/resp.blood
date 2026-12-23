@@ -337,6 +337,8 @@ pub fn Parser.finish(mut p: Parser) {
 /// its buffer (`Bytes.consume`).
 pub fn Parser.compact(mut p: Parser) -> u64 {
     let gone = p.start
+    // Without this, every read of a request with a million arguments would walk all of them.
+    if gone == 0 { return 0 }
     p.pos -= gone
     p.start = 0
     let i: u64 = 0u64

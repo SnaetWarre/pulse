@@ -20,7 +20,7 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - `let` is mutable. Parameters borrow unless marked `mut` or `move`, and the call repeats the marker: `f(mut x, move y)`. A method receiver needs no marker.
 - `let .Some(i) = f() else { return }`, `if f() is .Some(v) { .. }`, `f() ?? 0`.
 - Catch a struct error with `std.sys.IoError { kind, .. } => kind is .WouldBlock`.
-- Copy a slice into an owner: `k.to_vec()`. Compare slices: `a.eq(b)`. `[u8]` fills from `b"a\x00\xff"`.
+- Copy a slice into an owner: `k.to_vec()`, but not on a hot path (see Performance). Compare slices: `a.eq(b)`. `[u8]` fills from `b"a\x00\xff"`.
 - To fill a `Vec<u8>` struct field from a byte literal, bind it first: `let t: Vec<u8> = b"xy"`.
 - Untrusted keys go in `std.SecureMap` (keyed SipHash). Plain `Map` has no seed. Look up by slice without allocating: `m.index_of_slice_opt(k)`, then `m.values_view()[i]` or `let vs = m.values_view_mut()` and `vs[i].field.push(..)`.
 - `SecureMap` keeps insertion order until a `remove`, which moves the last entry into the hole.

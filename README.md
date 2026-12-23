@@ -104,7 +104,7 @@ Pulse against Redis 7.0.15 with `redis-benchmark`, both limited to one CPU core 
 | `RPOP` | on | 756k | 471k | 1.61 | 1.11 ms | 2.56 ms |
 | `HSET` | on | 651k | 301k | 2.16 | 1.46 ms | 6.43 ms |
 
-**With one command per round trip, it is a tie.** Redis is slightly ahead in 11 of the 16 rows. Nearly all the time goes to the kernel's network code and to `redis-benchmark` itself, which uses one thread. Pulse has the lower 99th percentile latency in every row.
+**With one command per round trip, it is a tie.** Redis is slightly ahead in 10 of the 16 rows and one is even. Nearly all the time goes to the kernel's network code and to `redis-benchmark` itself, which uses one thread. Pulse has the lower 99th percentile latency in every row.
 
 <details>
 <summary>Results with one command per round trip</summary>
