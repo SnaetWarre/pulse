@@ -1,0 +1,657 @@
+/// Linux io_uring transport for Pulse, chosen at startup when the kernel provides the ring.
+/// Falls back to the epoll server in server.blood when Uring.open returns None.
+namespace pulse.server
+
+priv const U_TAG_SHIFT: u64 = 58u64
+priv const U_TAG_ACCEPT: u64 = 0u64
+priv const U_TAG_RECV: u64 = 1u64
+priv const U_TAG_SEND: u64 = 3u64
+priv const U_TAG_SIGNAL: u64 = 4u64
+priv const U_TAG_TIMEOUT: u64 = 5u64
+priv const U_TAG_CANCEL: u64 = 6u64
+priv const U_ID_MASK: u64 = 0xffff_ffffu64
+priv const U_GEN_MASK: u64 = 0x03ff_ffffu64
+priv const U_ACCEPT_UD: u64 = 0u64
+priv const U_SIGNAL_UD: u64 = U_TAG_SIGNAL << U_TAG_SHIFT
+priv const U_CANCEL_UD: u64 = U_TAG_CANCEL << U_TAG_SHIFT
+priv const U_SWEEP_NS: u64 = 100_000_000u64
+priv const U_SYNC_NS: u64 = 1_000_000_000u64
+priv const U_MAX_CQES: u32 = 1024u32
+priv const U_LINUX_ENOBUFS: i32 = -105i32
+priv const U_LINUX_ECANCELED: i32 = -125i32
+
+@inline
+priv fn u_ud(tag: u64, gen: u64, id: u64) -> u64 {
+    ((tag & 7u64) << U_TAG_SHIFT) | ((gen & U_GEN_MASK) << 32u64) | (id & U_ID_MASK)
+}
+
+@inline
+priv fn u_tag(ud: u64) -> u64 {
+    (ud >> U_TAG_SHIFT) & 7u64
+}
+
+@inline
+priv fn u_id(ud: u64) -> u64 {
+    ud & U_ID_MASK
+}
+
+@inline
+priv fn u_gen(ud: u64) -> u64 {
+    (ud >> 32u64) & U_GEN_MASK
+}
+
+priv struct USlot {
+    c: Conn
+    rx_armed: bool = false
+    rx_cancel: bool = false
+    rx_ud: u64 = 0u64
+    tx_inflight: bool = false
+}
+
+priv fn u_slot_new(fd: i32) -> USlot {
+    USlot { c: conn_new(fd) }
+}
+
+@inline
+priv fn u_take_bytes(mut b: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = move b
+    b = std.bytes.Bytes.new()
+    out
+}
+
+priv fn u_push_accept(mut ring: std.sys.Uring, listener_raw: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(listener_raw)
+    let ok: bool = match std.sys.Net.native_fd(f) {
+        .Some { value: nat } => ring.push_accept(nat, ud),
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn u_push_recv(mut ring: std.sys.Uring, fd: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let ok: bool = match std.sys.Net.native_fd(f) {
+        .Some { value: nat } => ring.push_recv_mshot(nat, ud),
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn u_push_send(mut ring: std.sys.Uring, fd: i32, move buf: std.bytes.Bytes, from: u64, ud: u64) -> std.sys.UringSendPush needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    let res: std.sys.UringSendPush = match std.sys.Net.native_fd(f) {
+        .Some { value: nat } => ring.push_send(nat, move buf, from, ud),
+        .None => std.sys.UringSendPush.Full { buf: move buf },
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn u_push_poll_raw(mut ring: std.sys.Uring, raw: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(raw)
+    let ok: bool = match std.sys.Net.native_fd(f) {
+        .Some { value: nat } => ring.push_poll_mshot(nat, ud),
+        .None => false,
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn u_tune_tcp(ring: std.sys.Uring, fd: i32) needs { std.sys.Net } {
+    let f: std.os.Fd = std.os.from_raw(fd)
+    match std.sys.Net.native_fd(f) {
+        .Some { value: nat } => ring.tune_tcp(nat),
+        .None => (),
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn u_push_accept_retry(mut ring: std.sys.Uring, listener_raw: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let tries: u32 = 0u32
+    while tries < 16u32 {
+        if u_push_accept(mut ring, listener_raw, ud) {
+            return true
+        }
+        ring.commit_cq()
+        let _ = ring.submit_and_wait(0u32)
+        tries += 1u32
+    }
+    false
+}
+
+priv fn u_push_recv_retry(mut ring: std.sys.Uring, fd: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let tries: u32 = 0u32
+    while tries < 16u32 {
+        if u_push_recv(mut ring, fd, ud) {
+            return true
+        }
+        ring.commit_cq()
+        let _ = ring.submit_and_wait(0u32)
+        tries += 1u32
+    }
+    false
+}
+
+priv fn u_push_poll_raw_retry(mut ring: std.sys.Uring, raw: i32, ud: u64) -> bool needs { std.sys.Net } {
+    let tries: u32 = 0u32
+    while tries < 16u32 {
+        if u_push_poll_raw(mut ring, raw, ud) {
+            return true
+        }
+        ring.commit_cq()
+        let _ = ring.submit_and_wait(0u32)
+        tries += 1u32
+    }
+    false
+}
+
+priv fn u_push_send_retry(mut ring: std.sys.Uring, fd: i32, move buf: std.bytes.Bytes, from: u64, ud: u64) -> std.sys.UringSendPush needs { std.sys.Net } {
+    let tries: u32 = 0u32
+    while tries < 16u32 {
+        let res = u_push_send(mut ring, fd, move buf, from, ud)
+        match res {
+            .Queued => return std.sys.UringSendPush.Queued,
+            .Empty { buf: b } => return std.sys.UringSendPush.Empty { buf: move b },
+            .Full { buf: b } => {
+                ring.commit_cq()
+                let _ = ring.submit_and_wait(0u32)
+                buf = move b
+                tries += 1u32
+            },
+        }
+    }
+    std.sys.UringSendPush.Full { buf: move buf }
+}
+
+priv fn u_cancel_recv_retry(mut ring: std.sys.Uring, target_ud: u64) -> bool {
+    let tries: u32 = 0u32
+    while tries < 16u32 {
+        if ring.push_cancel_recv(target_ud, U_CANCEL_UD) {
+            return true
+        }
+        ring.commit_cq()
+        let _ = ring.submit_and_wait(0u32)
+        tries += 1u32
+    }
+    false
+}
+
+priv fn u_push_timeout_retry(mut ring: std.sys.Uring, delay_ns: u64, ud: u64) -> bool {
+    let tries: u32 = 0u32
+    while tries < 16u32 {
+        if ring.push_timeout(delay_ns, ud) {
+            return true
+        }
+        ring.commit_cq()
+        let _ = ring.submit_and_wait(0u32)
+        tries += 1u32
+    }
+    false
+}
+
+priv fn u_close_fd(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn u_close_slots(mut slots: Vec<Option<USlot>>) needs { std.sys.Net } {
+    for i in 0..slots.len() {
+        let held = std.mem.take(mut slots[i])
+        let .Some(us) = move held else { continue }
+        u_close_fd(us.c.fd)
+    }
+}
+
+priv fn u_kick_send(mut ring: std.sys.Uring, mut us: USlot, fd: i32) -> bool needs { std.sys.Net } {
+    if us.tx_inflight || us.c.outbox.len() == 0u64 {
+        return true
+    }
+    let ud: u64 = u_ud(U_TAG_SEND, 0u64, fd.to_u64())
+    let out: std.bytes.Bytes = u_take_bytes(mut us.c.outbox)
+    match u_push_send_retry(mut ring, fd, move out, 0u64, ud) {
+        .Queued => {
+            us.tx_inflight = true
+            true
+        },
+        .Empty { buf: b } => {
+            us.c.outbox = move b
+            true
+        },
+        .Full { buf: b } => {
+            us.c.outbox = move b
+            false
+        },
+    }
+}
+
+/// Keeps the socket's receive op consistent with what the connection may read now.
+/// Returns true when the connection is ready to close.
+priv fn u_sync_rx(mut ring: std.sys.Uring, mut us: USlot, idx: u64, lim: Limits) -> bool needs { std.sys.Net } {
+    let want_read: bool = !us.c.closing && !us.c.eof
+        && !((us.c.paused || us.tx_inflight) && us.c.inbox.len() >= lim.input)
+    if !want_read && us.rx_armed && !us.rx_cancel {
+        if u_cancel_recv_retry(mut ring, us.rx_ud) {
+            us.rx_cancel = true
+        }
+    }
+    if want_read && !us.rx_armed && !us.rx_cancel {
+        let ud: u64 = u_ud(U_TAG_RECV, 0u64, idx)
+        if u_push_recv_retry(mut ring, us.c.fd, ud) {
+            us.rx_armed = true
+            us.rx_ud = ud
+        }
+    }
+    us.c.closing && us.c.outbox.len() == 0u64 && !us.tx_inflight && !us.rx_armed
+}
+
+/// Runs the io_uring server against an already bound listener. Returns false before serving
+/// when io_uring is unavailable, so the caller falls back to the epoll server.
+pub fn try_serve_uring(
+    cfg: Config,
+    listener: std.os.Fd,
+    sig: std.sys.SignalWatcher,
+    mut db: pulse.db.Db,
+    mut aof: Option<pulse.aof.Aof>,
+    port: u16,
+) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener_raw: i32 = std.os.BorrowedFd.raw_fd(listener.borrow())
+    let opened: Option<std.sys.Uring> = {
+        let lf: std.os.Fd = std.os.from_raw(listener_raw)
+        let o: Option<std.sys.Uring> = match std.sys.Net.native_fd(lf) {
+            .Some { value: lnat } => std.sys.Uring.open(lnat),
+            .None => Option.None,
+        }
+        let _ = std.os.into_raw(move lf)
+        o
+    }
+    let ring: std.sys.Uring = match move opened {
+        .Some { value: r } => r,
+        .None => return false,
+    }
+
+    let slots: Vec<Option<USlot>> = Vec.with_capacity(64)
+    defer u_close_slots(mut slots)
+    defer std.sys.Uring.close(move ring)
+
+    let lim = Limits {}
+    let send_list: Vec<i32> = Vec.with_capacity(256)
+    let client_count: u64 = 0u64
+    let listener_watched: bool = true
+    let sig_raw: i32 = -1i32
+    match std.sys.Signals.poll_fd(sig) {
+        .Some { value: sf } => sig_raw = std.os.BorrowedFd.raw_fd(sf),
+        .None => (),
+    }
+    let signal_armed: bool = if sig_raw >= 0 { u_push_poll_raw_retry(mut ring, sig_raw, U_SIGNAL_UD) } else { false }
+
+    let mut_accept_ok: bool = u_push_accept_retry(mut ring, listener_raw, U_ACCEPT_UD)
+    if !mut_accept_ok {
+        return false
+    }
+
+    std.sys.Stdio.eprintln("pulse: ready on ${cfg.host.text()}:$port")
+
+    let start_ns: u64 = std.sys.Clock.now()
+    let next_sweep: u64 = start_ns + U_SWEEP_NS
+    let next_sync: u64 = start_ns + U_SYNC_NS
+    let stopped: bool = false
+    let cqe_more: bool = false
+    let timeout_armed: bool = false
+    let timeout_until: u64 = 0u64
+    let timeout_gen: u64 = 1u64
+
+    while !stopped {
+        let pre_ns: u64 = std.sys.Clock.now()
+        let pre_ms: i64 = std.sys.Clock.wall().ns / 1_000_000
+        let did_timer: bool = false
+        if pre_ns >= next_sweep {
+            if db.volatile > 0u64 {
+                let _ = db.sweep(pre_ms, 20000u64)
+            }
+            next_sweep = advance(next_sweep, pre_ns, U_SWEEP_NS)
+            if !listener_watched {
+                if u_push_accept_retry(mut ring, listener_raw, U_ACCEPT_UD) {
+                    listener_watched = true
+                }
+            }
+        }
+        if aof.is_some() && pre_ns >= next_sync {
+            sync_aof(mut aof)?
+            next_sync = advance(next_sync, pre_ns, U_SYNC_NS)
+            did_timer = true
+        }
+
+        let delay_opt: Option<u64> = next_timeout(aof.is_some(), db.volatile, !listener_watched, next_sweep, next_sync, pre_ns)
+        match delay_opt {
+            .None => (),
+            .Some { value: delay } => {
+                if delay == 0u64 {
+                    // Timers are already due; do not block in the kernel.
+                    did_timer = true
+                } else if !timeout_armed || pre_ns + delay + 1_000_000u64 < timeout_until {
+                    timeout_gen = if timeout_gen >= U_GEN_MASK - 1u64 { 1u64 } else { timeout_gen + 1u64 }
+                    let tud: u64 = u_ud(U_TAG_TIMEOUT, timeout_gen, 0u64)
+                    if u_push_timeout_retry(mut ring, delay, tud) {
+                        timeout_armed = true
+                        timeout_until = pre_ns + delay
+                    }
+                }
+            },
+        }
+
+        let min_complete: u32 = if cqe_more || did_timer { 0u32 } else { 1u32 }
+        let rc: i32 = ring.submit_and_wait(min_complete)
+        if rc < 0 {
+            if rc == -std.os.EINTR || rc == -std.os.EBUSY || rc == -std.os.EAGAIN || rc == -std.os.ENOMEM {
+                continue
+            }
+            fail std.sys.io_of(-rc, "io_uring enter")
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000
+        if now_ns >= next_sweep {
+            if db.volatile > 0u64 {
+                let _ = db.sweep(now_ms, 20000u64)
+            }
+            next_sweep = advance(next_sweep, now_ns, U_SWEEP_NS)
+            if !listener_watched {
+                if u_push_accept_retry(mut ring, listener_raw, U_ACCEPT_UD) {
+                    listener_watched = true
+                }
+            }
+        }
+
+        cqe_more = false
+        send_list.clear()
+        let cqes: u32 = 0u32
+        loop {
+            if cqes >= U_MAX_CQES {
+                cqe_more = true
+                break
+            }
+            let cqe: std.sys.UringCqe = ring.pop_cqe()
+            if !cqe.ok {
+                break
+            }
+            cqes += 1u32
+            let ud: u64 = cqe.user_data
+            let tag: u64 = u_tag(ud)
+            let id: u64 = u_id(ud)
+            let gen: u64 = u_gen(ud)
+            let has_buf: bool = (cqe.flags & std.sys.URING_CQE_F_BUFFER) != 0u32
+            let bid: u16 = (cqe.flags >> 16u32).to_u16()
+            let more: bool = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
+
+            if cqe.has_send_buf {
+                let fd: i32 = id.to_i32()
+                let buf: std.bytes.Bytes = ring.take_send_buf()
+                let idx: u64 = id
+                if idx < slots.len() {
+                    let held = std.mem.take(mut slots[idx])
+                    let .Some(us) = move held else { continue }
+                    {
+                            us.tx_inflight = false
+                            if cqe.res < 0 || cqe.res == 0 {
+                                us.c.closing = true
+                                us.c.outbox = std.bytes.Bytes.new()
+                                let _ = u_sync_rx(mut ring, mut us, idx, lim)
+                                let close_now: bool = us.c.closing && us.c.outbox.len() == 0u64 && !us.tx_inflight && !us.rx_armed
+                                if close_now {
+                                    u_close_fd(us.c.fd)
+                                    client_count -= 1u64
+                                } else {
+                                    slots[idx] = .Some(move us)
+                                }
+                            } else {
+                                let advanced: u64 = cqe.res.to_u64()
+                                if advanced < buf.len() {
+                                    if advanced > 0u64 {
+                                        buf.consume(advanced)
+                                    }
+                                    match u_push_send_retry(mut ring, fd, move buf, 0u64, u_ud(U_TAG_SEND, 0u64, idx)) {
+                                        .Queued => us.tx_inflight = true,
+                                        .Empty { buf: b } => us.c.outbox = move b,
+                                        .Full { buf: b } => {
+                                            us.c.outbox = move b
+                                            let _ = u_sync_rx(mut ring, mut us, idx, lim)
+                                        },
+                                    }
+                                    let _ = u_sync_rx(mut ring, mut us, idx, lim)
+                                    slots[idx] = .Some(move us)
+                                } else {
+                                    buf.clear()
+                                    if us.c.outbox.len() == 0u64 {
+                                        us.c.outbox = move buf
+                                    }
+                                    if us.c.paused {
+                                        us.c.paused = false
+                                        us.c.write_wanted = false
+                                    }
+                                    if !us.c.closing {
+                                        if us.c.inbox.len() > 0u64 {
+                                            process(mut us.c, mut db, now_ms, lim)
+                                            if unsent(us.c) > 0u64 {
+                                                queue_send(mut send_list, mut us.c)
+                                            }
+                                        }
+                                        if us.c.eof && !us.c.paused && !us.c.closing {
+                                            us.c.closing = true
+                                        }
+                                    }
+                                    let close_now: bool = u_sync_rx(mut ring, mut us, idx, lim)
+                                    if close_now {
+                                        u_close_fd(us.c.fd)
+                                        client_count -= 1u64
+                                    } else {
+                                        slots[idx] = .Some(move us)
+                                    }
+                                }
+                            }
+                    }
+                }
+                continue
+            }
+
+            if tag == U_TAG_ACCEPT {
+                if cqe.res >= 0 {
+                    let cfd: i32 = cqe.res
+                    if listener_watched {
+                        if !u_push_accept_retry(mut ring, listener_raw, U_ACCEPT_UD) {
+                            listener_watched = false
+                        }
+                    }
+                    if client_count >= MAX_CLIENTS {
+                        reject_client(cfd)
+                    } else {
+                        u_tune_tcp(ring, cfd)
+                        let cidx: u64 = cfd.to_u64()
+                        if slots.len() <= cidx {
+                            slots.reserve(cidx + 1u64 - slots.len())
+                            while slots.len() <= cidx {
+                                slots.push(.None)
+                            }
+                        }
+                        let us: USlot = u_slot_new(cfd)
+                        let rud: u64 = u_ud(U_TAG_RECV, 0u64, cidx)
+                        if u_push_recv_retry(mut ring, cfd, rud) {
+                            us.rx_armed = true
+                            us.rx_ud = rud
+                            slots[cidx] = .Some(move us)
+                            client_count += 1u64
+                        } else {
+                            u_close_fd(cfd)
+                        }
+                    }
+                } else {
+                    listener_watched = false
+                }
+                continue
+            }
+
+            if tag == U_TAG_SIGNAL {
+                loop {
+                    match std.sys.Signals.try_recv(sig)? {
+                        .Some { .. } => stopped = true,
+                        .None => break,
+                    }
+                }
+                if !more {
+                    signal_armed = false
+                }
+                continue
+            }
+
+            if tag == U_TAG_TIMEOUT {
+                if gen == timeout_gen {
+                    timeout_armed = false
+                }
+                continue
+            }
+
+            if tag == U_TAG_CANCEL {
+                if has_buf {
+                    ring.recycle_buf(bid)
+                }
+                continue
+            }
+
+            if tag == U_TAG_RECV {
+                let idx: u64 = id
+                if idx >= slots.len() {
+                    if has_buf {
+                        ring.recycle_buf(bid)
+                    }
+                    continue
+                }
+                let held = std.mem.take(mut slots[idx])
+                if held.is_none() {
+                    if has_buf {
+                        ring.recycle_buf(bid)
+                    }
+                    continue
+                }
+                let .Some(us) = move held else { continue }
+                {
+                        if has_buf {
+                            if !us.c.closing && cqe.res > 0 {
+                                ring.copy_buf_into(bid, cqe.res.to_u32(), mut us.c.inbox)
+                            }
+                            ring.recycle_buf(bid)
+                        }
+                        if !more {
+                            us.rx_armed = false
+                            us.rx_cancel = false
+                        }
+                        if cqe.res > 0 {
+                            if !us.c.closing {
+                                if !us.c.paused && !us.tx_inflight {
+                                    process(mut us.c, mut db, now_ms, lim)
+                                    if unsent(us.c) > 0u64 {
+                                        queue_send(mut send_list, mut us.c)
+                                    }
+                                }
+                            }
+                        } else if cqe.res == 0 {
+                            us.c.eof = true
+                            if !us.c.closing && !us.c.paused && !us.tx_inflight {
+                                if us.c.inbox.len() > 0u64 {
+                                    process(mut us.c, mut db, now_ms, lim)
+                                    if unsent(us.c) > 0u64 {
+                                        queue_send(mut send_list, mut us.c)
+                                    }
+                                }
+                                if !us.c.paused && !us.c.closing {
+                                    us.c.closing = true
+                                }
+                            }
+                        } else {
+                            let transient: bool = cqe.res == U_LINUX_ENOBUFS
+                                || cqe.res == U_LINUX_ECANCELED
+                                || cqe.res == -std.os.EAGAIN
+                                || cqe.res == -std.os.EINTR
+                            if !transient {
+                                us.c.eof = true
+                                if !us.c.closing && !us.c.paused && !us.tx_inflight {
+                                    if !us.c.paused && !us.c.closing {
+                                        us.c.closing = true
+                                    }
+                                }
+                            }
+                        }
+                        let close_now: bool = u_sync_rx(mut ring, mut us, idx, lim)
+                        if close_now {
+                            u_close_fd(us.c.fd)
+                            client_count -= 1u64
+                        } else {
+                            slots[idx] = .Some(move us)
+                        }
+                }
+                continue
+            }
+        }
+        ring.commit_cq()
+        if stopped {
+            break
+        }
+
+        if aof.is_some() {
+            append_aof(mut aof, mut db)?
+        }
+        if aof.is_some() && now_ns >= next_sync {
+            sync_aof(mut aof)?
+            next_sync = advance(next_sync, now_ns, U_SYNC_NS)
+        }
+
+        for si in 0..send_list.len() {
+            let fd: i32 = send_list[si]
+            let idx: u64 = fd.to_u64()
+            if idx >= slots.len() {
+                continue
+            }
+            let held = std.mem.take(mut slots[idx])
+            if held.is_none() {
+                continue
+            }
+            let .Some(us) = move held else { continue }
+            us.c.queued = false
+            if !us.tx_inflight && us.c.outbox.len() > 0u64 {
+                if !u_kick_send(mut ring, mut us, fd) {
+                    queue_send(mut send_list, mut us.c)
+                }
+            }
+            let close_now: bool = u_sync_rx(mut ring, mut us, idx, lim)
+            if close_now {
+                u_close_fd(us.c.fd)
+                client_count -= 1u64
+            } else {
+                slots[idx] = .Some(move us)
+            }
+        }
+        // Re-arm the signal poll if a terminal completion arrived without a stop.
+        if !stopped && sig_raw >= 0 && !signal_armed {
+            if u_push_poll_raw_retry(mut ring, sig_raw, U_SIGNAL_UD) {
+                signal_armed = true
+            }
+        }
+    }
+
+    if aof.is_some() {
+        append_aof(mut aof, mut db)?
+        sync_aof(mut aof)?
+    }
+    // Best-effort delivery of replies already buffered outside the ring.
+    for i in 0..slots.len() {
+        let held = std.mem.take(mut slots[i])
+        if held.is_none() {
+            continue
+        }
+        let .Some(us) = move held else { continue }
+        if !us.tx_inflight && us.c.outbox.len() > 0u64 {
+            let _ = flush(mut us.c, lim)
+        }
+        slots[i] = .Some(move us)
+    }
+    let _ = client_count
+    true
+}

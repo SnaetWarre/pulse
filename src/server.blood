@@ -136,6 +136,10 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     let client_count: u64 = 0
     let lim = Limits {}
 
+    if try_serve_uring(cfg, listener, sig, mut db, mut aof, port)? {
+        return
+    }
+
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     let send_list: Vec<i32> = Vec.with_capacity(256)
     let closed_batch: Vec<i32> = Vec.with_capacity(32)
