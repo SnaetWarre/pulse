@@ -136,7 +136,7 @@ priv enum Fast {
     Miss
 }
 
-/// One pass over a complete multibulk request with one-digit counts and up to two-digit lengths.
+/// One pass over a complete multibulk request with at most nine arguments.
 /// Anything else, including a request split across reads, falls back to the general parser for
 /// the exact reply.
 @inline
@@ -165,11 +165,20 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
             len = (d0 - 48u32).to_u64()
             data_start = i + 4u64
         } else {
-            if (w >> 16u32) != 0x0A0Du32 || d0 == 48u32 { return .Miss }
             let d1: u32 = (w >> 8u32) & 0xFFu32
-            if d1 < 48u32 || d1 > 57u32 { return .Miss }
+            if d0 == 48u32 || d1 < 48u32 || d1 > 57u32 { return .Miss }
             len = (d0 - 48u32).to_u64() * 10u64 + (d1 - 48u32).to_u64()
             data_start = i + 5u64
+            if (w >> 16u32) != 0x0A0Du32 {
+                // Eight digits are enough for any length `max` allows.
+                let j: u64 = i + 3u64
+                while j < n && j < i + 9u64 && buf[j] >= 48u8 && buf[j] <= 57u8 {
+                    len = len * 10u64 + (buf[j] - 48u8).to_u64()
+                    j += 1u64
+                }
+                if j > data_limit || buf[j] != 13u8 || buf[j + 1u64] != 10u8 { return .Miss }
+                data_start = j + 2u64
+            }
         }
         let data_end: u64 = data_start + len
         if data_end > data_limit || buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 { return .Miss }
