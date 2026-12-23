@@ -33,7 +33,7 @@ pub struct Parser {
     left: u64 = 0
     /// Length of the argument whose `$` line has been read, else `.None`.
     bulk: Option<u64> = .None
-    /// Arguments so far, with offsets relative to `start`.
+    /// Arguments so far, with offsets into the buffer view.
     args: Vec<std.bytes.Span> = []
 }
 
@@ -136,13 +136,6 @@ priv enum Fast {
     Miss
 }
 
-/// Callers only pass offsets at or after `start`; wrapping skips a trap check the parser proved.
-@inline(always)
-@overflow(wrap)
-priv fn span_offset(from: u64, start: u64) -> u32 {
-    (from - start).to_u32()
-}
-
 /// One pass over a complete multibulk request with one-digit counts and up to two-digit lengths.
 /// Anything else, including a request split across reads, falls back to the general parser for
 /// the exact reply.
@@ -159,8 +152,8 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
     let header_limit: u64 = n - 5u64
     let data_limit: u64 = n - 2u64
     let i: u64 = start + 4u64
-    let remaining: u64 = argc
-    while remaining > 0u64 {
+    let k: u64 = 0u64
+    while k < argc {
         if i > header_limit || buf[i] != 36u8 { return .Miss }
         let w: u32 = std.bytes.load_u32_le(buf, i + 1u64)
         let d0: u32 = w & 0xFFu32
@@ -181,11 +174,11 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
         let data_end: u64 = data_start + len
         if data_end > data_limit || buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 { return .Miss }
         p.args.push(std.bytes.Span {
-            off: span_offset(data_start, start),
+            off: data_start.to_u32(),
             len: len.to_u32(),
         })
         i = data_end + 2u64
-        remaining -= 1u64
+        k += 1u64
     }
     if i - start > p.max { return .Miss }
     p.pos = i
@@ -216,8 +209,7 @@ priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
                 if buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 {
                     return .Bad("Protocol error: expected CRLF after bulk")
                 }
-                let off: u64 = p.pos - p.start
-                p.args.push(std.bytes.Span { off: off.to_u32(), len: len.to_u32() })
+                p.args.push(std.bytes.Span { off: p.pos.to_u32(), len: len.to_u32() })
                 p.pos = data_end + 2u64
                 p.bulk = .None
                 p.left -= 1u64
@@ -293,7 +285,7 @@ priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
                                 }
                                 let abs: u64 = p.pos + s
                                 p.args.push(std.bytes.Span {
-                                    off: (abs - p.start).to_u32(),
+                                    off: abs.to_u32(),
                                     len: (i - s).to_u32(),
                                 })
                             }
@@ -316,7 +308,7 @@ pub fn Parser.argc(p: Parser) -> u64 { p.args.len() }
 /// Argument `i` of the ready request, viewed in `buf`.
 pub fn Parser.arg(p: Parser, buf: [u8], i: u64) -> [u8] from { buf } {
     let s = p.args[i]
-    let from = p.start + s.off.to_u64()
+    let from = s.off.to_u64()
     buf[from..from + s.len.to_u64()]
 }
 
@@ -332,6 +324,15 @@ pub fn Parser.compact(mut p: Parser) -> u64 {
     let gone = p.start
     p.pos -= gone
     p.start = 0
+    let i: u64 = 0u64
+    while i < p.args.len() {
+        let s = p.args[i]
+        p.args[i] = std.bytes.Span {
+            off: (s.off.to_u64() - gone).to_u32(),
+            len: s.len,
+        }
+        i += 1u64
+    }
     gone
 }
 
