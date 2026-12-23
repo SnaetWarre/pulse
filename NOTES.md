@@ -35,6 +35,10 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - A test helper that uses `assert` needs `needs { std.test.Asserts }`. `test "name" (seed: u64)` runs 8 seeds by default.
 - `try { f()? } catch { .. }` needs the `?` inside, or the compiler reports `unhandled_failure`. For a default, `a.checked_sub(b) ?? 0` is enough.
 - `for x in xs` borrows each element. To move one into an array literal, `.clone()` it.
+- `Bytes.consume(n)` moves the whole tail unless it empties the buffer. Don't call it once per request: finish every request in the buffer, then consume once.
+- `Bytes` can't shrink. Replace it with `Bytes.new()` to give the memory back.
+- Close an fd on failure but keep it on success: `errdefer std.sys.Fs.close_quiet(move fd)`. A linear value in a test needs `defer Aof.close(move a)`.
+- Tests on real files: `provide { std.sys.SystemFs, std.sys.SystemEnv } { .. }` with `std.r#test.TempDir`.
 - Tests sit in a sibling `foo_tests.blood` with the same `namespace`: `test "title" { assert x == y }`.
 
 ## Compiler limits and workarounds

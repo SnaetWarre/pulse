@@ -582,3 +582,28 @@ test "AOF replay of SET with a past PXAT keeps the later INCR value" {
         }
     }
 }
+
+test "a SET EX at the request limit survives a reopen, though its journal form is longer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "big.aof")?
+        let db = new_db()
+        {
+            let (a, _) = Aof.open(path, mut db)?
+            defer Aof.close(move a)
+            db.journaling = true
+            let v: Vec<u8> = std.Vec.filled(67_108_810, 120)
+            let wire = req5(b"SET", b"k", v, b"EX", b"9")
+            assert wire.len() <= pulse.resp.MAX_REQUEST
+            let _ = exec_all(mut db, wire, 1_800_000_000_000)
+            assert db.journal.len() > pulse.resp.MAX_REQUEST
+            a.append(mut db)?
+        }
+        let db2 = new_db()
+        let (b, dropped) = Aof.open(path, mut db2)?
+        defer Aof.close(move b)
+        assert dropped == 0
+        assert db2.len() == 1
+    }
+}

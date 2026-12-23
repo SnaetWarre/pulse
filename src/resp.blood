@@ -23,6 +23,8 @@ pub enum Step {
 /// Where parsing stands in a client's buffer. It keeps its place between calls, so bytes already
 /// scanned are never scanned again however the request is split.
 pub struct Parser {
+    /// Most bytes one request may take on the wire.
+    max: u64 = MAX_REQUEST
     /// Offset of the current request's first byte.
     start: u64 = 0
     /// Offset of the next byte to parse.
@@ -159,11 +161,11 @@ pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
                         let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
                             return .Bad("Protocol error: invalid bulk length")
                         }
-                        if num.neg || num.mag > MAX_REQUEST {
+                        if num.neg || num.mag > p.max {
                             return .Bad("Protocol error: invalid bulk length")
                         }
                         let total: u64 = (next - p.start) + num.mag + 2u64
-                        if total > MAX_REQUEST {
+                        if total > p.max {
                             return .Bad("Protocol error: request too large")
                         }
                         p.bulk = .Some(num.mag)
