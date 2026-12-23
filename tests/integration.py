@@ -1,0 +1,2704 @@
+#!/usr/bin/env python3
+"""Pulse integration tests.
+
+Run against the real redis-server to prove the suite:
+    python3 tests/integration.py --reference
+Run against a Pulse binary:
+    python3 tests/integration.py --pulse ./pulse
+"""
+
+import argparse
+import os
+import random
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REDIS_SERVER = None
+REDIS_CLI = None
+PULSE_BIN = None
+EXCLUDED_PORTS = set(range(6379, 6391))
+MAX_REQUEST = 64 * 1024 * 1024
+MAX_ARGS = 1024 * 1024
+RSS_MARGIN = 24 * 1024 * 1024
+
+
+# ---------------------------------------------------------------------------
+# Test registry and checks
+
+
+class Test:
+    def __init__(self, name, fn, checks, pulse_only, timeout):
+        self.name = name
+        self.fn = fn
+        self.checks = tuple(checks)
+        self.pulse_only = pulse_only
+        self.timeout = timeout
+
+
+TESTS = []
+
+
+def test(name, checks, pulse_only=False, timeout=60):
+    def deco(fn):
+        TESTS.append(Test(name, fn, checks, pulse_only, timeout))
+        return fn
+    return deco
+
+
+class Ctx:
+    def __init__(self, tmpdir, required_checks):
+        self.tmpdir = tmpdir
+        self.required = set(required_checks)
+        self.marked = set()
+        self.servers = []
+
+    def check(self, name, cond, detail=""):
+        if name not in self.required:
+            raise AssertionError(f"undeclared check {name!r}")
+        self.marked.add(name)
+        if not cond:
+            raise AssertionError(f"{name}: {detail}" if detail else name)
+
+    def missing_checks(self):
+        return sorted(self.required - self.marked)
+
+    def start_redis(self):
+        port = free_port()
+        d = os.path.join(self.tmpdir, f"redis-{port}")
+        os.makedirs(d, exist_ok=True)
+        srv = ServerProc("redis", port, d)
+        self.servers.append(srv)
+        srv.start()
+        return srv
+
+    def start_pulse(self, aof=None, port=None, extra_args=None):
+        if PULSE_BIN is None:
+            raise AssertionError("pulse binary is not configured")
+        if port is None:
+            port = free_port()
+        d = os.path.join(self.tmpdir, f"pulse-{port}-{len(self.servers)}")
+        os.makedirs(d, exist_ok=True)
+        srv = ServerProc("pulse", port, d, aof=aof, extra_args=extra_args)
+        self.servers.append(srv)
+        srv.start()
+        return srv
+
+    def start_target(self):
+        if PULSE_BIN is not None:
+            return self.start_pulse()
+        return self.start_redis()
+
+    def conn(self, srv, timeout=5.0):
+        return Conn(srv.host, srv.port, timeout=timeout)
+
+
+# ---------------------------------------------------------------------------
+# Process and socket helpers
+
+
+_PROCESS_LOCK = threading.Lock()
+ACTIVE_SERVERS = []
+
+
+def register_server(srv):
+    with _PROCESS_LOCK:
+        ACTIVE_SERVERS.append(srv)
+
+
+def unregister_server(srv):
+    with _PROCESS_LOCK:
+        if srv in ACTIVE_SERVERS:
+            ACTIVE_SERVERS.remove(srv)
+
+
+def free_port():
+    for _ in range(200):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        finally:
+            s.close()
+        if port not in EXCLUDED_PORTS:
+            return port
+    raise RuntimeError("could not find a free port")
+
+
+def make_listener():
+    for _ in range(200):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        except OSError:
+            s.close()
+            raise
+        if port not in EXCLUDED_PORTS:
+            s.settimeout(1.0)
+            s.listen(8)
+            return s, port
+        s.close()
+    raise RuntimeError("could not find a free port")
+
+
+def raw_ping(host, port, timeout=0.3):
+    s = None
+    try:
+        s = socket.create_connection((host, port), timeout=timeout)
+        s.settimeout(timeout)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(b"*1\r\n$4\r\nPING\r\n")
+        data = s.recv(64)
+        return data.startswith(b"+PONG")
+    except OSError:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+class ServerProc:
+    def __init__(self, kind, port, tmpdir, aof=None, extra_args=None):
+        self.kind = kind
+        self.host = "127.0.0.1"
+        self.port = port
+        self.tmpdir = tmpdir
+        self.aof = aof
+        self.extra_args = list(extra_args or [])
+        self.outpath = os.path.join(tmpdir, "server.out")
+        self.errpath = os.path.join(tmpdir, "server.err")
+        self.outfh = None
+        self.errfh = None
+        self.proc = None
+        self.ready_line = None
+        self.ready_port = None
+        self.rc = None
+        self._finished = False
+
+    def cmd(self):
+        if self.kind == "redis":
+            return [
+                REDIS_SERVER,
+                "--bind", "127.0.0.1",
+                "--port", str(self.port),
+                "--save", "",
+                "--appendonly", "no",
+                "--dir", self.tmpdir,
+                "--loglevel", "warning",
+            ]
+        args = [
+            PULSE_BIN,
+            "--host", self.host,
+            "--port", str(self.port),
+        ]
+        if self.aof is not None:
+            args += ["--aof", self.aof]
+        args += self.extra_args
+        return args
+
+    def _read_text(self, path):
+        try:
+            with open(path, "rb") as f:
+                return f.read().decode("utf-8", "replace")
+        except OSError:
+            return ""
+
+    def log_text(self):
+        return self._read_text(self.outpath) + self._read_text(self.errpath)
+
+    def stdout_text(self):
+        return self._read_text(self.outpath)
+
+    def stderr_text(self):
+        return self._read_text(self.errpath)
+
+    def start(self):
+        self.outfh = open(self.outpath, "wb")
+        self.errfh = open(self.errpath, "wb")
+        self.proc = subprocess.Popen(
+            self.cmd(),
+            stdout=self.outfh,
+            stderr=self.errfh,
+            stdin=subprocess.DEVNULL,
+            cwd=self.tmpdir,
+            close_fds=True,
+        )
+        register_server(self)
+        deadline = time.monotonic() + 10.0
+        try:
+            if self.kind == "redis":
+                while time.monotonic() < deadline:
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(
+                            f"redis-server exited {self.proc.returncode}: {self.log_text()[-2000:]}"
+                        )
+                    if raw_ping(self.host, self.port):
+                        return
+                    time.sleep(0.02)
+                raise RuntimeError(f"redis-server did not become ready: {self.log_text()[-2000:]}")
+            else:
+                pattern = re.compile(r"pulse: ready on 127\.0\.0\.1:(\d+)")
+                while time.monotonic() < deadline:
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(
+                            f"pulse exited {self.proc.returncode}: {self.log_text()[-2000:]}"
+                        )
+                    m = pattern.search(self.stderr_text())
+                    if m:
+                        self.ready_line = m.group(0)
+                        self.ready_port = int(m.group(1))
+                        if self.port == 0:
+                            self.port = self.ready_port
+                        if self.ready_port != self.port:
+                            raise RuntimeError(
+                                f"pulse ready line port {self.ready_port} does not match {self.port}"
+                            )
+                        return
+                    time.sleep(0.02)
+                raise RuntimeError(f"pulse did not become ready: {self.log_text()[-2000:]}")
+        except BaseException:
+            self.kill_now()
+            raise
+
+    def _finish(self):
+        if self._finished:
+            return
+        self._finished = True
+        unregister_server(self)
+        for fh in (self.outfh, self.errfh):
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+        self.outfh = None
+        self.errfh = None
+
+    def stop(self, timeout=3.0):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    self.proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    self.proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        if self.proc is not None:
+            self.rc = self.proc.poll()
+        self._finish()
+
+    def kill_now(self):
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        if self.proc is not None:
+            self.rc = self.proc.poll()
+        self._finish()
+
+    def signal_and_wait(self, sig, timeout):
+        if self.proc is None or self.proc.poll() is not None:
+            raise AssertionError("server is not running")
+        t0 = time.monotonic()
+        os.kill(self.proc.pid, sig)
+        try:
+            rc = self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.kill_now()
+            raise AssertionError(f"server did not exit within {timeout}s after {sig.name}")
+        elapsed = time.monotonic() - t0
+        self.rc = rc
+        self._finish()
+        return rc, elapsed
+
+
+def cleanup_servers():
+    with _PROCESS_LOCK:
+        servers = list(ACTIVE_SERVERS)
+    for srv in servers:
+        try:
+            srv.kill_now()
+        except Exception:
+            pass
+
+
+class ConnClosed(Exception):
+    pass
+
+
+class Conn:
+    def __init__(self, host, port, timeout=5.0, sock=None):
+        if sock is None:
+            self.sock = socket.create_connection((host, port), timeout=timeout)
+        else:
+            self.sock = sock
+        self.sock.settimeout(timeout)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.buf = bytearray()
+        self.eof = False
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def settimeout(self, timeout):
+        self.sock.settimeout(timeout)
+
+    def send(self, data):
+        self.sock.sendall(data)
+
+    def _recv(self):
+        try:
+            chunk = self.sock.recv(65536)
+        except socket.timeout:
+            raise TimeoutError("timed out reading from server")
+        except ConnectionResetError:
+            self.eof = True
+            return False
+        if not chunk:
+            self.eof = True
+            return False
+        self.buf.extend(chunk)
+        return True
+
+    def read_exact(self, n):
+        while len(self.buf) < n:
+            if not self._recv():
+                raise ConnClosed("connection closed before reply was complete")
+        data = bytes(self.buf[:n])
+        del self.buf[:n]
+        return data
+
+    def _read_line(self, raw):
+        while True:
+            idx = self.buf.find(b"\r\n")
+            if idx != -1:
+                line = bytes(self.buf[:idx])
+                del self.buf[:idx + 2]
+                raw.extend(line + b"\r\n")
+                return line
+            if not self._recv():
+                raise ConnClosed("connection closed inside reply line")
+
+    def read_reply_raw(self):
+        raw = bytearray()
+        try:
+            first = self.read_exact(1)
+        except ConnClosed:
+            raise ConnClosed("connection closed before reply")
+        raw.extend(first)
+        if first in (b"+", b"-", b":"):
+            line = self._read_line(raw)
+            return bytes(raw), (first, line)
+        if first == b"$":
+            line = self._read_line(raw)
+            try:
+                n = int(line)
+            except ValueError:
+                raise AssertionError(f"bad bulk length in reply: {line!r}")
+            if n == -1:
+                return bytes(raw), (b"$", None)
+            if n < -1:
+                raise AssertionError(f"bad bulk length in reply: {n}")
+            data = self.read_exact(n + 2)
+            raw.extend(data)
+            if data[-2:] != b"\r\n":
+                raise AssertionError("bad bulk terminator in reply")
+            return bytes(raw), (b"$", data[:-2])
+        if first == b"*":
+            line = self._read_line(raw)
+            try:
+                n = int(line)
+            except ValueError:
+                raise AssertionError(f"bad array length in reply: {line!r}")
+            if n == -1:
+                return bytes(raw), (b"*", None)
+            if n < 0:
+                raise AssertionError(f"bad array length in reply: {n}")
+            items = []
+            for _ in range(n):
+                subraw, subval = self.read_reply_raw()
+                raw.extend(subraw)
+                items.append(subval)
+            return bytes(raw), (b"*", items)
+        raise AssertionError(f"unexpected reply type byte {first!r}")
+
+    def command(self, *args):
+        self.send(resp(*args))
+        return self.read_reply_raw()
+
+    def expect_closed(self, timeout=2.0):
+        if self.buf:
+            return False
+        old = self.sock.gettimeout()
+        self.sock.settimeout(timeout)
+        try:
+            data = self.sock.recv(1)
+        except socket.timeout:
+            return False
+        except (ConnectionResetError, OSError):
+            return True
+        finally:
+            try:
+                self.sock.settimeout(old)
+            except OSError:
+                pass
+        return data == b""
+
+
+def resp(*args):
+    parts = [b"*%d\r\n" % len(args)]
+    for a in args:
+        if isinstance(a, str):
+            a = a.encode()
+        elif isinstance(a, int):
+            a = str(a).encode()
+        elif not isinstance(a, (bytes, bytearray)):
+            a = str(a).encode()
+        a = bytes(a)
+        parts.append(b"$%d\r\n" % len(a))
+        parts.append(a)
+        parts.append(b"\r\n")
+    return b"".join(parts)
+
+
+def reply_bulk(data):
+    return b"$%d\r\n" % len(data) + data + b"\r\n"
+
+
+def reply_int(n):
+    return b":%d\r\n" % n
+
+
+def parse_int_reply(raw):
+    m = re.fullmatch(rb":(-?\d+)\r\n", raw)
+    if not m:
+        raise AssertionError(f"not an integer reply: {raw!r}")
+    return int(m.group(1))
+
+
+def hash_set(val):
+    kind, items = val
+    if kind != b"*" or items is None:
+        raise AssertionError("reply is not an array")
+    if len(items) % 2 != 0:
+        raise AssertionError("hash reply has odd number of items")
+    out = set()
+    for i in range(0, len(items), 2):
+        kk, kv = items[i]
+        vk, vv = items[i + 1]
+        if kk != b"$" or vk != b"$" or kv is None or vv is None:
+            raise AssertionError("hash reply contains non-bulk item")
+        out.add((kv, vv))
+    return out
+
+
+def arg_name(args):
+    a = args[0]
+    if isinstance(a, str):
+        a = a.encode()
+    elif isinstance(a, int):
+        a = str(a).encode()
+    return bytes(a)
+
+
+class Differ:
+    def __init__(self, target, reference):
+        self.target = target
+        self.reference = reference
+        self.a = Conn(target.host, target.port, timeout=8.0)
+        self.b = Conn(reference.host, reference.port, timeout=8.0)
+
+    def close(self):
+        self.a.close()
+        self.b.close()
+
+    def reconnect(self):
+        self.a.close()
+        self.b.close()
+        self.a = Conn(self.target.host, self.target.port, timeout=8.0)
+        self.b = Conn(self.reference.host, self.reference.port, timeout=8.0)
+
+    def compare_raw(self, req, label, hgetall=False):
+        self.a.send(req)
+        self.b.send(req)
+        ra, va = self.a.read_reply_raw()
+        rb, vb = self.b.read_reply_raw()
+        same = False
+        if hgetall and ra.startswith(b"*") and rb.startswith(b"*"):
+            try:
+                same = hash_set(va) == hash_set(vb)
+            except AssertionError:
+                same = False
+        else:
+            same = ra == rb
+        if not same:
+            raise AssertionError(
+                f"differential mismatch for {label}: req={req[:240]!r} "
+                f"target={ra[:400]!r} reference={rb[:400]!r}"
+            )
+
+    def compare_args(self, args, label=None):
+        req = resp(*args)
+        name = label or repr(args)
+        if len(name) > 240:
+            name = name[:240]
+        hgetall = arg_name(args).lower() == b"hgetall"
+        self.compare_raw(req, name, hgetall=hgetall)
+
+
+def run_items(ctx, differ, items):
+    for check_name, args, mark in items:
+        differ.compare_args(args)
+        if mark:
+            ctx.check(check_name, True)
+
+
+def expect_raw(conn, args, expected, what=""):
+    raw, _ = conn.command(*args)
+    if raw != expected:
+        raise AssertionError(f"{what or args!r}: expected {expected!r}, got {raw!r}")
+    return raw
+
+
+def ping_ok(host, port, timeout=3.0):
+    try:
+        with Conn(host, port, timeout=timeout) as c:
+            raw, _ = c.command("PING")
+            return raw == b"+PONG\r\n"
+    except Exception:
+        return False
+
+
+def read_rss_bytes(pid):
+    with open(f"/proc/{pid}/status", "r", encoding="ascii") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                return int(parts[1]) * 1024
+    raise AssertionError(f"no VmRSS for pid {pid}")
+
+
+# ---------------------------------------------------------------------------
+# Differential tests
+
+
+@test(
+    "differential_commands",
+    checks=(
+        "success", "missing", "wrongtype", "arity", "bad_option", "integers",
+        "lrange", "case", "unknown", "binary", "empty", "hgetall",
+        "set_options", "expire_options", "quit",
+    ),
+    timeout=90,
+)
+def differential_commands(ctx):
+    target = ctx.start_target()
+    ref = ctx.start_redis()
+    differ = Differ(target, ref)
+    try:
+        items = []
+
+        def add(check, *args):
+            items.append((check, args, True))
+
+        def setup(*args):
+            items.append(("", args, False))
+
+        # Success and basic state-changing commands.
+        add("success", "FLUSHDB")
+        add("success", "PING")
+        add("success", "PING", "hello")
+        add("success", "ECHO", "hello")
+        add("success", "ECHO", "")
+        add("success", "SET", "sk", "sv")
+        add("success", "GET", "sk")
+        add("success", "INCR", "inc")
+        add("success", "INCR", "inc")
+        add("success", "DECR", "inc")
+        add("success", "DECR", "dec")
+        add("success", "EXISTS", "sk", "inc", "dec")
+        add("success", "EXISTS", "sk", "sk")
+        add("success", "DEL", "dec")
+        add("success", "DEL", "missingkey")
+        add("success", "SET", "setex", "v", "EX", "100000")
+        add("success", "GET", "setex")
+        add("success", "EXPIRE", "setex", "1000000")
+        add("success", "TTL", "setex")
+        add("success", "PERSIST", "setex")
+        add("success", "TTL", "setex")
+        add("success", "DBSIZE")
+        add("success", "LPUSH", "l1", "a", "b", "c")
+        add("success", "RPUSH", "l1", "d", "e")
+        add("success", "LPOP", "l1")
+        add("success", "RPOP", "l1")
+        add("success", "LPOP", "l1", "2")
+        add("success", "RPOP", "l1", "2")
+        add("success", "LRANGE", "l1", "0", "-1")
+        add("success", "LPOP", "l1", "0")
+        add("success", "RPOP", "l1", "0")
+        add("success", "HSET", "h1", "f1", "v1", "f2", "v2")
+        add("success", "HGET", "h1", "f1")
+        add("success", "HSET", "h1", "f1", "new")
+        add("success", "HDEL", "h1", "f2")
+        add("success", "HSET", "h1", "f3", "v3")
+        add("success", "FLUSHDB", "ASYNC")
+        add("success", "SET", "a", "1")
+        add("success", "FLUSHDB", "SYNC")
+
+        # Missing keys.
+        add("missing", "GET", "nokey")
+        add("missing", "EXISTS", "nokey")
+        add("missing", "TTL", "nokey")
+        add("missing", "PERSIST", "nokey")
+        add("missing", "DEL", "nokey")
+        add("missing", "EXPIRE", "nokey", "10")
+        add("missing", "LPOP", "nolist")
+        add("missing", "RPOP", "nolist")
+        add("missing", "LPOP", "nolist", "2")
+        add("missing", "RPOP", "nolist", "2")
+        add("missing", "LPOP", "nolist", "0")
+        add("missing", "RPOP", "nolist", "0")
+        add("missing", "LRANGE", "nolist", "0", "-1")
+        add("missing", "HGET", "nohash", "f")
+        add("missing", "HDEL", "nohash", "f")
+        add("missing", "HGETALL", "nohash")
+        add("missing", "DECR", "missingdec")
+
+        # Wrong type.
+        add("wrongtype", "FLUSHDB")
+        setup("SET", "wt_str", "x")
+        setup("LPUSH", "wt_list", "a")
+        setup("HSET", "wt_hash", "f", "v")
+        add("wrongtype", "LPUSH", "wt_str", "a")
+        add("wrongtype", "RPUSH", "wt_str", "a")
+        add("wrongtype", "LPOP", "wt_str")
+        add("wrongtype", "RPOP", "wt_str")
+        add("wrongtype", "LPOP", "wt_str", "1")
+        add("wrongtype", "LRANGE", "wt_str", "0", "-1")
+        add("wrongtype", "HSET", "wt_str", "f", "v")
+        add("wrongtype", "HGET", "wt_str", "f")
+        add("wrongtype", "HDEL", "wt_str", "f")
+        add("wrongtype", "HGETALL", "wt_str")
+        add("wrongtype", "GET", "wt_list")
+        add("wrongtype", "INCR", "wt_list")
+        add("wrongtype", "INCR", "wt_hash")
+        add("wrongtype", "DECR", "wt_list")
+        add("wrongtype", "HSET", "wt_list", "f", "v")
+        add("wrongtype", "HGET", "wt_list", "f")
+        add("wrongtype", "HDEL", "wt_list", "f")
+        add("wrongtype", "HGETALL", "wt_list")
+        add("wrongtype", "LPUSH", "wt_hash", "x")
+        add("wrongtype", "RPUSH", "wt_hash", "x")
+        add("wrongtype", "LPOP", "wt_hash")
+        add("wrongtype", "RPOP", "wt_hash")
+        add("wrongtype", "LRANGE", "wt_hash", "0", "-1")
+        add("wrongtype", "INCR", "wt_str")
+        add("wrongtype", "DECR", "wt_str")
+
+        # Wrong arity.
+        add("arity", "GET")
+        add("arity", "GET", "a", "b")
+        add("arity", "SET")
+        add("arity", "SET", "a")
+        add("arity", "SET", "a", "b", "c", "d", "e")
+        add("arity", "ECHO")
+        add("arity", "ECHO", "a", "b")
+        add("arity", "PING", "a", "b")
+        add("arity", "INCR")
+        add("arity", "INCR", "a", "b")
+        add("arity", "DECR")
+        add("arity", "DECR", "a", "b")
+        add("arity", "DEL")
+        add("arity", "EXISTS")
+        add("arity", "EXPIRE")
+        add("arity", "EXPIRE", "a")
+        add("arity", "TTL")
+        add("arity", "TTL", "a", "b")
+        add("arity", "PERSIST")
+        add("arity", "PERSIST", "a", "b")
+        add("arity", "DBSIZE", "a")
+        add("arity", "LPUSH")
+        add("arity", "LPUSH", "k")
+        add("arity", "RPUSH")
+        add("arity", "RPUSH", "k")
+        add("arity", "LPOP")
+        add("arity", "LPOP", "k", "1", "2")
+        add("arity", "RPOP")
+        add("arity", "RPOP", "k", "1", "2")
+        add("arity", "LRANGE")
+        add("arity", "LRANGE", "k", "0")
+        add("arity", "LRANGE", "k", "0", "-1", "extra")
+        add("arity", "HSET")
+        add("arity", "HSET", "k")
+        add("arity", "HSET", "k", "f")
+        add("arity", "HSET", "k", "f", "v", "extra")
+        add("arity", "HGET")
+        add("arity", "HGET", "k")
+        add("arity", "HGET", "k", "f", "extra")
+        add("arity", "HDEL")
+        add("arity", "HDEL", "k")
+        add("arity", "HGETALL")
+        add("arity", "HGETALL", "k", "extra")
+
+        # Bad options.
+        add("bad_option", "FLUSHDB")
+        add("bad_option", "SET", "k", "v", "BOGUS")
+        add("bad_option", "SET", "k", "v", "EX")
+        add("bad_option", "SET", "k", "v", "EX", "abc")
+        add("bad_option", "SET", "k", "v", "EX", "0")
+        add("bad_option", "SET", "k", "v", "EX", "-1")
+        add("bad_option", "SET", "k", "v", "EX", "9999999999999999999")
+        add("bad_option", "SET", "k", "v", "EX", "9223372036854775807")
+        add("bad_option", "SET", "k", "v", "PX", "0")
+        add("bad_option", "SET", "k", "v", "PX", "-1")
+        add("bad_option", "SET", "k", "v", "PX", "abc")
+        add("bad_option", "SET", "k", "v", "PX", "9999999999999999999")
+        add("bad_option", "SET", "k", "v", "PX", "9223372036854775807")
+        add("bad_option", "SET", "k", "v", "NX", "XX")
+        add("bad_option", "SET", "k", "v", "XX", "NX")
+        add("bad_option", "SET", "k", "v", "EX", "10", "PX", "20")
+        add("bad_option", "SET", "k", "v", "EX", "10", "NX", "XX")
+        add("bad_option", "SET", "k", "v", "EX", "10", "BOGUS")
+        setup("SET", "k", "v")
+        add("bad_option", "EXPIRE", "k", "10", "BOGUS")
+        add("bad_option", "EXPIRE", "k", "10", "NX", "XX")
+        add("bad_option", "EXPIRE", "k", "10", "GT", "LT")
+        add("bad_option", "EXPIRE", "k", "10", "NX", "GT")
+        add("bad_option", "EXPIRE", "k", "10", "NX", "LT")
+        add("bad_option", "EXPIRE", "k", "abc")
+        add("bad_option", "EXPIRE", "k", "9999999999999999999")
+        add("bad_option", "EXPIRE", "k", "9223372036854775807")
+        add("bad_option", "EXPIRE", "k", "10", "1", "2")
+        add("bad_option", "FLUSHDB", "BOGUS")
+        add("bad_option", "FLUSHDB", "ASYNC", "extra")
+
+        # SET options that succeed, and TTL round trips.
+        add("set_options", "FLUSHDB")
+        add("set_options", "SET", "o1", "v", "EX", "100000")
+        add("set_options", "TTL", "o1")
+        add("set_options", "SET", "o2", "v", "PX", "100000000")
+        add("set_options", "TTL", "o2")
+        add("set_options", "SET", "o3", "v", "NX")
+        add("set_options", "SET", "o3", "v2", "NX")
+        add("set_options", "GET", "o3")
+        add("set_options", "SET", "o3", "v3", "XX")
+        add("set_options", "SET", "o4", "v", "XX")
+        add("set_options", "SET", "o5", "v", "EX", "100000", "NX")
+        add("set_options", "SET", "o5", "v2", "EX", "100000", "NX")
+        add("set_options", "SET", "o5", "v3", "PX", "100000000", "XX")
+        add("set_options", "TTL", "o5")
+        add("set_options", "SET", "o5", "v4")
+        add("set_options", "TTL", "o5")
+        add("set_options", "SET", "o6", "v", "PX", "100000000", "NX")
+        add("set_options", "TTL", "o6")
+
+        # EXPIRE options.
+        add("expire_options", "FLUSHDB")
+        add("expire_options", "SET", "e1", "v")
+        add("expire_options", "EXPIRE", "e1", "100000")
+        add("expire_options", "TTL", "e1")
+        add("expire_options", "EXPIRE", "e1", "200000", "NX")
+        add("expire_options", "TTL", "e1")
+        add("expire_options", "SET", "e2", "v")
+        add("expire_options", "EXPIRE", "e2", "100000", "NX")
+        add("expire_options", "TTL", "e2")
+        add("expire_options", "EXPIRE", "e2", "200000", "XX")
+        add("expire_options", "TTL", "e2")
+        add("expire_options", "SET", "e3", "v")
+        add("expire_options", "EXPIRE", "e3", "100000", "XX")
+        add("expire_options", "EXPIRE", "e1", "200000", "GT")
+        add("expire_options", "TTL", "e1")
+        add("expire_options", "EXPIRE", "e1", "100000", "GT")
+        add("expire_options", "TTL", "e1")
+        add("expire_options", "EXPIRE", "e1", "100000", "LT")
+        add("expire_options", "TTL", "e1")
+        add("expire_options", "EXPIRE", "e1", "200000", "LT")
+        add("expire_options", "TTL", "e1")
+        add("expire_options", "SET", "e4", "v")
+        add("expire_options", "EXPIRE", "e4", "100000", "GT")
+        add("expire_options", "TTL", "e4")
+        add("expire_options", "EXPIRE", "e4", "100000", "LT")
+        add("expire_options", "TTL", "e4")
+        add("expire_options", "SET", "e5", "v")
+        add("expire_options", "EXPIRE", "e5", "100000", "XX", "GT")
+        add("expire_options", "EXPIRE", "e1", "200000", "XX", "GT")
+        add("expire_options", "TTL", "e1")
+        add("expire_options", "EXPIRE", "e1", "90000", "XX", "LT")
+        add("expire_options", "TTL", "e1")
+        add("expire_options", "SET", "e6", "v")
+        add("expire_options", "EXPIRE", "e6", "0")
+        add("expire_options", "EXISTS", "e6")
+        add("expire_options", "SET", "e7", "v")
+        add("expire_options", "EXPIRE", "e7", "-5")
+        add("expire_options", "EXISTS", "e7")
+        add("expire_options", "SET", "e8", "v", "EX", "100000")
+        add("expire_options", "PERSIST", "e8")
+        add("expire_options", "TTL", "e8")
+        add("expire_options", "PERSIST", "e8")
+        add("expire_options", "EXPIRE", "missing", "100")
+
+        # Integers, including extremes and overflow.
+        add("integers", "FLUSHDB")
+        add("integers", "INCR", "i0")
+        add("integers", "INCR", "i0")
+        add("integers", "DECR", "i0")
+        add("integers", "DECR", "i0")
+        add("integers", "DECR", "i0")
+        add("integers", "SET", "imax", "9223372036854775807")
+        add("integers", "INCR", "imax")
+        add("integers", "DECR", "imax")
+        add("integers", "GET", "imax")
+        add("integers", "SET", "imin", "-9223372036854775808")
+        add("integers", "DECR", "imin")
+        add("integers", "INCR", "imin")
+        add("integers", "GET", "imin")
+        for idx, bad in enumerate([
+            "abc", "1.0", "+1", " 1", "1 ", "01", "-0", "", "-",
+            "9223372036854775808", "-9223372036854775809",
+            "999999999999999999999999999999", "00", "+0", "1\n", "\x001",
+        ]):
+            key = f"bad{idx}"
+            setup("SET", key, bad)
+            add("integers", "INCR", key)
+            add("integers", "DECR", key)
+            add("integers", "GET", key)
+        add("integers", "INCR", "freshinc")
+        add("integers", "DECR", "freshdec")
+        add("integers", "SET", "istr", "notint")
+        add("integers", "INCR", "istr")
+        add("integers", "DECR", "istr")
+        add("integers", "GET", "istr")
+
+        # LRANGE indexes and LPOP/RPOP counts.
+        add("lrange", "FLUSHDB")
+        setup("RPUSH", "lr", "a", "b", "c", "d", "e")
+        add("lrange", "LRANGE", "lr", "0", "-1")
+        add("lrange", "LRANGE", "lr", "0", "0")
+        add("lrange", "LRANGE", "lr", "-1", "-1")
+        add("lrange", "LRANGE", "lr", "-2", "-1")
+        add("lrange", "LRANGE", "lr", "-100", "100")
+        add("lrange", "LRANGE", "lr", "1", "3")
+        add("lrange", "LRANGE", "lr", "3", "1")
+        add("lrange", "LRANGE", "lr", "-1", "-2")
+        add("lrange", "LRANGE", "lr", "5", "10")
+        add("lrange", "LRANGE", "lr", "-9223372036854775808", "9223372036854775807")
+        add("lrange", "LRANGE", "lr", "-9223372036854775808", "-1")
+        add("lrange", "LRANGE", "lr", "0", "9223372036854775807")
+        add("lrange", "LRANGE", "lr", "9223372036854775807", "9223372036854775807")
+        add("lrange", "LRANGE", "lr", "x", "1")
+        add("lrange", "LRANGE", "lr", "0", "y")
+        add("lrange", "LRANGE", "lr", "01", "1")
+        add("lrange", "LRANGE", "lr", "-0", "1")
+        add("lrange", "LPOP", "lr", "-1")
+        add("lrange", "LPOP", "lr", "-9223372036854775808")
+        add("lrange", "LPOP", "lr", "0")
+        add("lrange", "RPOP", "lr", "-1")
+        add("lrange", "LRANGE", "lr", "0", "-1")
+        setup("RPUSH", "lrc", "a", "b")
+        add("lrange", "LPOP", "lrc", "9223372036854775807")
+        add("lrange", "EXISTS", "lrc")
+        setup("RPUSH", "lrc2", "a", "b")
+        add("lrange", "RPOP", "lrc2", "100")
+        add("lrange", "RPOP", "nolist", "2")
+        add("lrange", "LRANGE", "nolist", "0", "-1")
+
+        # Mixed-case command and option names.
+        add("case", "FLUSHDB")
+        add("case", "PiNg")
+        add("case", "EcHo", "Hi")
+        add("case", "SeT", "CaseKey", "CaseVal", "Ex", "100000")
+        add("case", "GeT", "casekey")
+        add("case", "ExIsTs", "CASEKEY")
+        add("case", "TtL", "casekey")
+        add("case", "PeRsIsTe", "casekey")
+        add("case", "LpUsH", "CaseList", "A", "B")
+        add("case", "RpUsH", "caselist", "C")
+        add("case", "LrAnGe", "CASELIST", "0", "-1")
+        add("case", "LpOp", "CaseList")
+        add("case", "HsEt", "CaseHash", "F", "V")
+        add("case", "HgEt", "casehash", "f")
+        add("case", "HgEtAlL", "casehash")
+        add("case", "HdEl", "CASEHASH", "f")
+        add("case", "ExPiRe", "casekey", "100000")
+        add("case", "TtL", "casekey")
+        add("case", "InCr", "CaseInt")
+        add("case", "DeCr", "caseint")
+        add("case", "DeL", "CASELIST")
+        add("case", "FlUsHdB")
+
+        # Unknown commands, including long names, long arguments and CR/LF.
+        add("unknown", "FLUSHDB")
+        add("unknown", "FOO")
+        add("unknown", "FOO", "a", "b")
+        add("unknown", "nonexistent", "a", "b", "c")
+        add("unknown", "", "")
+        add("unknown", "x" * 127)
+        add("unknown", "x" * 128)
+        add("unknown", "x" * 129)
+        add("unknown", "x" * 300)
+        add("unknown", "x" * 300, "y" * 300)
+        add("unknown", "foo", *(["a" * 50] * 12))
+        add("unknown", "FOO", "a\r\nb", "c\nd")
+        add("unknown", "bad\r\nname", "arg\r\n")
+        add("unknown", "FOO", "\x00\xff\x01")
+        add("unknown", "SETX", "k", "v")
+        add("unknown", "GETX")
+        add("unknown", "DELX", "a")
+
+        # Binary data and empty keys/values.
+        add("binary", "FLUSHDB")
+        allbytes = bytes(range(256))
+        bkey = b"\x00\xff\r\nkey"
+        bval = b"\xff\x00\r\n\xfe value \x7f"
+        add("binary", "SET", bkey, bval)
+        add("binary", "GET", bkey)
+        add("binary", "EXISTS", bkey)
+        add("binary", "ECHO", bval)
+        add("binary", "PING", allbytes)
+        add("binary", "SET", "allbytes", allbytes)
+        add("binary", "GET", "allbytes")
+        add("binary", "LPUSH", "binlist", b"a\x00b", b"\r\n", b"\xff")
+        add("binary", "LRANGE", "binlist", "0", "-1")
+        add("binary", "RPUSH", "binlist", b"")
+        add("binary", "LPOP", "binlist")
+        add("binary", "RPOP", "binlist")
+        add("binary", "HSET", "binhash", b"f\x00\xff", b"v\r\n\x00")
+        add("binary", "HGET", "binhash", b"f\x00\xff")
+        add("binary", "HGETALL", "binhash")
+        add("binary", "HDEL", "binhash", b"f\x00\xff")
+        add("binary", "EXISTS", "binhash")
+        add("binary", "DEL", bkey)
+
+        add("empty", "FLUSHDB")
+        add("empty", "SET", "", "")
+        add("empty", "GET", "")
+        add("empty", "ECHO", "")
+        add("empty", "EXISTS", "", "")
+        add("empty", "TTL", "")
+        add("empty", "PERSIST", "")
+        add("empty", "DEL", "")
+        add("empty", "FLUSHDB")
+        add("empty", "LPUSH", "", "")
+        add("empty", "LRANGE", "", "0", "-1")
+        add("empty", "LPOP", "")
+        add("empty", "FLUSHDB")
+        add("empty", "HSET", "", "", "")
+        add("empty", "HGET", "", "")
+        add("empty", "HGETALL", "")
+        add("empty", "HDEL", "", "")
+        add("empty", "HGETALL", "")
+        add("empty", "FLUSHDB")
+
+        # HGETALL as sets of pairs.
+        add("hgetall", "HSET", "gh", "b", "2", "a", "1", "c", "3")
+        add("hgetall", "HGETALL", "gh")
+        add("hgetall", "HDEL", "gh", "a")
+        add("hgetall", "HGETALL", "gh")
+        add("hgetall", "HSET", "gh", "b", "22")
+        add("hgetall", "HGETALL", "gh")
+        add("hgetall", "HGETALL", "no_such_hash")
+
+        run_items(ctx, differ, items)
+
+        # QUIT replies and closes both connections.
+        qa = Conn(target.host, target.port, timeout=5.0)
+        qb = Conn(ref.host, ref.port, timeout=5.0)
+        try:
+            req = resp("QUIT")
+            qa.send(req)
+            qb.send(req)
+            ra, _ = qa.read_reply_raw()
+            rb, _ = qb.read_reply_raw()
+            if ra != rb:
+                raise AssertionError(f"QUIT reply differs: {ra!r} vs {rb!r}")
+            if not qa.expect_closed(2.0) or not qb.expect_closed(2.0):
+                raise AssertionError("QUIT did not close both connections")
+        finally:
+            qa.close()
+            qb.close()
+        ctx.check("quit", True)
+    finally:
+        differ.close()
+
+
+def random_value(rng):
+    kind = rng.randrange(12)
+    if kind < 4:
+        choice = rng.choice([
+            b"0", b"1", b"-1", b"2", b"100", b"-100",
+            b"9223372036854775807", b"-9223372036854775808",
+            str(rng.randint(-1000, 1000)).encode(),
+        ])
+        return choice
+    if kind < 6:
+        return b""
+    if kind == 6:
+        alphabet = b"abcXYZ0123"
+        return bytes(rng.choice(alphabet) for _ in range(rng.randrange(0, 12)))
+    alphabet = b"ab\x00\r\n\xff 12"
+    return bytes(rng.choice(alphabet) for _ in range(rng.randrange(0, 16)))
+
+
+def build_random_commands(seed=20261223, count=20000):
+    rng = random.Random(seed)
+    keys = [f"k{i}".encode() for i in range(6)]
+    field_set = [b"f0", b"f1", b"f2", b"f3", b"f4", b"", b"\x00\xff"]
+    maybe_expiring = set()
+    commands = []
+    cmds = [
+        "PING", "ECHO", "SET", "GET", "INCR", "DECR", "DEL", "EXISTS",
+        "EXPIRE", "TTL", "PERSIST", "DBSIZE", "FLUSHDB", "LPUSH", "RPUSH",
+        "LPOP", "RPOP", "LRANGE", "HSET", "HGET", "HDEL", "HGETALL",
+    ]
+    weights = [30, 30, 90, 70, 60, 60, 50, 50, 60, 50, 40, 12, 4,
+               60, 60, 50, 50, 60, 60, 50, 50, 50]
+    seen = set()
+    while len(commands) < count:
+        cmd = rng.choices(cmds, weights=weights, k=1)[0]
+        seen.add(cmd.encode())
+        key = rng.choice(keys)
+        if cmd == "PING":
+            if rng.randrange(5) == 0:
+                commands.append([b"PING", random_value(rng)])
+            else:
+                commands.append([b"PING"])
+        elif cmd == "ECHO":
+            commands.append([b"ECHO", random_value(rng)])
+        elif cmd == "SET":
+            k = rng.choice(keys)
+            val = random_value(rng)
+            mode = rng.randrange(100)
+            if mode < 55:
+                commands.append([b"SET", k, val])
+                maybe_expiring.discard(k)
+            elif mode < 70:
+                commands.append([b"SET", k, val, b"EX", b"1000000"])
+                maybe_expiring.add(k)
+            elif mode < 80:
+                commands.append([b"SET", k, val, b"PX", b"1000000000"])
+                maybe_expiring.add(k)
+            elif mode < 85:
+                commands.append([b"SET", k, val, b"NX"])
+            elif mode < 90:
+                commands.append([b"SET", k, val, b"XX"])
+                maybe_expiring.discard(k)
+            elif mode < 94:
+                commands.append([b"SET", k, val, b"EX", b"1000000", b"NX"])
+                maybe_expiring.add(k)
+            elif mode < 98:
+                commands.append([b"SET", k, val, b"PX", b"1000000000", b"XX"])
+                maybe_expiring.add(k)
+            else:
+                commands.append([b"SET", k, val, b"NX", b"EX", b"1000000"])
+                maybe_expiring.add(k)
+        elif cmd in ("GET", "INCR", "DECR"):
+            commands.append([cmd.encode(), key])
+        elif cmd == "DEL":
+            ks = [rng.choice(keys) for _ in range(rng.randint(1, 3))]
+            commands.append([b"DEL"] + ks)
+            for k in ks:
+                maybe_expiring.discard(k)
+        elif cmd == "EXISTS":
+            ks = [rng.choice(keys) for _ in range(rng.randint(1, 3))]
+            commands.append([b"EXISTS"] + ks)
+        elif cmd == "EXPIRE":
+            secs = rng.choice([b"-100", b"-1", b"0", b"100000", b"1000000"])
+            arg = [b"EXPIRE", key, secs]
+            opt = rng.randrange(3)
+            if opt == 1:
+                arg.append(b"NX")
+            elif opt == 2:
+                arg.append(b"XX")
+            commands.append(arg)
+            if secs in (b"-100", b"-1", b"0"):
+                maybe_expiring.discard(key)
+            else:
+                maybe_expiring.add(key)
+        elif cmd == "TTL":
+            candidates = [k for k in keys if k not in maybe_expiring]
+            if not candidates:
+                k = rng.choice(keys)
+                commands.append([b"PERSIST", k])
+                maybe_expiring.discard(k)
+                candidates = [k]
+            commands.append([b"TTL", rng.choice(candidates)])
+        elif cmd == "PERSIST":
+            commands.append([b"PERSIST", key])
+            maybe_expiring.discard(key)
+        elif cmd == "DBSIZE":
+            commands.append([b"DBSIZE"])
+        elif cmd == "FLUSHDB":
+            if rng.randrange(3) == 0:
+                commands.append([b"FLUSHDB", rng.choice([b"ASYNC", b"SYNC"])])
+            else:
+                commands.append([b"FLUSHDB"])
+            maybe_expiring.clear()
+        elif cmd in ("LPUSH", "RPUSH"):
+            vals = [random_value(rng) for _ in range(rng.randint(1, 3))]
+            commands.append([cmd.encode(), key] + vals)
+        elif cmd in ("LPOP", "RPOP"):
+            if rng.randrange(10) < 7:
+                commands.append([cmd.encode(), key])
+            else:
+                cnt = rng.choice([b"0", b"1", b"2", b"10", b"100", b"-1"])
+                commands.append([cmd.encode(), key, cnt])
+        elif cmd == "LRANGE":
+            a = rng.choice([b"-1000", b"-3", b"-1", b"0", b"1", b"3", b"100000",
+                            b"-9223372036854775808"])
+            b = rng.choice([b"-1000", b"-1", b"0", b"1", b"5", b"100000",
+                            b"9223372036854775807"])
+            commands.append([b"LRANGE", key, a, b])
+        elif cmd == "HSET":
+            args = [b"HSET", key]
+            for _ in range(rng.randint(1, 3)):
+                args.append(rng.choice(field_set))
+                args.append(random_value(rng))
+            commands.append(args)
+        elif cmd == "HGET":
+            commands.append([b"HGET", key, rng.choice(field_set)])
+        elif cmd == "HDEL":
+            args = [b"HDEL", key]
+            for _ in range(rng.randint(1, 2)):
+                args.append(rng.choice(field_set))
+            commands.append(args)
+        elif cmd == "HGETALL":
+            commands.append([b"HGETALL", key])
+    return commands, seen
+
+
+@test(
+    "differential_random",
+    checks=("random_20000", "command_coverage", "hgetall_set"),
+    timeout=240,
+)
+def differential_random(ctx):
+    target = ctx.start_target()
+    ref = ctx.start_redis()
+    commands, seen = build_random_commands()
+    expected_cmds = {
+        b"PING", b"ECHO", b"SET", b"GET", b"INCR", b"DECR", b"DEL",
+        b"EXISTS", b"EXPIRE", b"TTL", b"PERSIST", b"DBSIZE", b"FLUSHDB",
+        b"LPUSH", b"RPUSH", b"LPOP", b"RPOP", b"LRANGE", b"HSET", b"HGET",
+        b"HDEL", b"HGETALL",
+    }
+    differ = Differ(target, ref)
+    try:
+        differ.compare_args([b"FLUSHDB"])
+        hgetall_count = 0
+        for i, args in enumerate(commands):
+            differ.compare_args(args, label=f"random #{i} {args!r}"[:240])
+            if arg_name(args).lower() == b"hgetall":
+                hgetall_count += 1
+        ctx.check("random_20000", len(commands) >= 20000, f"ran {len(commands)}")
+        missing = expected_cmds - seen
+        ctx.check("command_coverage", not missing, f"missing {sorted(missing)}")
+        ctx.check("hgetall_set", hgetall_count > 0, f"hgetall count {hgetall_count}")
+    finally:
+        differ.close()
+
+
+# ---------------------------------------------------------------------------
+# redis-cli tests
+
+
+@test(
+    "redis_cli_session",
+    checks=("exit_code", "session_output"),
+    timeout=30,
+)
+def redis_cli_session(ctx):
+    srv = ctx.start_target()
+    script = (
+        "PING\n"
+        "SET k v\n"
+        "GET k\n"
+        "ECHO hi\n"
+        "INCR n\n"
+        "INCR n\n"
+        "LPUSH l a b\n"
+        "LRANGE l 0 -1\n"
+        "HSET h f1 v1 f2 v2\n"
+        "HGETALL h\n"
+        "HSET h f1 v2\n"
+        "HGET h f1\n"
+        "HDEL h f2\n"
+        "EXPIRE k 100\n"
+        "TTL k\n"
+        "PERSIST k\n"
+        "TTL k\n"
+        "DBSIZE\n"
+    )
+    try:
+        p = subprocess.run(
+            [REDIS_CLI, "-h", srv.host, "-p", str(srv.port)],
+            input=script.encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        raise AssertionError("redis-cli session timed out")
+    out = p.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+    expected = (
+        "PONG\nOK\nv\nhi\n1\n2\n2\nb\na\n"
+        "2\nf1\nv1\nf2\nv2\n0\nv2\n1\n1\n100\n1\n-1\n4\n"
+    )
+    ctx.check("exit_code", p.returncode == 0, f"rc={p.returncode} stderr={p.stderr!r}")
+    ctx.check("session_output", out == expected, f"got {out!r}")
+
+
+@test(
+    "redis_cli_pipe",
+    checks=("pipe_summary", "pipe_data"),
+    timeout=40,
+)
+def redis_cli_pipe(ctx):
+    srv = ctx.start_target()
+    count = 200
+    payload = b"".join(
+        resp(b"SET", f"pipe_{i}".encode(), f"value_{i}".encode())
+        for i in range(count)
+    )
+    try:
+        p = subprocess.run(
+            [REDIS_CLI, "-h", srv.host, "-p", str(srv.port), "--pipe"],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        raise AssertionError("redis-cli --pipe timed out")
+    out = p.stdout.decode("utf-8", "replace")
+    summary = f"errors: 0, replies: {count}"
+    ctx.check(
+        "pipe_summary",
+        p.returncode == 0 and summary in out,
+        f"rc={p.returncode} out={out!r} err={p.stderr!r}",
+    )
+    with ctx.conn(srv) as c:
+        raw, _ = c.command("DBSIZE")
+        raw2, _ = c.command("GET", "pipe_123")
+        raw3, _ = c.command("GET", "pipe_0")
+        ok = raw == reply_int(count) and raw2 == reply_bulk(b"value_123") and raw3 == reply_bulk(b"value_0")
+    ctx.check("pipe_data", ok, f"dbsize={raw!r} get123={raw2!r} get0={raw3!r}")
+
+
+# ---------------------------------------------------------------------------
+# Protocol tests
+
+
+@test(
+    "protocol_split_every_byte",
+    checks=("all_splits", "stored"),
+    timeout=40,
+)
+def protocol_split_every_byte(ctx):
+    srv = ctx.start_target()
+    req = resp("SET", "split-key", "split-value-123")
+    with ctx.conn(srv) as c:
+        for i in range(len(req) + 1):
+            c.send(req[:i])
+            if 0 < i < len(req):
+                time.sleep(0.002)
+            c.send(req[i:])
+            raw, _ = c.read_reply_raw()
+            if raw != b"+OK\r\n":
+                raise AssertionError(f"split at {i}: reply {raw!r}")
+        raw, _ = c.command("GET", "split-key")
+        if raw != reply_bulk(b"split-value-123"):
+            raise AssertionError(f"stored value wrong: {raw!r}")
+    ctx.check("all_splits", True)
+    ctx.check("stored", True)
+
+
+@test(
+    "protocol_byte_by_byte",
+    checks=("reply_bytes",),
+    timeout=40,
+)
+def protocol_byte_by_byte(ctx):
+    srv = ctx.start_target()
+    val = b"\x00\r\n\xff"
+    payload = (
+        resp("SET", "bb", val)
+        + resp("GET", "bb")
+        + resp("ECHO", "hi")
+        + resp("INCR", "bbn")
+    )
+    expected = (
+        b"+OK\r\n"
+        + reply_bulk(val)
+        + reply_bulk(b"hi")
+        + reply_int(1)
+    )
+    with ctx.conn(srv) as c:
+        for b in payload:
+            c.send(bytes([b]))
+            time.sleep(0.0005)
+        data = bytearray()
+        c.settimeout(10)
+        while len(data) < len(expected):
+            chunk = c.sock.recv(4096)
+            if not chunk:
+                break
+            data.extend(chunk)
+        got = bytes(data)
+    ctx.check("reply_bytes", got == expected, f"expected {expected!r}, got {got[:200]!r}")
+
+
+@test(
+    "protocol_10000_one_write",
+    checks=("replies",),
+    timeout=40,
+)
+def protocol_10000_one_write(ctx):
+    srv = ctx.start_target()
+    n = 10000
+    req = resp("INCR", "counter") * n
+    expected = b"".join(reply_int(i) for i in range(1, n + 1))
+    s = socket.create_connection((srv.host, srv.port), timeout=10)
+    s.settimeout(15)
+    try:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.sendall(req)
+        data = bytearray()
+        while len(data) < len(expected):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data.extend(chunk)
+    finally:
+        s.close()
+    got = bytes(data)
+    ctx.check(
+        "replies",
+        got == expected,
+        f"got {len(got)} bytes of expected {len(expected)}; head={got[:120]!r} tail={got[-120:]!r}",
+    )
+
+
+@test(
+    "protocol_2000_get_64k",
+    checks=("all_2000",),
+    timeout=180,
+)
+def protocol_2000_get_64k(ctx):
+    srv = ctx.start_target()
+    value = b"\x00\xff\r\n" * (65536 // 4)
+    assert len(value) == 65536
+    with ctx.conn(srv, timeout=20) as setup:
+        raw, _ = setup.command("SET", "big64k", value)
+        if raw != b"+OK\r\n":
+            raise AssertionError(f"SET failed: {raw!r}")
+    reqs = resp("GET", "big64k") * 2000
+    expected_reply = reply_bulk(value)
+    with ctx.conn(srv, timeout=30) as c:
+        c.send(reqs)
+        for i in range(2000):
+            raw, _ = c.read_reply_raw()
+            if raw != expected_reply:
+                raise AssertionError(
+                    f"reply {i} wrong: len={len(raw)} head={raw[:80]!r}"
+                )
+    ctx.check("all_2000", True)
+
+
+@test(
+    "protocol_large_values",
+    checks=("value_1m", "value_20m"),
+    timeout=90,
+)
+def protocol_large_values(ctx):
+    srv = ctx.start_target()
+    v1 = bytes(range(256)) * 4096
+    v20 = (bytes(range(256)) * 81920)
+    assert len(v1) == 1024 * 1024
+    assert len(v20) == 20 * 1024 * 1024
+    with ctx.conn(srv, timeout=30) as c:
+        raw, _ = c.command("SET", "large1m", v1)
+        if raw != b"+OK\r\n":
+            raise AssertionError(f"SET 1MiB failed: {raw!r}")
+        raw, val = c.command("GET", "large1m")
+        if val != (b"$", v1):
+            raise AssertionError(f"GET 1MiB mismatch: lens={len(raw)} parsed={len(val[1]) if val[1] else None}")
+        ctx.check("value_1m", True)
+
+        raw, _ = c.command("SET", "large20m", v20)
+        if raw != b"+OK\r\n":
+            raise AssertionError(f"SET 20MiB failed: {raw!r}")
+        raw, val = c.command("GET", "large20m")
+        if val != (b"$", v20):
+            raise AssertionError(f"GET 20MiB mismatch: lens={len(raw)} parsed={len(val[1]) if val[1] else None}")
+        ctx.check("value_20m", True)
+
+
+@test(
+    "protocol_inline_ping",
+    checks=("inline_ping", "inline_lf", "inline_arg"),
+    timeout=30,
+)
+def protocol_inline_ping(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        c.send(b"PING\r\n")
+        raw, _ = c.read_reply_raw()
+        ctx.check("inline_ping", raw == b"+PONG\r\n", f"got {raw!r}")
+        c.send(b"ping\n")
+        raw, _ = c.read_reply_raw()
+        ctx.check("inline_lf", raw == b"+PONG\r\n", f"got {raw!r}")
+        c.send(b"PING hello\r\n")
+        raw, _ = c.read_reply_raw()
+        ctx.check("inline_arg", raw == reply_bulk(b"hello"), f"got {raw!r}")
+
+
+@test(
+    "protocol_interleaved_clients",
+    checks=("interleaved",),
+    timeout=30,
+)
+def protocol_interleaved_clients(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as a, ctx.conn(srv) as b:
+        req_a = resp("SET", "ia", "first")
+        split = len(req_a) // 2
+        a.send(req_a[:split])
+        raw, _ = b.command("SET", "ib", "second")
+        if raw != b"+OK\r\n":
+            raise AssertionError(f"B SET failed: {raw!r}")
+        b.send(resp("GET", "ib") + resp("GET", "missing-ib"))
+        a.send(req_a[split:])
+        raw, _ = a.read_reply_raw()
+        if raw != b"+OK\r\n":
+            raise AssertionError(f"A SET reply: {raw!r}")
+        raw_b1, _ = b.read_reply_raw()
+        raw_b2, _ = b.read_reply_raw()
+        if raw_b1 != reply_bulk(b"second") or raw_b2 != b"$-1\r\n":
+            raise AssertionError(f"B pipeline replies: {raw_b1!r} {raw_b2!r}")
+        raw, _ = a.command("GET", "ia")
+        if raw != reply_bulk(b"first"):
+            raise AssertionError(f"A GET: {raw!r}")
+
+        pipe_a = resp("SET", "ia2", "x") + resp("GET", "ia2")
+        pipe_b = resp("SET", "ib2", "y") + resp("GET", "ib2")
+        a.send(pipe_a[:1])
+        b.send(pipe_b[:5])
+        a.send(pipe_a[1:9])
+        b.send(pipe_b[5:])
+        a.send(pipe_a[9:])
+        ra1, _ = a.read_reply_raw()
+        ra2, _ = a.read_reply_raw()
+        rb1, _ = b.read_reply_raw()
+        rb2, _ = b.read_reply_raw()
+        if (ra1, ra2) != (b"+OK\r\n", reply_bulk(b"x")):
+            raise AssertionError(f"A pipe replies: {ra1!r} {ra2!r}")
+        if (rb1, rb2) != (b"+OK\r\n", reply_bulk(b"y")):
+            raise AssertionError(f"B pipe replies: {rb1!r} {rb2!r}")
+    ctx.check("interleaved", True)
+
+
+# ---------------------------------------------------------------------------
+# Malformed input tests
+
+
+def malformed_status(sock, sock_timeout=2.0):
+    sock.settimeout(sock_timeout)
+    buf = b""
+    try:
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return "closed", buf
+            buf += chunk
+            if buf.startswith(b"-") and b"\r\n" in buf:
+                return "error", buf
+            if b"\r\n" in buf and not buf.startswith(b"-"):
+                return "unexpected", buf
+            if len(buf) > 65536:
+                return "unexpected", buf
+    except (socket.timeout, TimeoutError):
+        return "timeout", buf
+    except (ConnectionResetError, OSError):
+        return "closed", buf
+
+
+def malformed_case(host, port, payload, timeout=2.0, shutdown_write=False):
+    s = socket.create_connection((host, port), timeout=timeout)
+    try:
+        try:
+            s.sendall(payload)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        if shutdown_write:
+            try:
+                s.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        return malformed_status(s, timeout)
+    finally:
+        s.close()
+
+
+@test(
+    "malformed_bad_lengths",
+    checks=(
+        "nonint_multibulk", "nonint_multibulk_suffix", "nonint_bulk",
+        "negative_bulk", "empty_multibulk", "empty_bulk_line", "ping_after",
+    ),
+    timeout=40,
+)
+def malformed_bad_lengths(ctx):
+    srv = ctx.start_target()
+    cases = [
+        ("nonint_multibulk", b"*abc\r\n", False),
+        ("nonint_multibulk_suffix", b"*1x\r\n", False),
+        ("nonint_bulk", b"*1\r\n$abc\r\n", False),
+        ("negative_bulk", b"*1\r\n$-1\r\n", False),
+        ("empty_multibulk", b"*\r\n", False),
+        ("empty_bulk_line", b"*1\r\n$\r\n", False),
+    ]
+    for name, payload, shut in cases:
+        status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
+        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        if not ping_ok(srv.host, srv.port):
+            raise AssertionError(f"PING failed after {name}")
+    ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after malformed cases")
+
+
+@test(
+    "malformed_huge_multibulk",
+    checks=("overflow_digits", "over_int32", "over_pulse_limit", "ping_after"),
+    timeout=40,
+)
+def malformed_huge_multibulk(ctx):
+    srv = ctx.start_target()
+    cases = [
+        ("overflow_digits", b"*999999999999999999999999999999\r\n", False),
+        ("over_int32", b"*2147483648\r\n", False),
+        ("over_pulse_limit", b"*1048577\r\n", True),
+    ]
+    for name, payload, shut in cases:
+        status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
+        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        if not ping_ok(srv.host, srv.port):
+            raise AssertionError(f"PING failed after {name}")
+    ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after huge multibulk")
+
+
+@test(
+    "malformed_wrong_type_byte",
+    checks=("plus", "colon", "hash", "nonprintable", "second_arg", "ping_after"),
+    timeout=40,
+)
+def malformed_wrong_type_byte(ctx):
+    srv = ctx.start_target()
+    cases = [
+        ("plus", b"*1\r\n+x\r\n"),
+        ("colon", b"*1\r\n:1\r\n"),
+        ("hash", b"*1\r\n#x\r\n"),
+        ("nonprintable", b"*1\r\n\xff\r\n"),
+        ("second_arg", b"*2\r\n$4\r\nPING\r\n$x\r\n"),
+    ]
+    for name, payload in cases:
+        status, data = malformed_case(srv.host, srv.port, payload)
+        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        if not ping_ok(srv.host, srv.port):
+            raise AssertionError(f"PING failed after {name}")
+    ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after wrong type bytes")
+
+
+@test(
+    "malformed_missing_crlf",
+    checks=("header_lenline", "header_lfonly", "truncated_after_bulk", "ping_after"),
+    timeout=40,
+)
+def malformed_missing_crlf(ctx):
+    srv = ctx.start_target()
+    cases = [
+        ("header_lenline", b"*1\r\n$4\nPING\r\n", False),
+        ("header_lfonly", b"*1\n$4\r\nPING\r\n", False),
+        ("truncated_after_bulk", b"*1\r\n$4\r\nPING", True),
+    ]
+    for name, payload, shut in cases:
+        status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
+        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        if not ping_ok(srv.host, srv.port):
+            raise AssertionError(f"PING failed after {name}")
+    ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after missing CRLF")
+
+
+@test(
+    "malformed_oversized_bulk",
+    checks=("over_redis_max", "overflow_bulk_len", "over_pulse_limit", "ping_after"),
+    timeout=40,
+)
+def malformed_oversized_bulk(ctx):
+    srv = ctx.start_target()
+    cases = [
+        ("over_redis_max", b"*1\r\n$536870913\r\n", False),
+        ("overflow_bulk_len", b"*1\r\n$99999999999999999999\r\n", False),
+        ("over_pulse_limit", b"*1\r\n$67108865\r\n", True),
+    ]
+    for name, payload, shut in cases:
+        status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
+        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        if not ping_ok(srv.host, srv.port):
+            raise AssertionError(f"PING failed after {name}")
+    ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after oversized bulk")
+
+
+@test(
+    "malformed_70k_line",
+    checks=("inline_70k", "multibulk_70k", "ping_after"),
+    timeout=40,
+)
+def malformed_70k_line(ctx):
+    srv = ctx.start_target()
+    cases = [
+        ("inline_70k", b"PING " + b"A" * 70000),
+        ("multibulk_70k", b"*" + b"1" * 70000),
+    ]
+    for name, payload in cases:
+        status, data = malformed_case(srv.host, srv.port, payload, timeout=3.0)
+        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        if not ping_ok(srv.host, srv.port):
+            raise AssertionError(f"PING failed after {name}")
+    ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after 70k line")
+
+
+@test(
+    "malformed_garbage_200_connections",
+    checks=("all_200", "ping_after"),
+    timeout=60,
+)
+def malformed_garbage_200_connections(ctx):
+    srv = ctx.start_target()
+    rng = random.Random(0x5EED)
+    socks = []
+    try:
+        for i in range(200):
+            n = rng.randint(1, 180)
+            payload = bytes(rng.randrange(256) for _ in range(n))
+            try:
+                s = socket.create_connection((srv.host, srv.port), timeout=3.0)
+            except OSError as e:
+                raise AssertionError(f"connect {i} failed: {e}")
+            s.settimeout(3.0)
+            socks.append((s, payload))
+        for i, (s, payload) in enumerate(socks):
+            try:
+                s.sendall(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            try:
+                s.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        bad = []
+        for i, (s, _) in enumerate(socks):
+            status, data = malformed_status(s, 3.0)
+            if status not in ("error", "closed"):
+                bad.append((i, status, data[:80]))
+                if len(bad) >= 3:
+                    break
+        ctx.check("all_200", not bad, f"bad connections: {bad}")
+    finally:
+        for s, _ in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+    ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after garbage connections")
+
+
+@test(
+    "malformed_disconnect_mid_request",
+    checks=(
+        "partial_set_value", "partial_bulk_data", "partial_arg",
+        "partial_header", "partial_trailer", "partial_inline", "ping_after",
+    ),
+    timeout=40,
+)
+def malformed_disconnect_mid_request(ctx):
+    srv = ctx.start_target()
+    cases = [
+        ("partial_set_value", b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$5\r\nab"),
+        ("partial_bulk_data", b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$5\r\n"),
+        ("partial_arg", b"*3\r\n$3\r\nSE"),
+        ("partial_header", b"*"),
+        ("partial_trailer", b"*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n$5\r\nabcde"),
+        ("partial_inline", b"SET foo bar"),
+    ]
+    for name, payload in cases:
+        s = socket.create_connection((srv.host, srv.port), timeout=3.0)
+        try:
+            try:
+                s.sendall(payload)
+            except OSError:
+                pass
+        finally:
+            s.close()
+        if not ping_ok(srv.host, srv.port):
+            raise AssertionError(f"PING failed after {name}")
+        ctx.check(name, True)
+    ctx.check("ping_after", True)
+
+
+@test(
+    "malformed_huge_bulk_rss",
+    checks=("rss_bounded", "ping_after"),
+    timeout=60,
+)
+def malformed_huge_bulk_rss(ctx):
+    srv = ctx.start_target()
+    pid = srv.proc.pid
+    baseline = read_rss_bytes(pid)
+    max_rss = baseline
+    s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+    s.settimeout(2.0)
+    try:
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100000000\r\n")
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        chunk = b"x" * 65536
+        closed = False
+        for i in range(128):
+            if closed:
+                break
+            try:
+                s.sendall(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                closed = True
+                break
+            if i % 8 == 7:
+                try:
+                    rss = read_rss_bytes(pid)
+                except OSError:
+                    break
+                max_rss = max(max_rss, rss)
+                time.sleep(0.002)
+        try:
+            max_rss = max(max_rss, read_rss_bytes(pid))
+        except OSError:
+            pass
+    finally:
+        s.close()
+    limit = MAX_REQUEST + RSS_MARGIN
+    ctx.check(
+        "rss_bounded",
+        max_rss <= limit,
+        f"max RSS {max_rss} > limit {limit} (baseline {baseline})",
+    )
+    ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after huge bulk dribble")
+
+
+# ---------------------------------------------------------------------------
+# Expiry tests
+
+
+@test(
+    "expiry_on_access",
+    checks=(
+        "ex_get", "ex_exists", "ex_ttl", "px_get", "px_exists", "px_ttl",
+        "expire_get", "expire_exists", "expire_ttl",
+        "list_expire", "hash_expire",
+    ),
+    timeout=20,
+)
+def expiry_on_access(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "ex1", "v", "EX", "1"), b"+OK\r\n")
+        expect_raw(c, ("SET", "px1", "v", "PX", "150"), b"+OK\r\n")
+        expect_raw(c, ("SET", "exp1", "v"), b"+OK\r\n")
+        expect_raw(c, ("EXPIRE", "exp1", "1"), b":1\r\n")
+        expect_raw(c, ("LPUSH", "el1", "x"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "el1", "1"), b":1\r\n")
+        expect_raw(c, ("HSET", "eh1", "f", "v"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "eh1", "1"), b":1\r\n")
+        if expect_raw(c, ("GET", "ex1"), reply_bulk(b"v")) != reply_bulk(b"v"):
+            raise AssertionError("ex immediate get")
+        if expect_raw(c, ("GET", "exp1"), reply_bulk(b"v")) != reply_bulk(b"v"):
+            raise AssertionError("expire immediate get")
+        if expect_raw(c, ("GET", "px1"), reply_bulk(b"v")) != reply_bulk(b"v"):
+            raise AssertionError("px immediate get")
+
+        time.sleep(0.3)
+        ctx.check("px_get", expect_raw(c, ("GET", "px1"), b"$-1\r\n") == b"$-1\r\n")
+        ctx.check("px_exists", expect_raw(c, ("EXISTS", "px1"), b":0\r\n") == b":0\r\n")
+        ctx.check("px_ttl", expect_raw(c, ("TTL", "px1"), b":-2\r\n") == b":-2\r\n")
+
+        time.sleep(1.2)
+        ctx.check("ex_get", expect_raw(c, ("GET", "ex1"), b"$-1\r\n") == b"$-1\r\n")
+        ctx.check("ex_exists", expect_raw(c, ("EXISTS", "ex1"), b":0\r\n") == b":0\r\n")
+        ctx.check("ex_ttl", expect_raw(c, ("TTL", "ex1"), b":-2\r\n") == b":-2\r\n")
+        ctx.check("expire_get", expect_raw(c, ("GET", "exp1"), b"$-1\r\n") == b"$-1\r\n")
+        ctx.check("expire_exists", expect_raw(c, ("EXISTS", "exp1"), b":0\r\n") == b":0\r\n")
+        ctx.check("expire_ttl", expect_raw(c, ("TTL", "exp1"), b":-2\r\n") == b":-2\r\n")
+
+        raw = expect_raw(c, ("LPUSH", "el1", "y"), b":1\r\n")
+        raw2 = expect_raw(c, ("LRANGE", "el1", "0", "-1"), b"*1\r\n$1\r\ny\r\n")
+        ctx.check("list_expire", raw == b":1\r\n" and raw2 == b"*1\r\n$1\r\ny\r\n")
+        raw = expect_raw(c, ("HSET", "eh1", "f2", "v2"), b":1\r\n")
+        raw2 = expect_raw(c, ("HGET", "eh1", "f"), b"$-1\r\n")
+        _, val = c.command("HGETALL", "eh1")
+        ctx.check(
+            "hash_expire",
+            raw == b":1\r\n" and raw2 == b"$-1\r\n" and hash_set(val) == {(b"f2", b"v2")},
+            f"hgetall={val!r}",
+        )
+
+
+@test(
+    "expiry_sweep",
+    checks=("initial_count", "dbsize_zero", "within_deadline"),
+    timeout=20,
+)
+def expiry_sweep(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "sv1", "v", "PX", "100"), b"+OK\r\n")
+        expect_raw(c, ("SET", "sv2", "v", "PX", "150"), b"+OK\r\n")
+        expect_raw(c, ("SET", "sv3", "v", "PX", "250"), b"+OK\r\n")
+        expect_raw(c, ("LPUSH", "sl1", "a"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "sl1", "1"), b":1\r\n")
+        expect_raw(c, ("HSET", "sh1", "f", "v"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "sh1", "1"), b":1\r\n")
+        initial = expect_raw(c, ("DBSIZE",), reply_int(5))
+        ctx.check("initial_count", initial == reply_int(5), f"got {initial!r}")
+        deadline = 5.0
+        t0 = time.monotonic()
+        last = initial
+        while time.monotonic() - t0 < deadline:
+            raw, _ = c.command("DBSIZE")
+            last = raw
+            if raw == b":0\r\n":
+                break
+            time.sleep(0.05)
+        elapsed = time.monotonic() - t0
+        ctx.check("dbsize_zero", last == b":0\r\n", f"last DBSIZE {last!r} after {elapsed:.2f}s")
+        ctx.check("within_deadline", elapsed < deadline, f"took {elapsed:.2f}s")
+
+
+@test(
+    "expiry_cancel",
+    checks=("persist_return", "persist_ttl", "set_clears_ttl", "xx_clears_ttl", "keys_survive"),
+    timeout=20,
+)
+def expiry_cancel(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "cp", "v", "EX", "1"), b"+OK\r\n")
+        expect_raw(c, ("SET", "cs", "v", "PX", "150"), b"+OK\r\n")
+        expect_raw(c, ("SET", "cx", "v", "PX", "150"), b"+OK\r\n")
+        r1 = expect_raw(c, ("PERSIST", "cp"), b":1\r\n")
+        ctx.check("persist_return", r1 == b":1\r\n")
+        t1 = expect_raw(c, ("TTL", "cp"), b":-1\r\n")
+        ctx.check("persist_ttl", t1 == b":-1\r\n", f"got {t1!r}")
+        expect_raw(c, ("SET", "cs", "v2"), b"+OK\r\n")
+        t2 = expect_raw(c, ("TTL", "cs"), b":-1\r\n")
+        ctx.check("set_clears_ttl", t2 == b":-1\r\n", f"got {t2!r}")
+        expect_raw(c, ("SET", "cx", "v3", "XX"), b"+OK\r\n")
+        t3 = expect_raw(c, ("TTL", "cx"), b":-1\r\n")
+        ctx.check("xx_clears_ttl", t3 == b":-1\r\n", f"got {t3!r}")
+        time.sleep(1.2)
+        ok = (
+            expect_raw(c, ("GET", "cp"), reply_bulk(b"v")) == reply_bulk(b"v")
+            and expect_raw(c, ("GET", "cs"), reply_bulk(b"v2")) == reply_bulk(b"v2")
+            and expect_raw(c, ("GET", "cx"), reply_bulk(b"v3")) == reply_bulk(b"v3")
+        )
+        ctx.check("keys_survive", ok)
+
+
+# ---------------------------------------------------------------------------
+# Concurrency test
+
+
+@test(
+    "concurrency_100_clients",
+    checks=("all_finished", "all_replies", "incr_sequences", "final_counters", "dbsize"),
+    timeout=150,
+)
+def concurrency_100_clients(ctx):
+    srv = ctx.start_target()
+    clients = 100
+    rounds = 50
+    errors = [None] * clients
+    incr_results = [[[] for _ in range(clients)] for _ in range(4)]
+    barrier = threading.Barrier(clients)
+
+    def worker(i):
+        try:
+            c = Conn(srv.host, srv.port, timeout=30.0)
+            cmds = []
+            expected = []
+            own_str = f"own_str_{i}".encode()
+            own_list = f"own_list_{i}".encode()
+            own_hash = f"own_hash_{i}".encode()
+            for r in range(rounds):
+                sval = f"v{i}_{r}".encode()
+                cmds.append(("SET", own_str, sval))
+                expected.append(("raw", b"+OK\r\n"))
+                cmds.append(("GET", own_str))
+                expected.append(("raw", reply_bulk(sval)))
+                cmds.append(("LPUSH", own_list, f"item_{r}".encode()))
+                expected.append(("raw", reply_int(r + 1)))
+                cmds.append(("HSET", own_hash, f"f{r}".encode(), f"hv{i}_{r}".encode()))
+                expected.append(("raw", reply_int(1)))
+                ctr = r % 4
+                cmds.append(("INCR", f"shared_{ctr}".encode()))
+                expected.append(("incr", ctr))
+            payload = b"".join(resp(*args) for args in cmds)
+            try:
+                barrier.wait(timeout=20)
+            except threading.BrokenBarrierError:
+                raise AssertionError("barrier broken before start")
+            c.send(payload)
+            for kind, val in expected:
+                raw, parsed = c.read_reply_raw()
+                if kind == "raw":
+                    if raw != val:
+                        raise AssertionError(f"client {i}: expected {val!r}, got {raw!r}")
+                else:
+                    pkind, pval = parsed
+                    if pkind != b":" or pval is None:
+                        raise AssertionError(f"client {i}: bad INCR reply {raw!r}")
+                    try:
+                        n = int(pval)
+                    except ValueError:
+                        raise AssertionError(f"client {i}: INCR reply not int {raw!r}")
+                    incr_results[val][i].append(n)
+            c.close()
+        except BaseException as e:
+            errors[i] = repr(e)
+            try:
+                barrier.abort()
+            except Exception:
+                pass
+
+    threads = []
+    for i in range(clients):
+        t = threading.Thread(target=worker, args=(i,), name=f"client-{i}", daemon=True)
+        threads.append(t)
+        t.start()
+    for t in threads:
+        t.join(timeout=45)
+    alive = [t.name for t in threads if t.is_alive()]
+    ctx.check("all_finished", not alive, f"unfinished threads: {alive[:10]}")
+    first_err = next((e for e in errors if e is not None), None)
+    ctx.check("all_replies", first_err is None, f"first error: {first_err}")
+
+    per_counter_totals = [0] * 4
+    seq_ok = True
+    seq_detail = ""
+    for ctr in range(4):
+        values = []
+        for i in range(clients):
+            values.extend(incr_results[ctr][i])
+        values.sort()
+        total = len(values)
+        per_counter_totals[ctr] = total
+        expected_values = list(range(1, total + 1))
+        if values != expected_values:
+            seq_ok = False
+            seq_detail = f"counter {ctr}: got {len(values)} values, sorted head={values[:5]} tail={values[-5:]}"
+            break
+    ctx.check("incr_sequences", seq_ok, seq_detail)
+
+    with ctx.conn(srv) as c:
+        finals = {}
+        for ctr in range(4):
+            raw, _ = c.command("GET", f"shared_{ctr}")
+            finals[ctr] = raw
+        dbsize_raw, _ = c.command("DBSIZE")
+    counters_ok = all(
+        finals[ctr] == reply_bulk(str(per_counter_totals[ctr]).encode())
+        for ctr in range(4)
+    )
+    ctx.check(
+        "final_counters",
+        counters_ok,
+        f"finals={finals!r} totals={per_counter_totals!r}",
+    )
+    ctx.check("dbsize", dbsize_raw == reply_int(clients * 3 + 4), f"got {dbsize_raw!r}")
+
+
+# ---------------------------------------------------------------------------
+# AOF tests (Pulse only)
+
+
+def split_resp_requests(data):
+    spans = []
+    pos = 0
+    n = len(data)
+    while pos < n:
+        if data[pos:pos + 1] != b"*":
+            raise AssertionError(f"non-multibulk AOF byte at {pos}: {data[pos:pos+20]!r}")
+        start = pos
+        nl = data.find(b"\r\n", pos)
+        if nl == -1:
+            raise AssertionError("truncated multibulk header")
+        try:
+            argc = int(data[pos + 1:nl])
+        except ValueError:
+            raise AssertionError(f"bad multibulk header at {pos}")
+        pos = nl + 2
+        for _ in range(argc):
+            if data[pos:pos + 1] != b"$":
+                raise AssertionError(f"expected bulk at {pos}: {data[pos:pos+20]!r}")
+            nl = data.find(b"\r\n", pos)
+            if nl == -1:
+                raise AssertionError("truncated bulk header")
+            try:
+                blen = int(data[pos + 1:nl])
+            except ValueError:
+                raise AssertionError(f"bad bulk header at {pos}")
+            pos = nl + 2 + blen + 2
+            if pos > n:
+                raise AssertionError("truncated bulk body")
+        spans.append((start, pos))
+    return spans
+
+
+def pulse_expect_exit(ctx, args, timeout=5.0):
+    try:
+        p = subprocess.run(
+            [PULSE_BIN] + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            cwd=ctx.tmpdir,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"pulse {' '.join(args)} did not exit within {timeout}s")
+    return p.returncode, p.stdout, p.stderr
+
+
+def _c_ttl(conn, key):
+    raw, _ = conn.command("TTL", key)
+    return parse_int_reply(raw)
+
+
+@test(
+    "aof_sigint_restart",
+    checks=("sigint_exit", "strings", "expiry", "lists", "hashes", "dbsize"),
+    pulse_only=True,
+    timeout=40,
+)
+def aof_sigint_restart(ctx):
+    path = os.path.join(ctx.tmpdir, "sigint.aof")
+    srv = ctx.start_pulse(aof=path)
+    bval = b"\xff\x00\r\nbinary"
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "s", "hello"), b"+OK\r\n")
+        expect_raw(c, ("SET", "bin", bval), b"+OK\r\n")
+        expect_raw(c, ("SET", "exp", "v", "PX", "600000"), b"+OK\r\n")
+        expect_raw(c, ("RPUSH", "list", "a", "b", "c"), b":3\r\n")
+        expect_raw(c, ("LPUSH", "elist", "x"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "elist", "100000"), b":1\r\n")
+        expect_raw(c, ("HSET", "hash", "f1", "v1", "f2", "v2"), b":2\r\n")
+        expect_raw(c, ("HSET", "hash", "f3", "v3"), b":1\r\n")
+        expect_raw(c, ("HSET", "ehash", "f", "v"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "ehash", "100000"), b":1\r\n")
+        expect_raw(c, ("SET", "gone", "v"), b"+OK\r\n")
+        expect_raw(c, ("DEL", "gone"), b":1\r\n")
+        expect_raw(c, ("SET", "overwrite", "old"), b"+OK\r\n")
+        expect_raw(c, ("SET", "overwrite", "new"), b"+OK\r\n")
+    rc, elapsed = srv.signal_and_wait(signal.SIGINT, 3.0)
+    ctx.check("sigint_exit", rc == 0, f"rc={rc} elapsed={elapsed:.2f}")
+
+    srv2 = ctx.start_pulse(aof=path)
+    with ctx.conn(srv2) as c:
+        ok_strings = (
+            expect_raw(c, ("GET", "s"), reply_bulk(b"hello")) == reply_bulk(b"hello")
+            and expect_raw(c, ("GET", "bin"), reply_bulk(bval)) == reply_bulk(bval)
+            and expect_raw(c, ("GET", "overwrite"), reply_bulk(b"new")) == reply_bulk(b"new")
+            and expect_raw(c, ("EXISTS", "gone"), b":0\r\n") == b":0\r\n"
+        )
+        ctx.check("strings", ok_strings)
+        end = _c_ttl(c, "exp")
+        elist_ttl = _c_ttl(c, "elist")
+        ehash_ttl = _c_ttl(c, "ehash")
+        s_ttl = _c_ttl(c, "s")
+        ctx.check(
+            "expiry",
+            (580 <= end <= 600) and (95000 <= elist_ttl <= 100000)
+            and (95000 <= ehash_ttl <= 100000) and s_ttl == -1,
+            f"exp={end} elist={elist_ttl} ehash={ehash_ttl} s={s_ttl}",
+        )
+        ok_lists = (
+            expect_raw(c, ("LRANGE", "list", "0", "-1"), b"*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n")
+            == b"*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"
+            and expect_raw(c, ("LRANGE", "elist", "0", "-1"), b"*1\r\n$1\r\nx\r\n")
+            == b"*1\r\n$1\r\nx\r\n"
+        )
+        ctx.check("lists", ok_lists)
+        _, hv = c.command("HGETALL", "hash")
+        _, ehv = c.command("HGETALL", "ehash")
+        ctx.check(
+            "hashes",
+            hash_set(hv) == {(b"f1", b"v1"), (b"f2", b"v2"), (b"f3", b"v3")}
+            and hash_set(ehv) == {(b"f", b"v")},
+            f"hash={hv!r} ehash={ehv!r}",
+        )
+        dbsize = expect_raw(c, ("DBSIZE",), b":8\r\n")
+        ctx.check("dbsize", dbsize == b":8\r\n", f"got {dbsize!r}")
+
+
+@test(
+    "aof_sigkill_restart",
+    checks=("killed", "strings", "counter", "list", "hash", "expiry"),
+    pulse_only=True,
+    timeout=40,
+)
+def aof_sigkill_restart(ctx):
+    path = os.path.join(ctx.tmpdir, "sigkill.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "s1", "v1"), b"+OK\r\n")
+        expect_raw(c, ("SET", "s2", "v2", "PX", "600000"), b"+OK\r\n")
+        expect_raw(c, ("INCR", "counter"), b":1\r\n")
+        expect_raw(c, ("INCR", "counter"), b":2\r\n")
+        expect_raw(c, ("LPUSH", "list", "a"), b":1\r\n")
+        expect_raw(c, ("RPUSH", "list", "b"), b":2\r\n")
+        expect_raw(c, ("HSET", "hash", "f", "v"), b":1\r\n")
+        expect_raw(c, ("SET", "delme", "v"), b"+OK\r\n")
+        expect_raw(c, ("DEL", "delme"), b":1\r\n")
+        expect_raw(c, ("LPUSH", "elist", "x"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "elist", "100000"), b":1\r\n")
+    rc, _ = srv.signal_and_wait(signal.SIGKILL, 3.0)
+    ctx.check("killed", rc == -signal.SIGKILL, f"rc={rc}")
+
+    srv2 = ctx.start_pulse(aof=path)
+    with ctx.conn(srv2) as c:
+        ok = (
+            expect_raw(c, ("GET", "s1"), reply_bulk(b"v1")) == reply_bulk(b"v1")
+            and expect_raw(c, ("GET", "s2"), reply_bulk(b"v2")) == reply_bulk(b"v2")
+            and expect_raw(c, ("EXISTS", "delme"), b":0\r\n") == b":0\r\n"
+        )
+        ctx.check("strings", ok)
+        raw = expect_raw(c, ("GET", "counter"), reply_bulk(b"2"))
+        ctx.check("counter", raw == reply_bulk(b"2"), f"got {raw!r}")
+        raw = expect_raw(c, ("LRANGE", "list", "0", "-1"), b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+        ctx.check("list", raw == b"*2\r\n$1\r\na\r\n$1\r\nb\r\n", f"got {raw!r}")
+        _, hv = c.command("HGETALL", "hash")
+        ctx.check("hash", hash_set(hv) == {(b"f", b"v")}, f"got {hv!r}")
+        t2 = _c_ttl(c, "s2")
+        te = _c_ttl(c, "elist")
+        ctx.check("expiry", 580 <= t2 <= 600 and 95000 <= te <= 100000, f"s2={t2} elist={te}")
+
+
+@test(
+    "aof_expire_while_down",
+    checks=("expired_gone", "alive_kept", "dbsize_one"),
+    pulse_only=True,
+    timeout=40,
+)
+def aof_expire_while_down(ctx):
+    path = os.path.join(ctx.tmpdir, "expire-down.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "alive", "v"), b"+OK\r\n")
+        expect_raw(c, ("SET", "soon", "v", "PX", "300"), b"+OK\r\n")
+        expect_raw(c, ("SET", "soon2", "v", "EX", "1"), b"+OK\r\n")
+        expect_raw(c, ("LPUSH", "elist", "x"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "elist", "1"), b":1\r\n")
+        expect_raw(c, ("HSET", "ehash", "f", "v"), b":1\r\n")
+        expect_raw(c, ("EXPIRE", "ehash", "1"), b":1\r\n")
+    srv.stop(timeout=3)
+    time.sleep(1.4)
+    srv2 = ctx.start_pulse(aof=path)
+    with ctx.conn(srv2) as c:
+        ok = (
+            expect_raw(c, ("GET", "soon"), b"$-1\r\n") == b"$-1\r\n"
+            and expect_raw(c, ("GET", "soon2"), b"$-1\r\n") == b"$-1\r\n"
+            and expect_raw(c, ("LRANGE", "elist", "0", "-1"), b"*0\r\n") == b"*0\r\n"
+            and expect_raw(c, ("HGETALL", "ehash"), b"*0\r\n") == b"*0\r\n"
+        )
+        ctx.check("expired_gone", ok)
+        ctx.check("alive_kept", expect_raw(c, ("GET", "alive"), reply_bulk(b"v")) == reply_bulk(b"v"))
+        deadline = 4.0
+        t0 = time.monotonic()
+        last = b""
+        while time.monotonic() - t0 < deadline:
+            last, _ = c.command("DBSIZE")
+            if last == b":1\r\n":
+                break
+            time.sleep(0.05)
+        ctx.check("dbsize_one", last == b":1\r\n", f"last={last!r}")
+
+
+@test(
+    "aof_cut_short_tail",
+    checks=("tail_dropped", "rest_intact", "file_truncated", "append_after_restart"),
+    pulse_only=True,
+    timeout=40,
+)
+def aof_cut_short_tail(ctx):
+    path = os.path.join(ctx.tmpdir, "cut.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "a", "1"), b"+OK\r\n")
+        expect_raw(c, ("SET", "b", "2"), b"+OK\r\n")
+        expect_raw(c, ("LPUSH", "l", "x"), b":1\r\n")
+    rc, _ = srv.signal_and_wait(signal.SIGINT, 3.0)
+    if rc != 0:
+        raise AssertionError(f"initial SIGINT rc={rc}")
+    with open(path, "rb") as f:
+        orig = f.read()
+    spans = split_resp_requests(orig)
+    if len(spans) < 3:
+        raise AssertionError(f"expected 3 AOF requests, got {len(spans)} in {orig!r}")
+    last_start = spans[-1][0]
+    cut_at = last_start + max(1, (spans[-1][1] - last_start) // 2)
+    if cut_at >= spans[-1][1]:
+        cut_at = spans[-1][1] - 1
+    with open(path, "r+b") as f:
+        f.truncate(cut_at)
+    expected_prefix = orig[:last_start]
+
+    srv2 = ctx.start_pulse(aof=path)
+    with ctx.conn(srv2) as c:
+        ok_rest = (
+            expect_raw(c, ("GET", "a"), reply_bulk(b"1")) == reply_bulk(b"1")
+            and expect_raw(c, ("GET", "b"), reply_bulk(b"2")) == reply_bulk(b"2")
+        )
+        ctx.check("rest_intact", ok_rest)
+        ok_dropped = (
+            expect_raw(c, ("LRANGE", "l", "0", "-1"), b"*0\r\n") == b"*0\r\n"
+            and expect_raw(c, ("LPOP", "l"), b"$-1\r\n") == b"$-1\r\n"
+        )
+        ctx.check("tail_dropped", ok_dropped)
+    with open(path, "rb") as f:
+        now = f.read()
+    ctx.check(
+        "file_truncated",
+        now == expected_prefix,
+        f"file is {len(now)} bytes, expected {len(expected_prefix)}",
+    )
+    with ctx.conn(srv2) as c:
+        expect_raw(c, ("SET", "c", "3"), b"+OK\r\n")
+    rc, _ = srv2.signal_and_wait(signal.SIGINT, 3.0)
+    if rc != 0:
+        raise AssertionError(f"second SIGINT rc={rc}")
+    srv3 = ctx.start_pulse(aof=path)
+    with ctx.conn(srv3) as c:
+        ok_append = (
+            expect_raw(c, ("GET", "a"), reply_bulk(b"1")) == reply_bulk(b"1")
+            and expect_raw(c, ("GET", "b"), reply_bulk(b"2")) == reply_bulk(b"2")
+            and expect_raw(c, ("GET", "c"), reply_bulk(b"3")) == reply_bulk(b"3")
+        )
+        ctx.check("append_after_restart", ok_append)
+
+
+@test(
+    "aof_corrupt_middle",
+    checks=("nonzero_exit", "message", "file_unchanged"),
+    pulse_only=True,
+    timeout=30,
+)
+def aof_corrupt_middle(ctx):
+    path = os.path.join(ctx.tmpdir, "corrupt.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "a", "1"), b"+OK\r\n")
+        expect_raw(c, ("SET", "b", "2"), b"+OK\r\n")
+        expect_raw(c, ("SET", "c", "3"), b"+OK\r\n")
+    srv.stop(timeout=3)
+    with open(path, "rb") as f:
+        orig = f.read()
+    spans = split_resp_requests(orig)
+    if len(spans) < 3:
+        raise AssertionError(f"expected 3 AOF requests, got {len(spans)}")
+    corrupted = bytearray(orig)
+    corrupt_at = spans[1][0] + 1
+    if corrupted[corrupt_at:corrupt_at + 1] == b"":
+        raise AssertionError("bad corruption offset")
+    corrupted[corrupt_at] = ord("x")
+    corrupted = bytes(corrupted)
+    with open(path, "wb") as f:
+        f.write(corrupted)
+    rc, out, err = pulse_expect_exit(
+        ctx,
+        ["--host", "127.0.0.1", "--port", str(free_port()), "--aof", path],
+        timeout=5.0,
+    )
+    ctx.check("nonzero_exit", rc != 0, f"rc={rc} stderr={err!r}")
+    ctx.check("message", bool(err.strip()), f"stderr empty, stdout={out!r}")
+    with open(path, "rb") as f:
+        after = f.read()
+    ctx.check("file_unchanged", after == corrupted, f"{len(after)} bytes vs {len(corrupted)}")
+
+
+@test(
+    "aof_second_server_fails",
+    checks=("second_fails", "first_alive", "lock_released"),
+    pulse_only=True,
+    timeout=40,
+)
+def aof_second_server_fails(ctx):
+    path = os.path.join(ctx.tmpdir, "locked.aof")
+    first = ctx.start_pulse(aof=path)
+    with ctx.conn(first) as c:
+        expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+    rc, out, err = pulse_expect_exit(
+        ctx,
+        ["--host", "127.0.0.1", "--port", str(free_port()), "--aof", path],
+        timeout=5.0,
+    )
+    ctx.check("second_fails", rc != 0, f"rc={rc} stderr={err!r}")
+    ctx.check("first_alive", ping_ok(first.host, first.port), "first server stopped answering")
+    rc1, _ = first.signal_and_wait(signal.SIGINT, 3.0)
+    if rc1 != 0:
+        raise AssertionError(f"first SIGINT rc={rc1}")
+    again = ctx.start_pulse(aof=path)
+    with ctx.conn(again) as c:
+        ok = expect_raw(c, ("GET", "k"), reply_bulk(b"v")) == reply_bulk(b"v")
+    ctx.check("lock_released", ok)
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle tests (Pulse only)
+
+
+@test(
+    "lifecycle_sigint",
+    checks=("exit_zero", "within_two_seconds", "clients_closed"),
+    pulse_only=True,
+    timeout=20,
+)
+def lifecycle_sigint(ctx):
+    srv = ctx.start_pulse()
+    conns = [ctx.conn(srv) for _ in range(2)]
+    try:
+        conns[0].command("PING")
+        conns[1].send(b"*1\r\n$4\r\nPI")
+        rc, elapsed = srv.signal_and_wait(signal.SIGINT, 2.0)
+        ctx.check("exit_zero", rc == 0, f"rc={rc}")
+        ctx.check("within_two_seconds", elapsed <= 2.0, f"elapsed={elapsed:.3f}s")
+        ctx.check(
+            "clients_closed",
+            conns[0].expect_closed(1.0) and conns[1].expect_closed(1.0),
+            "clients were not closed",
+        )
+    finally:
+        for c in conns:
+            c.close()
+
+
+@test(
+    "lifecycle_sigterm",
+    checks=("exit_zero", "within_two_seconds", "clients_closed"),
+    pulse_only=True,
+    timeout=20,
+)
+def lifecycle_sigterm(ctx):
+    srv = ctx.start_pulse()
+    conns = [ctx.conn(srv) for _ in range(2)]
+    try:
+        conns[0].command("PING")
+        conns[1].send(b"*1\r\n$4\r\nPI")
+        rc, elapsed = srv.signal_and_wait(signal.SIGTERM, 2.0)
+        ctx.check("exit_zero", rc == 0, f"rc={rc}")
+        ctx.check("within_two_seconds", elapsed <= 2.0, f"elapsed={elapsed:.3f}s")
+        ctx.check(
+            "clients_closed",
+            conns[0].expect_closed(1.0) and conns[1].expect_closed(1.0),
+            "clients were not closed",
+        )
+    finally:
+        for c in conns:
+            c.close()
+
+
+@test(
+    "lifecycle_port_in_use",
+    checks=("exit_code", "message"),
+    pulse_only=True,
+    timeout=20,
+)
+def lifecycle_port_in_use(ctx):
+    listener, port = make_listener()
+    try:
+        rc, out, err = pulse_expect_exit(
+            ctx,
+            ["--host", "127.0.0.1", "--port", str(port)],
+            timeout=5.0,
+        )
+    finally:
+        listener.close()
+    ctx.check("exit_code", rc == 1, f"rc={rc} stderr={err!r}")
+    text = err.decode("utf-8", "replace")
+    ctx.check(
+        "message",
+        bool(text.strip()) and "pulse:" in text and "listen" in text and str(port) in text,
+        f"stderr={text!r}",
+    )
+
+
+@test(
+    "lifecycle_bad_flags",
+    checks=(
+        "unknown_flag", "missing_flag_value", "bad_port_text",
+        "port_too_high", "port_negative", "missing_host_value",
+        "missing_port_value", "extra_positional", "stderr_message",
+    ),
+    pulse_only=True,
+    timeout=40,
+)
+def lifecycle_bad_flags(ctx):
+    cases = [
+        ("unknown_flag", ["--host", "127.0.0.1", "--port", "0", "--bogus"]),
+        ("missing_flag_value", ["--host", "127.0.0.1", "--port", "0", "--aof"]),
+        ("bad_port_text", ["--port", "0", "--host", "127.0.0.1", "--port", "abc"]),
+        ("port_too_high", ["--port", "0", "--host", "127.0.0.1", "--port", "65536"]),
+        ("port_negative", ["--port", "0", "--host", "127.0.0.1", "--port", "-1"]),
+        ("missing_host_value", ["--host", "127.0.0.1", "--port", "0", "--host"]),
+        ("missing_port_value", ["--host", "127.0.0.1", "--port", "0", "--port"]),
+        ("extra_positional", ["--host", "127.0.0.1", "--port", "0", "extra"]),
+    ]
+    all_messages = True
+    for name, args in cases:
+        rc, out, err = pulse_expect_exit(ctx, args, timeout=3.0)
+        ctx.check(name, rc == 2, f"args={args} rc={rc} stderr={err!r}")
+        if not err.strip():
+            all_messages = False
+    ctx.check("stderr_message", all_messages, "some bad flag case had empty stderr")
+
+
+@test(
+    "lifecycle_port_zero",
+    checks=("ready_line", "real_port", "ping_works"),
+    pulse_only=True,
+    timeout=20,
+)
+def lifecycle_port_zero(ctx):
+    srv = ctx.start_pulse(port=0)
+    err_log = srv.stderr_text()
+    out_log = srv.stdout_text()
+    m = re.search(r"(?m)^(pulse: ready on 127\.0\.0\.1:(\d+))\r?$", err_log)
+    ctx.check(
+        "ready_line",
+        m is not None and srv.ready_line == m.group(1),
+        f"stderr={err_log[-500:]!r} stdout={out_log[-200:]!r}",
+    )
+    port = int(m.group(2)) if m else 0
+    ctx.check(
+        "real_port",
+        0 < port <= 65535 and port == srv.port and port != 0,
+        f"port={port} srv.port={srv.port}",
+    )
+    ctx.check("ping_works", ping_ok(srv.host, srv.port), "PING on port 0 server failed")
+
+
+@test(
+    "lifecycle_idle_cpu",
+    checks=("cpu_under_limit", "alive"),
+    pulse_only=True,
+    timeout=20,
+)
+def lifecycle_idle_cpu(ctx):
+    srv = ctx.start_pulse()
+    socks = []
+    try:
+        for _ in range(50):
+            s = socket.create_connection((srv.host, srv.port), timeout=3.0)
+            s.settimeout(10.0)
+            socks.append(s)
+        time.sleep(0.3)
+
+        def cpu_seconds(pid):
+            with open(f"/proc/{pid}/stat", "r", encoding="ascii") as f:
+                data = f.read()
+            rp = data.rfind(")")
+            fields = data[rp + 2:].split()
+            utime = int(fields[11])
+            stime = int(fields[12])
+            ticks = os.sysconf("SC_CLK_TCK")
+            return (utime + stime) / ticks
+
+        c0 = cpu_seconds(srv.proc.pid)
+        time.sleep(2.0)
+        c1 = cpu_seconds(srv.proc.pid)
+        delta = c1 - c0
+        ctx.check("cpu_under_limit", delta < 0.1, f"CPU delta {delta:.3f}s over 2s")
+        alive = srv.proc.poll() is None and ping_ok(srv.host, srv.port)
+        ctx.check("alive", alive, "server died or stopped answering during idle test")
+    finally:
+        for s in socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Runner
+
+
+def run_one(test_obj):
+    root = "/tmp/opencode" if os.path.isdir("/tmp/opencode") and os.access("/tmp/opencode", os.W_OK | os.X_OK) else None
+    tmpdir = tempfile.mkdtemp(prefix="pulse-it-", dir=root)
+    ctx = Ctx(tmpdir, test_obj.checks)
+    result = {"error": None, "done": False}
+
+    def target():
+        try:
+            test_obj.fn(ctx)
+            missing = ctx.missing_checks()
+            if missing:
+                raise AssertionError(f"checks did not run: {missing}")
+        except BaseException as e:
+            result["error"] = f"{type(e).__name__}: {e}"
+        finally:
+            result["done"] = True
+
+    worker = threading.Thread(target=target, name=f"test-{test_obj.name}", daemon=True)
+    worker.start()
+    worker.join(timeout=test_obj.timeout)
+    if worker.is_alive():
+        err = f"timed out after {test_obj.timeout}s"
+        cleanup_servers()
+        cleanup_tmp(tmpdir, ctx)
+        return False, err
+    if result["error"] is not None:
+        err = result["error"]
+        stray = [
+            t.name for t in threading.enumerate()
+            if t is not threading.main_thread() and t is not worker and t.is_alive()
+        ]
+        cleanup_servers()
+        cleanup_tmp(tmpdir, ctx)
+        if stray:
+            err += f"; unfinished threads {stray}"
+        return False, err
+    stray = [
+        t.name for t in threading.enumerate()
+        if t is not threading.main_thread() and t is not worker and t.is_alive()
+    ]
+    cleanup_servers()
+    cleanup_tmp(tmpdir, ctx)
+    if stray:
+        return False, f"unfinished threads: {stray}"
+    return True, ""
+
+
+def cleanup_tmp(tmpdir, ctx):
+    for srv in list(ctx.servers):
+        try:
+            srv.stop(timeout=1.0)
+        except Exception:
+            pass
+    try:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def check_tools(pulse_path):
+    global REDIS_SERVER, REDIS_CLI, PULSE_BIN
+    missing = []
+    REDIS_SERVER = shutil.which("redis-server")
+    if not REDIS_SERVER:
+        missing.append("redis-server")
+    REDIS_CLI = shutil.which("redis-cli")
+    if not REDIS_CLI:
+        missing.append("redis-cli")
+    if missing:
+        print(
+            "integration.py: missing on PATH: " + ", ".join(missing) +
+            " (source ~/.local/opt/pulse-tools/env.sh)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if pulse_path is not None:
+        p = os.path.abspath(pulse_path)
+        if not (os.path.isfile(p) and os.access(p, os.X_OK)):
+            print(f"integration.py: pulse binary not found or not executable: {pulse_path}", file=sys.stderr)
+            sys.exit(2)
+        PULSE_BIN = p
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pulse integration tests")
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--reference", action="store_true", help="run portable tests against redis-server")
+    group.add_argument("--pulse", metavar="BINARY", help="run against this Pulse binary")
+    ns = ap.parse_args()
+
+    check_tools(None if ns.reference else ns.pulse)
+    # Sanity check the test registry.
+    names = [t.name for t in TESTS]
+    if len(names) != len(set(names)):
+        print("integration.py: duplicate test names", file=sys.stderr)
+        sys.exit(2)
+
+    passed = failed = skipped = 0
+    try:
+        for t in TESTS:
+            if t.pulse_only and PULSE_BIN is None:
+                print(f"SKIP {t.name} (pulse only)")
+                skipped += 1
+                continue
+            ok, msg = run_one(t)
+            if ok:
+                print(f"PASS {t.name}")
+                passed += 1
+            else:
+                one_line = " ".join(str(msg).splitlines())
+                if len(one_line) > 1000:
+                    one_line = one_line[:1000] + "..."
+                print(f"FAIL {t.name}: {one_line}")
+                failed += 1
+    finally:
+        cleanup_servers()
+    print(f"{len(TESTS)} tests: {passed} passed, {failed} failed, {skipped} skipped")
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
