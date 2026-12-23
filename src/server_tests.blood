@@ -1,0 +1,28 @@
+namespace pulse.server
+
+test "next_timeout idle without aof or expiry" {
+    assert next_timeout(false, 0, false, 100, 1000, 10) is .None
+}
+
+test "next_timeout sweep and sync deadlines" {
+    assert next_timeout(false, 1, false, 100, 1000, 10) == .Some(90)
+    assert next_timeout(true, 0, false, 100, 1000, 10) == .Some(990)
+    assert next_timeout(true, 1, false, 100, 1000, 10) == .Some(90)
+    assert next_timeout(true, 1, false, 1000, 100, 10) == .Some(90)
+    assert next_timeout(false, 0, true, 100, 1000, 10) == .Some(90)
+}
+
+test "next_timeout overdue is zero" {
+    assert next_timeout(false, 1, false, 100, 1000, 100) == .Some(0)
+    assert next_timeout(false, 1, false, 100, 1000, 2000) == .Some(0)
+    assert next_timeout(true, 0, false, 100, 1000, 1000) == .Some(0)
+}
+
+test "advance moves to the next interval" {
+    assert advance(100, 10, 50) == 100
+    assert advance(100, 100, 50) == 150
+    assert advance(100, 101, 50) == 150
+    assert advance(100, 149, 50) == 150
+    assert advance(100, 150, 50) == 200
+    assert advance(100, 260, 50) == 300
+}
