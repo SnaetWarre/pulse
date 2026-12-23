@@ -6,11 +6,18 @@ priv const LISTENER: u64 = 9223372036854775808
 /// Sentinel token for the signal watcher's descriptor.
 priv const SIGNALS: u64 = 9223372036854775809
 priv const MAX_CLIENTS: u64 = 10_000
-/// Unsent output that pauses a client's pipeline.
-priv const MAX_OUTPUT: u64 = 1_048_576
-priv const RECV_MAX: u64 = 65_536
-/// Input bytes one client may run before the others get a turn.
-priv const MAX_RUN: u64 = 262_144
+/// Bounds on one client's buffers, in bytes. The model checker runs the same code with tiny ones.
+@derive(Copy)
+priv struct Limits {
+    /// Unsent output that pauses the client's pipeline.
+    output: u64 = 1_048_576
+    /// Most bytes one read takes.
+    recv: u64 = 65_536
+    /// Input a client may run before the others get a turn.
+    run: u64 = 262_144
+    /// Input a paused client may still buffer.
+    input: u64 = pulse.resp.MAX_REQUEST
+}
 priv const SWEEP_NS: u64 = 100_000_000
 priv const SYNC_NS: u64 = 1_000_000_000
 
@@ -123,6 +130,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     let conns: Vec<Option<Conn>> = Vec.with_capacity(64)
     defer close_conns(mut conns)
     let client_count: u64 = 0
+    let lim = Limits {}
 
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     let send_list: Vec<i32> = Vec.with_capacity(256)
@@ -213,7 +221,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 }
                 let held = std.mem.take(mut conns[idx])
                 let .Some(c) = move held else { continue }
-                let keep = handle_client(mut poll, mut c, mut db, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list)
+                let keep = handle_client(mut poll, mut c, mut db, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list, lim)
                 if keep {
                     conns[idx] = .Some(move c)
                 } else {
@@ -247,33 +255,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 conns[idx] = .Some(move c)
                 continue
             }
-            c.queued = false
-            let ok = true
-            if c.paused {
-                ok = sync_interest(mut poll, mut c)
-            } else {
-                if unsent(c) > 0 {
-                    match flush(mut c) {
-                        .Done => {
-                            c.write_wanted = false
-                            if c.closing {
-                                ok = false
-                            }
-                        },
-                        .Blocked => {
-                            c.write_wanted = true
-                        },
-                        .Failed => {
-                            ok = false
-                        },
-                    }
-                } else if c.closing {
-                    ok = false
-                }
-                if ok {
-                    ok = sync_interest(mut poll, mut c)
-                }
-            }
+            let ok = send_replies(mut poll, mut c, lim)
             if ok {
                 conns[idx] = .Some(move c)
             } else {
@@ -288,7 +270,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
         append_aof(mut aof, mut db)?
         sync_aof(mut aof)?
     }
-    flush_pending_once(mut conns)
+    flush_pending_once(mut conns, lim)
     let _ = client_count
 }
 
@@ -302,63 +284,61 @@ priv fn handle_client(
     hangup: bool,
     failed: bool,
     mut send_list: Vec<i32>,
+    lim: Limits,
 ) -> bool needs { std.sys.Poll, std.sys.Net } {
     if failed {
         return false
     }
+    // kqueue can report a read and a write in one batch. Replies made by the first must not go out
+    // before the AOF has their changes, so the second waits for the next batch.
+    if c.queued {
+        return true
+    }
     if c.paused {
         // Keep reading, or a client that sends its whole pipeline before it reads would never finish.
-        if readable && wants_read(c) {
-            match recv_some(c.fd, mut c.inbox) {
+        if readable && wants_read(c, lim) {
+            match recv_some(c.fd, mut c.inbox, lim.recv) {
                 .Data | .Blocked => {},
                 .Closed => c.eof = true,
             }
         }
         if !writable {
-            return sync_interest(mut poll, mut c)
+            return sync_interest(mut poll, mut c, lim)
         }
-        match flush(mut c) {
+        match flush(mut c, lim) {
             .Failed => return false,
             .Blocked => {
                 c.write_wanted = true
-                return sync_interest(mut poll, mut c)
+                return sync_interest(mut poll, mut c, lim)
             },
             .Done => {
                 c.write_wanted = false
                 c.paused = false
-                process(mut c, mut db, now)
+                process(mut c, mut db, now, lim)
                 if c.eof && !c.paused {
                     c.closing = true
                 }
                 if c.closing && unsent(c) == 0 {
                     return false
                 }
-                if c.paused {
-                    c.write_wanted = true
-                    return sync_interest(mut poll, mut c)
-                }
                 if unsent(c) > 0 {
                     queue_send(mut send_list, mut c)
                 }
-                return sync_interest(mut poll, mut c)
+                return sync_interest(mut poll, mut c, lim)
             },
         }
     }
     if readable {
-        match recv_some(c.fd, mut c.inbox) {
+        match recv_some(c.fd, mut c.inbox, lim.recv) {
             .Data => {
-                process(mut c, mut db, now)
+                process(mut c, mut db, now, lim)
                 if c.closing && unsent(c) == 0 {
                     return false
-                }
-                if c.paused {
-                    c.write_wanted = true
-                    return sync_interest(mut poll, mut c)
                 }
                 if unsent(c) > 0 {
                     queue_send(mut send_list, mut c)
                 }
-                return sync_interest(mut poll, mut c)
+                return sync_interest(mut poll, mut c, lim)
             },
             .Blocked => {
                 if hangup {
@@ -367,7 +347,7 @@ priv fn handle_client(
                 if writable && unsent(c) > 0 {
                     queue_send(mut send_list, mut c)
                 }
-                return sync_interest(mut poll, mut c)
+                return sync_interest(mut poll, mut c, lim)
             },
             .Closed => {
                 if unsent(c) == 0 {
@@ -375,7 +355,7 @@ priv fn handle_client(
                 }
                 c.closing = true
                 queue_send(mut send_list, mut c)
-                return sync_interest(mut poll, mut c)
+                return sync_interest(mut poll, mut c, lim)
             },
         }
     }
@@ -385,15 +365,33 @@ priv fn handle_client(
         } else if c.write_wanted {
             c.write_wanted = false
         }
-        return sync_interest(mut poll, mut c)
+        return sync_interest(mut poll, mut c, lim)
     }
     if hangup {
         return false
     }
-    sync_interest(mut poll, mut c)
+    sync_interest(mut poll, mut c, lim)
 }
 
-priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
+/// Sends what a queued client is owed, once its changes are in the AOF. Returns false to close it.
+priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool needs { std.sys.Poll, std.sys.Net } {
+    c.queued = false
+    if !c.paused {
+        if unsent(c) > 0 {
+            match flush(mut c, lim) {
+                .Done => c.write_wanted = false,
+                .Blocked => c.write_wanted = true,
+                .Failed => return false,
+            }
+        }
+        if c.closing && unsent(c) == 0 {
+            return false
+        }
+    }
+    sync_interest(mut poll, mut c, lim)
+}
+
+priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64, lim: Limits) {
     let from = c.parser.start
     while !c.closing {
         match c.parser.next(c.inbox.view_of()) {
@@ -406,8 +404,8 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
                     break
                 }
                 // The second test lets other clients in between the parts of a long pipeline.
-                if unsent(c) > MAX_OUTPUT
-                    || (c.parser.start - from > MAX_RUN && c.parser.start < c.inbox.len()) {
+                if unsent(c) > lim.output
+                    || (c.parser.start - from > lim.run && c.parser.start < c.inbox.len()) {
                     c.paused = true
                     c.write_wanted = true
                     break
@@ -428,7 +426,7 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
         let gone = c.parser.compact()
         c.inbox.consume(gone)
     }
-    if c.inbox.cap() > MAX_OUTPUT && c.inbox.len() < RECV_MAX {
+    if c.inbox.cap() > lim.output && c.inbox.len() < lim.recv {
         let rest = std.bytes.Bytes.with_capacity(c.inbox.len())
         rest.push_bytes(c.inbox.view_of())
         c.inbox = move rest
@@ -436,8 +434,8 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
 }
 
 /// Paused clients may still buffer as much input as one request may take.
-priv fn wants_read(c: Conn) -> bool {
-    !c.closing && !c.eof && (!c.paused || c.inbox.len() < pulse.resp.MAX_REQUEST)
+priv fn wants_read(c: Conn, lim: Limits) -> bool {
+    !c.closing && !c.eof && (!c.paused || c.inbox.len() < lim.input)
 }
 
 priv fn unsent(c: Conn) -> u64 {
@@ -451,9 +449,9 @@ priv fn queue_send(mut send_list: Vec<i32>, mut c: Conn) {
     }
 }
 
-priv fn sync_interest(mut poll: std.sys.Poller, mut c: Conn) -> bool needs { std.sys.Poll } {
+priv fn sync_interest(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool needs { std.sys.Poll } {
     let want_write = c.write_wanted && unsent(c) > 0
-    let want_read = wants_read(c)
+    let want_read = wants_read(c, lim)
     let want: Mode = if want_write {
         if want_read { .WriteBoth } else { .WriteOnly }
     } else {
@@ -479,7 +477,7 @@ priv fn sync_interest(mut poll: std.sys.Poller, mut c: Conn) -> bool needs { std
     ok
 }
 
-priv fn flush(mut c: Conn) -> Flush needs { std.sys.Net } {
+priv fn flush(mut c: Conn, lim: Limits) -> Flush needs { std.sys.Net } {
     while c.out_at < c.outbox.len() {
         match send_some(c.fd, c.outbox, c.out_at) {
             .Moved(n) => c.out_at += n,
@@ -496,7 +494,7 @@ priv fn flush(mut c: Conn) -> Flush needs { std.sys.Net } {
     }
     c.outbox.clear()
     c.out_at = 0
-    if c.outbox.cap() > MAX_OUTPUT {
+    if c.outbox.cap() > lim.output {
         c.outbox = std.bytes.Bytes.new()
     }
     .Done
@@ -512,10 +510,10 @@ priv fn accept_some(listener: std.os.Fd) -> Accept needs { std.sys.Net } {
     got
 }
 
-priv fn recv_some(fd: i32, mut into: std.bytes.Bytes) -> Recv needs { std.sys.Net } {
+priv fn recv_some(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Recv needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     let got: Recv = try {
-        let n = std.sys.Net.recv_upto(f, mut into, RECV_MAX)?
+        let n = std.sys.Net.recv_upto(f, mut into, max)?
         if n == 0 { .Closed } else { .Data }
     } catch {
         std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Blocked } else { .Closed }
@@ -573,12 +571,12 @@ priv fn close_conns(mut conns: Vec<Option<Conn>>) needs { std.sys.Net } {
     }
 }
 
-priv fn flush_pending_once(mut conns: Vec<Option<Conn>>) needs { std.sys.Net } {
+priv fn flush_pending_once(mut conns: Vec<Option<Conn>>, lim: Limits) needs { std.sys.Net } {
     for i in 0..conns.len() {
         let held = std.mem.take(mut conns[i])
         let .Some(c) = move held else { continue }
         if c.outbox.len() > c.out_at {
-            let _ = flush(mut c)
+            let _ = flush(mut c, lim)
         }
         conns[i] = .Some(move c)
     }

@@ -1,0 +1,517 @@
+/// Checks every reachable state of one client connection, however the client and the kernel behave.
+///
+/// The model is the world around the server: a client that sends, reads, half-closes or resets, two
+/// small kernel buffers, and epoll or kqueue. The server's own turn is not modelled. It runs the
+/// real `handle_client` and `send_replies` on fake sockets, so the proof is about the shipped code.
+///
+/// The client's commands are `INCR n`, so each reply (`:1`, `:2`, ..) shows which command it
+/// belongs to. Sizes are tiny: a proof here covers these sizes, not every size.
+namespace pulse.server
+
+/// How the client's stream ends, after its INCRs.
+@derive(Copy, Eq, Hash)
+priv enum Tail { Plain, Quit, Bad }
+
+/// What a turn did wrong, as the fakes and `save` saw it.
+@derive(Copy, Eq, Hash)
+priv enum Fault { None, WrongReply, ReplyBeforeLog, LostInput, Unlogged, OddParser, Spin, LeftQueued }
+
+/// Offsets count bytes from the start of the client's stream or of the replies to it.
+@derive(Copy, Eq, Hash)
+priv struct Net1 {
+    tail: Tail
+    /// The client sends everything before it reads anything.
+    eager: bool
+    /// Bytes the client sent, and how many of them the server took.
+    sent: u8 = 0
+    taken: u8 = 0
+    /// Reply bytes the kernel took from the server, and how many of them the client read.
+    out: u8 = 0
+    got: u8 = 0
+    fin: bool = false
+    reset: bool = false
+    /// What the server last asked the poller for.
+    read_on: bool = true
+    write_on: bool = false
+    /// Set once the server closed the connection.
+    closed: bool = false
+    fault: Fault = .None
+    // The server's `Conn`, with buffer contents as offsets.
+    in_from: u8 = 0
+    start: u8 = 0
+    out_at: u8 = 0
+    made: u8 = 0
+    mode: u8 = 0
+    write_wanted: bool = false
+    paused: bool = false
+    eof: bool = false
+    closing: bool = false
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Act {
+    Send, Read, Fin, Reset
+    /// The server handles what the poller reports: all at once as epoll does, or one of a pair of
+    /// events as kqueue does. The last two get the pair in one batch, before the AOF is written.
+    Turn, ReadTurn, WriteTurn, ReadThenWrite, WriteThenRead
+    /// The client resets after the poller returned and before the server gets to it.
+    LateReset
+    /// Time passes. Without it a stuck connection would look like the end of the run.
+    Idle
+}
+
+@derive(Copy)
+priv struct World {
+    incrs: u64 = 4
+    /// Kernel buffer sizes. A reply is 4 bytes, so 5 splits them.
+    in_cap: u64 = 8
+    out_cap: u64 = 5
+    /// `run` is under one INCR, so a buffered pipeline pauses after every command.
+    lim: Limits = Limits { output: 6, recv: 8, run: 7, input: 16 }
+    /// The input limit for a client that sends everything first, which has to hold its pipeline.
+    eager_input: u64 = 64
+}
+
+priv const REQ: u64 = 8
+priv const REPLY: u64 = 4
+priv const CHUNK: u64 = 4
+
+priv fn stream(w: World, t: Tail) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _i in 0..w.incrs { v.push_bytes(b"INCR n\r\n") }
+    match t {
+        .Plain => {}
+        // Nothing after these may run.
+        .Quit => v.push_bytes(b"QUIT\r\nINCR n\r\n"),
+        .Bad => v.push_bytes(b"\"\r\nINCR n\r\n"),
+    }
+    v
+}
+
+priv fn replies(w: World, t: Tail) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..w.incrs {
+        v.push(':')
+        v.push('1' + i.to_u8())
+        v.push_bytes(b"\r\n")
+    }
+    match t {
+        .Plain => {}
+        .Quit => v.push_bytes(b"+OK\r\n"),
+        .Bad => v.push_bytes(b"-ERR Protocol error: unbalanced quotes in request\r\n"),
+    }
+    v
+}
+
+priv fn stream_len(w: World, t: Tail) -> u64 {
+    w.incrs * REQ + match t { .Plain => 0, .Quit => 6 + REQ, .Bad => 3 + REQ }
+}
+
+/// Whether the client has sent the QUIT or the malformed line that ends the connection.
+priv fn ended(w: World, s: Net1) -> bool {
+    let end: u64 = match s.tail { .Plain => return false, .Quit => 6, .Bad => 3 }
+    s.sent.to_u64() >= w.incrs * REQ + end
+}
+
+/// Reply bytes due for the whole commands the client has sent.
+priv fn owed(w: World, s: Net1) -> u64 {
+    if ended(w, s) {
+        return w.incrs * REPLY + match s.tail { .Plain => 0, .Quit => 5, .Bad => 51 }
+    }
+    let whole = s.sent.to_u64() / REQ
+    (if whole < w.incrs { whole } else { w.incrs }) * REPLY
+}
+
+/// How many INCRs have run once `made` reply bytes exist.
+priv fn ran(w: World, made: u64) -> u64 {
+    let n = made / REPLY
+    if n < w.incrs { n } else { w.incrs }
+}
+
+priv struct Wire {
+    input: Vec<u8> = []
+    expect: Vec<u8> = []
+    sent: u64 = 0
+    taken: u64 = 0
+    out: u64 = 0
+    space: u64 = 0
+    fin: bool = false
+    reset: bool = false
+    read_on: bool = true
+    write_on: bool = false
+    /// Reply bytes whose changes are in the AOF.
+    logged: u64 = 0
+    fault: Fault = .None
+}
+
+priv shareable service Kernel {
+    fn load(move w: Wire)
+    fn logged(bytes: u64)
+    fn take() -> Wire
+    fn recv(mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError }
+    fn send(data: [u8]) -> u64 fails { std.sys.IoError }
+    fn watch(read: bool, write: bool)
+}
+
+priv fn release(move s: std.sync.Shared<std.sync.Mutex<Wire>>) { std.sync.Shared.release_mutex(move s) }
+
+priv layer FakeKernel: Kernel {
+    let state: std.sync.Shared<std.sync.Mutex<Wire>> = std.sync.Shared.new_mutex<Wire>(Wire {})
+    defer release(state)
+
+    fn load(move w: Wire) {
+        std.sync.Shared.with_mutex<Wire, ()>(state, |mut st: Wire| { let _ = std.mem.replace(mut st, move w) })
+    }
+    fn logged(bytes: u64) {
+        std.sync.Shared.with_mutex<Wire, ()>(state, |mut st: Wire| { st.logged = bytes })
+    }
+    fn take() -> Wire {
+        std.sync.Shared.with_mutex<Wire, Wire>(state, |mut st: Wire| -> Wire { std.mem.replace(mut st, Wire {}) })
+    }
+    fn watch(read: bool, write: bool) {
+        std.sync.Shared.with_mutex<Wire, ()>(state, |mut st: Wire| { st.read_on = read; st.write_on = write })
+    }
+    fn recv(mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        // 0 bytes: `.Some(0)` is end of input, `.None` is nothing yet.
+        let (got, reset): (Option<Vec<u8>>, bool) = std.sync.Shared.with_mutex<Wire, (Option<Vec<u8>>, bool)>(state, |mut st: Wire| -> (Option<Vec<u8>>, bool) {
+            if st.reset { return (.None, true) }
+            let have = st.sent - st.taken
+            if have == 0 && !st.fin { return (.None, false) }
+            let n = if have < max { have } else { max }
+            let part: Vec<u8> = st.input[st.taken..st.taken + n].to_vec()
+            st.taken += n;
+            (.Some(part), false)
+        })
+        if reset { fail std.sys.io(std.sys.IoKind.BrokenPipe, "reset") }
+        let .Some(part) = got else { fail std.sys.io(std.sys.IoKind.WouldBlock, "empty") }
+        into.push_bytes(part.view_of())
+        part.len()
+    }
+    fn send(data: [u8]) -> u64 fails { std.sys.IoError } {
+        let (n, reset): (u64, bool) = std.sync.Shared.with_mutex<Wire, (u64, bool)>(state, |mut st: Wire| -> (u64, bool) {
+            if st.reset { return (0, true) }
+            let n = if data.len() < st.space { data.len() } else { st.space }
+            if n > 0 {
+                let end = st.out + n
+                if end > st.expect.len() || !data[0..n].eq(st.expect[st.out..end]) {
+                    st.fault = .WrongReply
+                } else if end > st.logged {
+                    st.fault = .ReplyBeforeLog
+                }
+                st.out = end
+                st.space -= n
+            }
+            (n, false)
+        })
+        if reset { fail std.sys.io(std.sys.IoKind.BrokenPipe, "reset") }
+        if n == 0 { fail std.sys.io(std.sys.IoKind.WouldBlock, "full") }
+        n
+    }
+}
+
+priv fn unused() -> std.sys.IoError { std.sys.io(std.sys.IoKind.Invalid, "not used by the model") }
+
+priv layer FakePoll: std.sys.Poll needs { Kernel } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } { fail unused() }
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        Kernel.watch(interest.contains(.Readable), interest.contains(.Writable))
+    }
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } { fail unused() }
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } { () }
+}
+
+priv layer FakeNet: std.sys.Net needs { Kernel } {
+    fn recv_upto(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } { Kernel.recv(mut into, max)? }
+    fn send_from(_fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { Kernel.send(tx.view_range(from, tx.len()))? }
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail unused() }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail unused() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail unused() }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { fail unused() }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { fail unused() }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail unused() }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { fail unused() }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail unused() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail unused() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail unused() }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = std.os.into_raw(move fd) }
+}
+
+/// What the poller reports: (readable, writable, hangup, error), as Blood maps epoll's flags.
+priv fn events(w: World, s: Net1) -> (bool, bool, bool, bool) {
+    let hangup = s.reset || (s.read_on && s.fin)
+    let readable = hangup || (s.read_on && s.taken < s.sent)
+    let room = (s.out - s.got).to_u64() < w.out_cap;
+    (readable, s.reset || (s.write_on && room), hangup, s.reset)
+}
+
+/// Runs the server's code once, on the events given. `later` is a second event in the same batch.
+priv fn turn(w: World, s: Net1, ev: (bool, bool, bool, bool), later: Option<(bool, bool, bool, bool)>, reset: bool) -> Net1 {
+    let lim = w.lim
+    if s.eager { lim.input = w.eager_input }
+    let input = stream(w, s.tail)
+    let expect = replies(w, s.tail)
+    let n = s
+    provide { FakeKernel } {
+        provide { FakePoll, FakeNet } {
+            let made0 = s.made.to_u64()
+            let c = conn_new(3)
+            c.inbox.push_bytes(input[s.in_from.to_u64()..s.taken.to_u64()])
+            c.parser.start = s.start.to_u64()
+            c.parser.pos = s.start.to_u64()
+            c.outbox.push_bytes(expect[(s.out - s.out_at).to_u64()..made0])
+            c.out_at = s.out_at.to_u64()
+            c.mode = if s.mode == 0 { .ReadOnly } else if s.mode == 1 { .WriteBoth } else { .WriteOnly }
+            c.write_wanted = s.write_wanted
+            c.paused = s.paused
+            c.eof = s.eof
+            c.closing = s.closing
+
+            let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([7; 16]))
+            let before = ran(w, made0)
+            if before > 0 { db.set(b"n", ['0' + before.to_u8()], 0) }
+            db.journaling = true
+
+            Kernel.load(Wire {
+                input: input.clone(), expect: expect.clone()
+                sent: s.sent.to_u64(), taken: s.taken.to_u64()
+                out: s.out.to_u64(), space: w.out_cap - (s.out - s.got).to_u64()
+                fin: s.fin, reset, read_on: s.read_on, write_on: s.write_on
+                logged: made0
+            })
+            let poll = std.sys.test_poller()
+            let queue: Vec<i32> = []
+            let (readable, writable, hangup, failed) = ev
+            let keep = handle_client(mut poll, mut c, mut db, 1, readable, writable, hangup, failed, mut queue, lim)
+            if keep && later is .Some((r2, w2, h2, e2)) {
+                keep = handle_client(mut poll, mut c, mut db, 1, r2, w2, h2, e2, mut queue, lim)
+            }
+
+            // `serve` appends the journal here, between running commands and sending replies.
+            let count = db.get(b"n", 1) ?? .None
+            let after: u64 = if count is .Some(d) { (d[0] - '0').to_u64() } else { 0 }
+            Kernel.logged(if after == w.incrs { 255 } else { after * REPLY })
+            let logged_ok = db.journal.is_empty() == (after == before)
+            if keep && queue.len() > 0 { keep = send_replies(mut poll, mut c, lim) }
+
+            let k = Kernel.take()
+            n.taken = k.taken.to_u8()
+            n.out = k.out.to_u8()
+            n.reset = reset
+            n.read_on = k.read_on
+            n.write_on = k.write_on
+            n.closed = !keep
+            n.fault = if k.fault == .None && !logged_ok { .Unlogged } else { k.fault }
+            if keep {
+                n.in_from = (k.taken - c.inbox.len()).to_u8()
+                n.start = c.parser.start.to_u8()
+                n.out_at = c.out_at.to_u8()
+                n.made = (k.out - c.out_at + c.outbox.len()).to_u8()
+                n.mode = if c.mode == .ReadOnly { 0 } else if c.mode == .WriteBoth { 1 } else { 2 }
+                n.write_wanted = c.write_wanted
+                n.paused = c.paused
+                n.eof = c.eof
+                n.closing = c.closing
+                let made = n.made.to_u64()
+                if c.parser.pos != c.parser.start || c.parser.left != 0 || c.parser.argc() != 0 {
+                    n.fault = .OddParser
+                } else if made > expect.len()
+                    || !c.outbox.view_of().eq(expect[(n.out - n.out_at).to_u64()..made])
+                    || ran(w, made) != after {
+                    n.fault = .WrongReply
+                } else if !c.inbox.view_of().eq(input[n.in_from.to_u64()..k.taken]) {
+                    n.fault = .LostInput
+                } else if c.queued {
+                    n.fault = .LeftQueued
+                } else if n == s {
+                    // The poller would report the same events again at once, for ever.
+                    n.fault = .Spin
+                }
+            } else {
+                // The connection is gone. Forget its fields, so equal outcomes are one state.
+                n.in_from = 0; n.start = 0; n.out_at = 0; n.made = 0; n.mode = 0
+                n.write_wanted = false; n.paused = false; n.eof = false; n.closing = false
+                n.read_on = false; n.write_on = false
+            }
+        }
+    }
+    n
+}
+
+priv fn next(w: World, s: Net1, a: Act) -> Option<Net1> {
+    let n = s
+    let total = stream_len(w, s.tail)
+    match a {
+        .Idle => {}
+        .Send => {
+            if s.closed || s.fin || s.reset || s.sent.to_u64() >= total { return .None }
+            let left = total - s.sent.to_u64()
+            let k = if left < CHUNK { left } else { CHUNK }
+            if (s.sent - s.taken).to_u64() + k > w.in_cap { return .None }
+            n.sent += k.to_u8()
+        }
+        .Read => {
+            if s.reset || s.got == s.out { return .None }
+            if s.eager && !s.fin && !s.closed && s.sent.to_u64() < total { return .None }
+            let have = s.out - s.got
+            n.got += if have < 3 { have } else { 3 }
+        }
+        .Fin => {
+            if s.closed || s.fin || s.reset { return .None }
+            n.fin = true
+        }
+        .Reset => {
+            if s.closed || s.reset { return .None }
+            n.reset = true
+        }
+        .Turn | .ReadTurn | .WriteTurn | .ReadThenWrite | .WriteThenRead | .LateReset => {
+            if s.closed { return .None }
+            let (r, wr, h, e) = events(w, s)
+            if !r && !wr { return .None }
+            if a == .LateReset {
+                if s.reset { return .None }
+                return .Some(turn(w, s, (r, wr, h, e), .None, true))
+            }
+            if a == .Turn { return .Some(turn(w, s, (r, wr, h, e), .None, s.reset)) }
+            if !(r && wr) || e { return .None }
+            let read = (true, false, h, false)
+            let write = (false, true, false, false)
+            return .Some(match a {
+                .ReadTurn => turn(w, s, read, .None, false),
+                .WriteTurn => turn(w, s, write, .None, false),
+                .ReadThenWrite => turn(w, s, read, .Some(write), false),
+                _ => turn(w, s, write, .Some(read), false),
+            })
+        }
+    }
+    .Some(n)
+}
+
+impl verify.Named<Act> for World {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Send => "send", .Read => "read", .Fin => "fin", .Reset => "reset", .Turn => "turn",
+            .ReadTurn => "read_turn", .WriteTurn => "write_turn",
+            .ReadThenWrite => "read_then_write", .WriteThenRead => "write_then_read", .LateReset => "late_reset", .Idle => "idle",
+        }
+    }
+}
+
+impl verify.Model<Net1, Act> for World {
+    fn init(_m: Self, mut out: Vec<Net1>) {
+        for eager in [false, true] {
+            for tail in [Tail.Plain, Tail.Quit, Tail.Bad] { out.push(Net1 { tail, eager }) }
+        }
+    }
+    fn actions(m: Self, s: Net1, mut out: Vec<Act>) {
+        if s.fault != .None { return }
+        for a in [Act.Send, Act.Read, Act.Fin, Act.Reset, Act.Turn, Act.ReadTurn, Act.WriteTurn, Act.ReadThenWrite, Act.WriteThenRead, Act.LateReset] {
+            if may(m, s, a) { out.push(a) }
+        }
+        out.push(.Idle)
+    }
+    fn step(m: Self, s: Net1, a: Act) -> Option<Net1> { next(m, s, a) }
+    fn check(m: Self, s: Net1, mut broken: Vec<verify.FailureId>) {
+        if s.fault != .None {
+            let what = match s.fault {
+                .None => "", .WrongReply => "wrong reply", .ReplyBeforeLog => "reply sent before its change was logged",
+                .LostInput => "input lost", .Unlogged => "change not logged", .OddParser => "parser stopped mid-request",
+                .Spin => "busy loop", .LeftQueued => "client left marked as queued",
+            }
+            broken.push(verify.FailureId.invariant("server", verify.FailureKind.Custom(what)))
+            return
+        }
+        if s.closed && !s.reset {
+            if s.out.to_u64() < owed(m, s) {
+                broken.push(verify.FailureId.invariant("server", verify.FailureKind.Custom("closed with replies unsent")))
+            }
+            if (!s.fin || s.taken < s.sent) && !ended(m, s) {
+                broken.push(verify.FailureId.invariant("server", verify.FailureKind.Custom("closed a client that was not done")))
+            }
+        }
+        if !s.closed {
+            if s.out_at > s.made - (s.out - s.out_at) - s.out_at {
+                broken.push(verify.FailureId.invariant("server", verify.FailureKind.Custom("sent replies pile up")))
+            }
+            let cap = (if s.eager { m.eager_input } else { m.lim.input }) + m.lim.recv
+            if (s.taken - s.in_from).to_u64() > cap {
+                broken.push(verify.FailureId.invariant("server", verify.FailureKind.Custom("too much input buffered")))
+            }
+        }
+    }
+}
+
+/// Whether `next` allows `a`, without running the server.
+priv fn may(w: World, s: Net1, a: Act) -> bool {
+    match a {
+        .Turn | .ReadTurn | .WriteTurn | .ReadThenWrite | .WriteThenRead | .LateReset => {
+            if s.closed { return false }
+            let (r, wr, _, e) = events(w, s)
+            if a == .Turn { return r || wr }
+            if a == .LateReset { return !s.reset && (r || wr) }
+            r && wr && !e
+        }
+        .Send | .Read | .Fin | .Reset | .Idle => next(w, s, a) is .Some(_)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum Pred { Settled }
+
+@derive(Copy, Eq, Hash)
+priv enum Law { Server, Send, Read }
+
+impl verify.Temporal<Net1, Act, Pred, Law> for World {
+    /// The client has every reply it is owed, and a connection that is over is closed.
+    fn holds(m: Self, _p: Pred, s: Net1) -> bool {
+        if s.reset { return s.closed }
+        s.got.to_u64() == owed(m, s) && (s.closed || !(s.fin || ended(m, s)))
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Turn | .ReadTurn | .WriteTurn | .ReadThenWrite | .WriteThenRead => .Some(.Server),
+            .Send => .Some(.Send),
+            .Read => .Some(.Read),
+            .Fin | .Reset | .LateReset | .Idle => .None,
+        }
+    }
+    fn law_bit(_m: Self, l: Law) -> u8 { match l { .Server => 0, .Send => 1, .Read => 2 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Pred>>, mut fair: Vec<verify.Fairness<Law>>) {
+        props.push(verify.Property.EventuallyAlways { pred: .Settled })
+        fair.push(verify.Fairness.Weak { law: .Server })
+        fair.push(verify.Fairness.Weak { law: .Send })
+        fair.push(verify.Fairness.Weak { law: .Read })
+    }
+}
+
+priv fn prove(w: World, move name: str) needs { std.test.Asserts } {
+    let spec = verify.spec<World, Net1, Act>(w)
+    let space = spec.explore(.{ name: name.clone() })
+    // Fewer states means that an edit cut off part of the model.
+    assert space.states_len() > 50_000
+    spec.liveness(space, .{ name })
+}
+
+test "one client connection: safe in every state, and it always settles" {
+    prove(World {}, "connection")
+}
+
+test "one client connection: the same when one turn runs several commands" {
+    prove(World { lim: Limits { output: 6, recv: 16, run: 16, input: 16 }, in_cap: 16 }, "pipeline")
+}
+
+test "the checker notices a client that hangs" {
+    // A client that sends its whole pipeline before it reads needs room for it.
+    let spec = verify.spec<World, Net1, Act>(World { eager_input: 8 })
+    let space = spec.explore(.{ name: "hang" })
+    assert spec.try_liveness(space, .{ name: "hang" }) is verify.Proof.Violated { .. }
+}

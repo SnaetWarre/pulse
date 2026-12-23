@@ -12,7 +12,7 @@ for cmd in redis-server redis-benchmark python3 ps; do
   fi
 done
 if [[ ! -x "$PULSE_BIN" ]]; then
-  echo "bench.sh: $PULSE_BIN is not executable (build with: blood build pulse.main -o pulse)" >&2
+  echo "bench.sh: $PULSE_BIN is not executable (build with: blood pkg fetch && blood build pulse.main -o pulse)" >&2
   exit 1
 fi
 

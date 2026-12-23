@@ -4,4 +4,5 @@ Package {
     src: "src"
     entry: "pulse.main"
     toolchain: "0.0.20"
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }
