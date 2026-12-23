@@ -4,7 +4,7 @@ What we learned building Pulse. Read this before writing code here. Don't guess 
 
 ## Toolchain
 
-- Blood 0.0.20 (`blood --version` prints `#46d1449e`), pinned by `toolchain` in `package.blood`.
+- Blood 0.0.21 (`blood --version` prints `#ecd70744`), pinned by `toolchain` in `package.blood`.
 - Blood needs Clang 16+ (`$BLOOD_CC` or `clang` on `PATH`) and an x86-64-v3 CPU. We used Clang 18.1.3 on Ubuntu 24.04.
 - Look things up offline: `blood guide list`, `blood guide std`, `blood show std.sys.Net` (definition and docs), `blood map --sig 'std.VecDeque*'` (signatures by name).
 - Run one `blood` command at a time per checkout. A second one cancels the first (`superseded`), so use separate clones to run them in parallel.
@@ -12,7 +12,7 @@ What we learned building Pulse. Read this before writing code here. Don't guess 
 
 ## Networking and concurrency work
 
-A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served 100 concurrent clients 200 random binary messages each with no wrong bytes, and stopped cleanly on SIGINT through `std.sys.Signals`. The release binary was 364 KB. Pulse uses the same design, so the keyspace needs no locks.
+A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served 100 concurrent clients 200 random binary messages each with no wrong bytes, and stopped cleanly on SIGINT through `std.sys.Signals`. The release binary was 364 KB. Pulse is also one thread, so the keyspace needs no locks. It now prefers `io_uring` and keeps epoll for when that is missing.
 
 ## Patterns that compile
 
@@ -64,6 +64,14 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - A `match` pattern can be a `const` only if it is a literal, so `cmd.blood` writes out its command keys and a test checks them.
 - `--opt 3` and `--lto full` changed CPU time by 0 to 8%. `--pgo generate` did not link here.
 - `std.sys.Uring.open` returns `.None` on Linux 6.8 with Blood 0.0.20. Blood 0.0.21 fixes it.
+
+## io_uring
+
+- Close a socket only after its receive and its send have both completed. `RingConn` tracks this, and `finished` is the only test for closing.
+- `push_send` takes the buffer. Pulse runs no commands for that client until it comes back, so there is never a second unsent buffer to keep in order.
+- `push_timeout` also completes when any other operation does, so there is no old timer to cancel.
+- Receive buffers are shared: 128 of 16 KiB. When they run out, a receive ends with `ENOBUFS`. Pulse gives every buffer back and only then starts receives again, at the end of the turn.
+- Sends are queued only after the log is written, as in the epoll loop.
 
 ## Compiler limits and workarounds
 

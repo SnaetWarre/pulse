@@ -17,18 +17,18 @@
 Pulse is a small in-memory data store that speaks the Redis protocol. It is written in [Blood](https://blood-lang.org), a new systems language from Anomaly.
 
 - **Works with Redis clients.** Pulse speaks RESP2, so `redis-cli`, `redis-benchmark` and ordinary client libraries can connect to it. It supports [23 commands](#commands).
-- **One thread, no locks.** A single epoll loop serves every client. Each command runs to completion before the next one starts.
+- **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart if you ask.** `--aof <path>` writes every change to an append-only file and replays it on startup.
 - **Bounded input.** A request can't be larger than 64 MiB or carry more than 1,048,576 arguments. A malformed request gets an error and that connection closes.
 - **Any bytes.** Keys and values can hold any byte, including zero bytes and newlines.
 
 ## Get started
 
-You need Linux on x86-64 (Intel Haswell, AMD Zen or newer), Clang 16 or newer, and Blood 0.0.20:
+You need Linux on x86-64 (Intel Haswell, AMD Zen or newer), Clang 16 or newer, and Blood 0.0.21:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
-  sh install.sh --version 0.0.20
+  sh install.sh --version 0.0.21
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -59,6 +59,9 @@ Press Ctrl+C to stop it. With `--aof` on, Pulse writes everything to disk before
 | `--host <address>` | `127.0.0.1` | IPv4 address to listen on, or `localhost` |
 | `--port <port>` | `6379` | Port to listen on, or `0` to pick a free one |
 | `--aof <path>` | off | Record changes in this file and replay it on startup |
+| `--epoll` | off | Use epoll even if `io_uring` works |
+
+At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
 > [!CAUTION]
 > Pulse has no password and no TLS. Anyone who can reach the port can read and delete everything, so keep it on `127.0.0.1` or a network you trust.
@@ -153,18 +156,19 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 
 ```sh
 blood check && blood lint && blood test
-python3 tests/integration.py --pulse ./pulse
+python3 tests/integration.py --pulse ./pulse --network io_uring
+python3 tests/integration.py --pulse ./pulse --network epoll
 ```
 
 The integration tests need Python 3, `redis-server` and `redis-cli`. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts with `--aof`, and shutdown. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone.
 
-The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.20/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client can send, read, half-close and reset while the kernel's buffers fill and drain. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
+The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.21/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client can send, read, half-close and reset while the kernel's buffers fill and drain. It does this with two sets of buffer sizes, about 140,000 states in total. In every state:
 
 - replies are correct, in order, and never sent before their change is logged
 - the server never loops without progress, and never closes on a client that is still owed replies
 - if the client keeps reading, it gets every reply it is owed, and a finished connection is closed
 
-This is a proof for small cases only: one client that sends four inline `INCR` commands, with or without a `QUIT` or a malformed line after them, and buffers of a few bytes. The client sends 4 bytes at a time and reads up to 3. The event loop writes the log before it sends replies, and the check assumes that order. It does not cover several clients at once, the RESP arrays that client libraries send, the `--aof` file itself, or the real kernel, including the `QUIT` case under [Known limitations](#known-limitations). The other tests cover arrays, many clients and the file by example.
+This is a proof for small cases only: one client that sends four inline `INCR` commands, with or without a `QUIT` or a malformed line after them, and buffers of a few bytes. The client sends 4 bytes at a time and reads up to 3. It does not cover the socket handling for `io_uring` in [`src/uring.blood`](src/uring.blood), only the code that both paths share and the epoll handling. The event loop writes the log before it sends replies, and the check assumes that order. It does not cover several clients at once, the RESP arrays that client libraries send, the `--aof` file itself, or the real kernel, including the `QUIT` case under [Known limitations](#known-limitations). The other tests cover arrays, many clients and the file by example.
 
 | Path | Contents |
 |---|---|
@@ -172,7 +176,8 @@ This is a proof for small cases only: one client that sends four inline `INCR` c
 | [`src/db.blood`](src/db.blood) | Keyspace, data types and expiry |
 | [`src/cmd.blood`](src/cmd.blood) | Commands |
 | [`src/aof.blood`](src/aof.blood) | Append-only file |
-| [`src/server.blood`](src/server.blood) | Event loop and clients |
+| [`src/server.blood`](src/server.blood) | Clients and the epoll loop |
+| [`src/uring.blood`](src/uring.blood) | The `io_uring` loop |
 | [`tests/`](tests/) | Integration tests and the benchmark script |
 | [`NOTES.md`](NOTES.md) | What we learned about Blood: patterns that compile, limits and workarounds |
 

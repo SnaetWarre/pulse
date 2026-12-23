@@ -3,6 +3,6 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "pulse.main"
-    toolchain: "0.0.20"
+    toolchain: "0.0.21"
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -1,4 +1,4 @@
-/// The TCP server: one thread, non-blocking sockets and one readiness queue.
+/// The TCP server: one thread that uses io_uring (uring.blood), or epoll and kqueue without it.
 namespace pulse.server
 
 /// Sentinel token for the listening socket (raw descriptors stay below 2^31).
@@ -25,6 +25,8 @@ pub struct Config {
     host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
     port: u16 = 6379
     aof: Option<str> = .None
+    /// Use epoll even if io_uring works.
+    epoll: bool = false
 }
 
 @derive(Copy, Eq)
@@ -131,14 +133,14 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     std.sys.Net.set_nonblocking(listener, true)?
     let port = std.sys.Net.local_port(listener)?
 
+    if !cfg.epoll && serve_uring(cfg, listener, sig, mut db, mut aof, port)? {
+        return
+    }
+
     let conns: Vec<Conn> = Vec.with_capacity(64)
     defer close_conns(mut conns)
     let client_count: u64 = 0
     let lim = Limits {}
-
-    if try_serve_uring(cfg, listener, sig, mut db, mut aof, port)? {
-        return
-    }
 
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(512)
     let send_list: Vec<i32> = Vec.with_capacity(256)
@@ -150,7 +152,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
         std.sys.Poll.register_fd(mut poll, sig_fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
     }
 
-    std.sys.Stdio.eprintln("pulse: ready on ${cfg.host.text()}:$port")
+    std.sys.Stdio.eprintln("pulse: using ${if std.os.linux() { "epoll" } else { "kqueue" }}\npulse: ready on ${cfg.host.text()}:$port")
 
     let start_ns = std.sys.Clock.now()
     let next_sweep = start_ns + SWEEP_NS

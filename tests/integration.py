@@ -23,6 +23,8 @@ import time
 REDIS_SERVER = None
 REDIS_CLI = None
 PULSE_BIN = None
+# "io_uring" or "epoll": what Pulse must use. None lets it choose.
+NETWORK = None
 EXCLUDED_PORTS = set(range(6379, 6391))
 MAX_REQUEST = 64 * 1024 * 1024
 MAX_ARGS = 1024 * 1024
@@ -204,6 +206,8 @@ class ServerProc:
         ]
         if self.aof is not None:
             args += ["--aof", self.aof]
+        if NETWORK == "epoll":
+            args.append("--epoll")
         args += self.extra_args
         return args
 
@@ -256,6 +260,8 @@ class ServerProc:
                         )
                     m = pattern.search(self.stderr_text())
                     if m:
+                        if NETWORK and f"pulse: using {NETWORK}\n" not in self.stderr_text():
+                            raise RuntimeError(f"pulse is not using {NETWORK}: {self.stderr_text()}")
                         self.ready_line = m.group(0)
                         self.ready_port = int(m.group(1))
                         if self.port == 0:
@@ -2881,9 +2887,12 @@ def main():
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--reference", action="store_true", help="run portable tests against redis-server")
     group.add_argument("--pulse", metavar="BINARY", help="run against this Pulse binary")
+    ap.add_argument("--network", choices=("io_uring", "epoll"), help="fail unless Pulse uses this")
     ap.add_argument("--only", metavar="TEXT", help="run only tests whose name contains this")
     ns = ap.parse_args()
 
+    global NETWORK
+    NETWORK = ns.network
     check_tools(None if ns.reference else ns.pulse)
     # Sanity check the test registry.
     names = [t.name for t in TESTS]
