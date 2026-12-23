@@ -26,6 +26,13 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - Take a non-`Copy` value out of a slot: `let c = std.mem.take(mut slots[i])`, then `let .Some(k) = move c else { .. }`.
 - Raw descriptors are sealed (`fd.raw` is refused). Register with `std.sys.Poll.register_fd(mut poll, fd.borrow(), ..)`. To keep sockets in a table, store `std.os.into_raw(move fd)` (`i32`) and wrap it for one call: `let f = std.os.from_raw(raw)` .. `let _ = std.os.into_raw(move f)`.
 - Wall-clock milliseconds: `std.sys.Clock.wall().ns / 1_000_000` (`i64`).
+- A function that returns a value can't end in `while true { .. return .. }` (`type_mismatch`). Use `loop { .. }`.
+- Return a view into a parameter with `from`: `fn get(db: Db) -> Option<[u8]> from { db }`.
+- Turn a checked-arithmetic failure into your own error: `try { a.checked_add(b)? } catch { std.Overflow { .. } => fail WouldOverflow {} }`.
+- `SecureMap.remove(key)` borrows an owned key, so to remove by index clone `keys_view()[i]` first.
+- `b"".to_vec()` is refused (`type_mismatch`, no element type). Write `let v: Vec<u8> = []`.
+- Put `@derive(Copy)` on small private enums and structs, or lint reports `unmarked_copy`.
+- A test helper that uses `assert` needs `needs { std.test.Asserts }`. `test "name" (seed: u64)` runs 8 seeds by default.
 - Tests sit in a sibling `foo_tests.blood` with the same `namespace`: `test "title" { assert x == y }`.
 
 ## Compiler limits and workarounds
