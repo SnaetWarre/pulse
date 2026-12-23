@@ -254,7 +254,8 @@ pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fail
     if es[i].kind != .Hash { fail WrongType {} }
     if es[i].hash[0].index_of_slice_opt(field) is .Some(j) {
         let hv = es[i].hash[0].values_view_mut()
-        hv[j] = copy_bytes(v)
+        hv[j].clear()
+        hv[j].push_bytes(v)
         return false
     }
     es[i].hash[0].insert(copy_bytes(field), copy_bytes(v))
