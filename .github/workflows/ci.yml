@@ -23,6 +23,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -qy clang redis-server redis-tools
           sudo systemctl stop redis-server
+      - run: blood pkg fetch
       - run: blood check
       - run: blood lint
       - run: blood test

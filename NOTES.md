@@ -46,7 +46,7 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 
 ## Model checking with `verify`
 
-- Add it with `blood pkg add verify --test`. It is a test-only dependency, pinned in `package.lock`, and is not in the `pulse` binary.
+- Add it with `blood pkg add verify --test`. It is a test-only dependency, pinned in `package.lock`, and is not in the `pulse` binary. Even so, `blood build` and `blood check` refuse to run in a fresh clone until `blood pkg fetch` has run once. A warm package cache hides this.
 - Model the world and run the real code. `src/server_model_tests.blood` rebuilds a `Conn` from a small `Copy` state, calls `handle_client` and `send_replies` under fake `Net` and `Poll` layers, and reads the state back. A separate model of the server could drift from it.
 - A layer with state keeps it in a `Shared<Mutex<..>>` field with a `defer` to release it. See `FakeKernel`.
 - Limits are in `Limits`, not constants, so the model can use tiny ones. Keep the state small: offsets into a fixed stream, not bytes.

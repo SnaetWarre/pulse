@@ -35,7 +35,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 Build Pulse from a checkout with one command:
 
 ```sh
-blood build pulse.main -o pulse
+blood pkg fetch && blood build pulse.main -o pulse
 ```
 
 Start it, then talk to it from another terminal:
