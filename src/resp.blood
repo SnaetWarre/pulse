@@ -337,55 +337,90 @@ pub fn Parser.compact(mut p: Parser) -> u64 {
 }
 
 /// `+text\r\n`. `text` must hold no CR or LF.
-pub fn simple(mut out: std.bytes.Bytes, text: str) {
+@inline(always)
+pub fn simple(mut out: std.bytes.Bytes, text: [u8]) {
+    if text.len == 2u64 && text[0] == 79u8 && text[1] == 75u8 {
+        out.push_bytes(b"+OK\r\n")
+        return
+    }
+    if text.len == 4u64 && text[0] == 80u8 && text[1] == 79u8 && text[2] == 78u8 && text[3] == 71u8 {
+        out.push_bytes(b"+PONG\r\n")
+        return
+    }
     out.push_byte(43u8)
-    out.push_str(text)
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    out.push_bytes(text)
+    out.push_u16_le(0x0a0du16)
 }
 
 /// `-text\r\n`, where `text` starts with its error code. CR and LF in `text` become spaces.
 pub fn error(mut out: std.bytes.Bytes, text: [u8]) {
     out.push_byte(45u8)
-    let i: u64 = 0u64
-    while i < text.len() {
+    let n: u64 = text.len
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
         let c = text[i]
-        if c == 13u8 || c == 10u8 { out.push_byte(32u8) } else { out.push_byte(c) }
+        if c == 13u8 || c == 10u8 {
+            if i > start { out.push_bytes(text[start..i]) }
+            out.push_byte(32u8)
+            start = i + 1u64
+        }
         i += 1u64
     }
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    if start < n { out.push_bytes(text[start..n]) }
+    out.push_u16_le(0x0a0du16)
+}
+
+@inline(always)
+priv fn push_dec(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10u64 {
+        out.push_byte(48u8 + n.to_u8())
+        return
+    }
+    if n < 100u64 {
+        let q: u64 = n / 10u64
+        let pair: u16 = (48u64 + q + ((48u64 + n - q * 10u64) << 8)).to_u16()
+        out.push_u16_le(pair)
+        return
+    }
+    out.push_u64(n)
 }
 
 /// `:n\r\n`
+@inline(always)
 pub fn integer(mut out: std.bytes.Bytes, n: i64) {
     out.push_byte(58u8)
-    out.push_i64(n)
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    if n >= 0i64 {
+        push_dec(mut out, n.to_u64())
+    } else {
+        out.push_byte(45u8)
+        push_dec(mut out, std.i64.unsigned_abs(n))
+    }
+    out.push_u16_le(0x0a0du16)
 }
 
 /// `$len\r\ndata\r\n`
+@inline(always)
 pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {
     out.push_byte(36u8)
-    out.push_u64(data.len())
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    push_dec(mut out, data.len())
+    out.push_u16_le(0x0a0du16)
     out.push_bytes(data)
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    out.push_u16_le(0x0a0du16)
 }
 
 /// `$-1\r\n`
+@inline(always)
 pub fn null_bulk(mut out: std.bytes.Bytes) { out.push_bytes(b"$-1\r\n") }
 
 /// `*-1\r\n`
+@inline(always)
 pub fn null_array(mut out: std.bytes.Bytes) { out.push_bytes(b"*-1\r\n") }
 
 /// `*n\r\n`; the caller then writes `n` replies.
+@inline(always)
 pub fn array(mut out: std.bytes.Bytes, n: u64) {
     out.push_byte(42u8)
-    out.push_u64(n)
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    push_dec(mut out, n)
+    out.push_u16_le(0x0a0du16)
 }
