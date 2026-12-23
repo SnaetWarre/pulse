@@ -421,7 +421,11 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64, lim: Limits) {
     // Moving a long unread pipeline after every pause would cost more than running it.
     if !c.paused || c.parser.start > c.inbox.len() / 2 {
         let gone = c.parser.compact()
-        c.inbox.consume(gone)
+        if gone == c.inbox.len() {
+            c.inbox.clear()
+        } else if gone > 0 {
+            c.inbox.consume(gone)
+        }
     }
     if c.inbox.cap() > lim.output && c.inbox.len() < lim.recv {
         let rest = std.bytes.Bytes.with_capacity(c.inbox.len())
