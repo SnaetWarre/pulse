@@ -1,0 +1,375 @@
+namespace pulse.resp
+
+priv fn bad_is(buf: [u8], want: str) -> bool {
+    let p = Parser.new()
+    if p.next(buf) is .Bad(msg) {
+        msg == want
+    } else {
+        false
+    }
+}
+
+priv fn check_pipeline(src: [u8], cuts: [u64]) needs { std.test.Asserts } {
+    let p = Parser.new()
+    let buf = std.bytes.Bytes.with_capacity(src.len())
+    let at: u64 = 0u64
+    let ri: u64 = 0u64
+    for end in cuts {
+        let to: u64 = if end < src.len() { end } else { src.len() }
+        if to > at {
+            buf.push_bytes(src[at..to])
+            at = to
+        }
+        while true {
+            let view = buf.view_of()
+            let step = p.next(view)
+            if step is .Ready {
+                if ri == 0u64 {
+                    assert p.argc() == 2u64
+                    assert p.arg(view, 0u64).eq(b"ECHO")
+                    assert p.arg(view, 1u64).eq(b"hello")
+                } else if ri == 1u64 {
+                    assert p.argc() == 1u64
+                    assert p.arg(view, 0u64).eq(b"PING")
+                } else if ri == 2u64 {
+                    assert p.argc() == 3u64
+                    assert p.arg(view, 0u64).eq(b"SET")
+                    assert p.arg(view, 1u64).eq(b"key")
+                    assert p.arg(view, 2u64).eq(b"")
+                } else {
+                    assert false
+                }
+                ri += 1u64
+                p.finish()
+            } else if step is .Need {
+                break
+            } else {
+                assert false
+                break
+            }
+        }
+        let gone = p.compact()
+        if gone > 0u64 {
+            buf.consume(gone)
+        }
+    }
+    assert ri == 3u64
+}
+
+test "parses a whole request" {
+    let src: Vec<u8> = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+    let p = Parser.new()
+    assert p.next(src.view_of()) is .Ready
+    assert p.argc() == 3u64
+    assert p.arg(src.view_of(), 0u64).eq(b"SET")
+    assert p.arg(src.view_of(), 1u64).eq(b"k")
+    assert p.arg(src.view_of(), 2u64).eq(b"v")
+    assert p.pos == src.len()
+    p.finish()
+    assert p.argc() == 0u64
+    assert p.start == src.len() && p.pos == src.len()
+    assert p.next(src.view_of()) is .Need
+}
+
+test "pipeline splits at every byte and feeds byte by byte" {
+    let src: Vec<u8> = b"*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$0\r\n\r\n"
+    for cut in 0..=src.len() {
+        let cuts: Vec<u64> = [cut, src.len()]
+        check_pipeline(src.view_of(), cuts.view_of())
+    }
+    let cuts: Vec<u64> = []
+    for i in 1..=src.len() {
+        cuts.push(i)
+    }
+    check_pipeline(src.view_of(), cuts.view_of())
+}
+
+test "binary and empty bulk arguments" {
+    let src: Vec<u8> = b"*4\r\n$3\r\na\x00b\r\n$4\r\nc\r\nd\r\n$2\r\n\xff\xfe\r\n$0\r\n\r\n"
+    let p = Parser.new()
+    assert p.next(src.view_of()) is .Ready
+    assert p.argc() == 4u64
+    assert p.arg(src.view_of(), 0u64).eq(b"a\x00b")
+    assert p.arg(src.view_of(), 1u64).eq(b"c\r\nd")
+    assert p.arg(src.view_of(), 2u64).eq(b"\xff\xfe")
+    assert p.arg(src.view_of(), 3u64).eq(b"")
+    assert p.pos == src.len()
+    p.finish()
+}
+
+test "inline requests and blank lines" {
+    let p = Parser.new()
+    let ping: Vec<u8> = b"PING\r\n"
+    assert p.next(ping.view_of()) is .Ready
+    assert p.argc() == 1u64
+    assert p.arg(ping.view_of(), 0u64).eq(b"PING")
+    p.finish()
+    assert p.compact() == ping.len()
+
+    let lf: Vec<u8> = b"PING\n"
+    assert p.next(lf.view_of()) is .Ready
+    assert p.argc() == 1u64
+    assert p.arg(lf.view_of(), 0u64).eq(b"PING")
+    p.finish()
+    assert p.compact() == lf.len()
+
+    let spaced: Vec<u8> = b"  ECHO \t hello\t\tworld   \r\n"
+    assert p.next(spaced.view_of()) is .Ready
+    assert p.argc() == 3u64
+    assert p.arg(spaced.view_of(), 0u64).eq(b"ECHO")
+    assert p.arg(spaced.view_of(), 1u64).eq(b"hello")
+    assert p.arg(spaced.view_of(), 2u64).eq(b"world")
+    p.finish()
+    assert p.compact() == spaced.len()
+
+    let blanks: Vec<u8> = b"\r\n\n   \t\r\n"
+    assert p.next(blanks.view_of()) is .Need
+    assert p.start == blanks.len() && p.pos == blanks.len()
+}
+
+test "skipped empty requests move start along" {
+    let full: Vec<u8> = b"*0\r\n*-1\r\n*-2\r\n\r\n   \n*1\r\n$4\r\nPING\r\n"
+    let p = Parser.new()
+    assert p.next(full.view_of()) is .Ready
+    assert p.argc() == 1u64
+    assert p.arg(full.view_of(), 0u64).eq(b"PING")
+    assert p.start == 20u64
+    assert p.pos == full.len()
+    p.finish()
+
+    let only: Vec<u8> = b"*0\r\n*-1\r\n\r\n \t\r\n"
+    let q = Parser.new()
+    assert q.next(only.view_of()) is .Need
+    assert q.start == only.len() && q.pos == only.len()
+    assert q.argc() == 0u64 && q.left == 0u64
+    if q.bulk is .Some(_) { assert false }
+}
+
+test "finish and compact with a partial request pending" {
+    let prefix: Vec<u8> = b"*0\r\n"
+    let partial: Vec<u8> = b"*2\r\n$3\r\nSET\r\n$5\r\nab"
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    buf.push_bytes(prefix.view_of())
+    buf.push_bytes(partial.view_of())
+    let p = Parser.new()
+    assert p.next(buf.view_of()) is .Need
+    assert p.start == 4u64
+    assert p.pos == 21u64
+    assert p.left == 1u64
+    if p.bulk is .Some(n) { assert n == 5u64 } else { assert false }
+    assert p.argc() == 1u64
+    assert p.arg(buf.view_of(), 0u64).eq(b"SET")
+
+    let gone = p.compact()
+    assert gone == 4u64
+    buf.consume(gone)
+    assert p.start == 0u64 && p.pos == 17u64
+    assert p.arg(buf.view_of(), 0u64).eq(b"SET")
+
+    buf.push_bytes(b"cde\r\n")
+    assert p.next(buf.view_of()) is .Ready
+    assert p.argc() == 2u64
+    assert p.arg(buf.view_of(), 0u64).eq(b"SET")
+    assert p.arg(buf.view_of(), 1u64).eq(b"abcde")
+    assert p.pos == buf.len()
+    p.finish()
+    assert p.start == buf.len() && p.argc() == 0u64 && p.left == 0u64
+    let gone2 = p.compact()
+    assert gone2 == buf.len() && p.start == 0u64 && p.pos == 0u64
+}
+
+test "multibulk length boundaries" {
+    let p = Parser.new()
+    assert p.next(b"*1048576\r\n") is .Need
+    assert p.left == 1_048_576u64
+    assert p.start == 0u64 && p.pos == 10u64
+}
+
+test "protocol errors" {
+    assert bad_is(b"*x\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"*\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"*+1\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"* 1\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"*01\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"*-0\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"*1048577\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"*99999999999999999999\r\n", "Protocol error: invalid multibulk length")
+    assert bad_is(b"*-99999999999999999999\r\n", "Protocol error: invalid multibulk length")
+
+    assert bad_is(b"*1\r\n$x\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$+1\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$ 1\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$01\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$-0\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$-1\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$67108865\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$99999999999999999999\r\n", "Protocol error: invalid bulk length")
+
+    assert bad_is(b"*1\r\nx", "Protocol error: expected '$', got 'x'")
+    assert bad_is(b"*1\r\n\xff", "Protocol error: expected '$', got '?'")
+    assert bad_is(b"*1\r\n\x00", "Protocol error: expected '$', got '?'")
+
+    assert bad_is(b"*1\r\n$4\r\nPINGXX", "Protocol error: expected CRLF after bulk")
+    assert bad_is(b"*1\r\n$4\r\nPING\rX", "Protocol error: expected CRLF after bulk")
+
+    assert bad_is(b"*1\r\n$67108864\r\n", "Protocol error: request too large")
+    assert bad_is(b"*2\r\n$1\r\na\r\n$67108847\r\n", "Protocol error: request too large")
+
+    let big_mbulk = std.bytes.Bytes.with_capacity(MAX_LINE + 8u64)
+    big_mbulk.push_byte(42u8)
+    for i in 0..MAX_LINE + 2u64 { big_mbulk.push_byte(49u8) }
+    assert bad_is(big_mbulk.view_of(), "Protocol error: too big mbulk count string")
+
+    let big_bulk = std.bytes.Bytes.with_capacity(MAX_LINE + 16u64)
+    big_bulk.push_bytes(b"*1\r\n$")
+    for i in 0..MAX_LINE + 2u64 { big_bulk.push_byte(49u8) }
+    big_bulk.push_bytes(b"\r\n")
+    assert bad_is(big_bulk.view_of(), "Protocol error: too big bulk count string")
+
+    let big_inline = std.bytes.Bytes.with_capacity(MAX_LINE + 8u64)
+    for i in 0..MAX_LINE + 1u64 { big_inline.push_byte(97u8) }
+    assert bad_is(big_inline.view_of(), "Protocol error: too big inline request")
+    big_inline.push_byte(10u8)
+    assert bad_is(big_inline.view_of(), "Protocol error: too big inline request")
+
+    assert bad_is(b"PING \"x\"\r\n", "Protocol error: unbalanced quotes in request")
+    assert bad_is(b"ECHO 'a'\r\n", "Protocol error: unbalanced quotes in request")
+}
+
+test "request size boundary" {
+    let p = Parser.new()
+    assert p.next(b"*1\r\n$67108847\r\n") is .Need
+}
+
+test "maximum inline line is accepted" {
+    let line = std.bytes.Bytes.with_capacity(MAX_LINE + 2u64)
+    for i in 0..MAX_LINE { line.push_byte(97u8) }
+    line.push_bytes(b"\r\n")
+    let p = Parser.new()
+    assert p.next(line.view_of()) is .Ready
+    assert p.argc() == 1u64
+    assert p.arg(line.view_of(), 0u64).len() == MAX_LINE
+    p.finish()
+}
+
+test "seeded random garbage never traps" (seed: u64) {
+    let state: u64 = seed + 1u64
+    let steps: u64 = 0u64
+    for case in 0..64u64 {
+        state = (state * 1664525u64 + 1013904223u64) & 0xFFFF_FFFFu64
+        let len: u64 = state % 256u64
+        let raw: Vec<u8> = []
+        for j in 0..len {
+            state = (state * 1664525u64 + 1013904223u64) & 0xFFFF_FFFFu64
+            let pick: u64 = state % 24u64
+            let hi: u64 = (state >> 8u64) & 255u64
+            let byte: u8 = if pick < 8u64 {
+                hi.to_u8()
+            } else if pick < 12u64 {
+                42u8
+            } else if pick < 16u64 {
+                36u8
+            } else if pick < 20u64 {
+                (48u64 + hi % 10u64).to_u8()
+            } else if pick < 22u64 {
+                13u8
+            } else if pick < 23u64 {
+                10u8
+            } else {
+                32u8
+            }
+            raw.push(byte)
+        }
+        let buf = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+        buf.push_bytes(raw.view_of())
+        let p = Parser.new()
+        let done: bool = false
+        while !done {
+            steps += 1u64
+            let view = buf.view_of()
+            let step = p.next(view)
+            if step is .Ready {
+                let argc = p.argc()
+                assert argc > 0u64 && argc <= 2048u64
+                let i: u64 = 0u64
+                while i < argc {
+                    let a = p.arg(view, i)
+                    let _ = a.len()
+                    i += 1u64
+                }
+                p.finish()
+                let gone = p.compact()
+                if gone > 0u64 {
+                    buf.consume(gone)
+                }
+                if buf.len() == 0u64 { done = true }
+            } else if step is .Need {
+                done = true
+            } else if step is .Bad(msg) {
+                assert msg.starts_with("Protocol error:")
+                done = true
+            }
+        }
+    }
+    assert steps >= 64u64
+}
+
+test "encoders" {
+    let out = std.bytes.Bytes.new()
+    simple(mut out, "OK")
+    assert out.view_of().eq(b"+OK\r\n")
+    out.clear()
+    simple(mut out, "")
+    assert out.view_of().eq(b"+\r\n")
+    out.clear()
+
+    error(mut out, b"ERR bad")
+    assert out.view_of().eq(b"-ERR bad\r\n")
+    out.clear()
+    let dirty: Vec<u8> = b"ERR a\rb\nc"
+    error(mut out, dirty.view_of())
+    assert out.view_of().eq(b"-ERR a b c\r\n")
+    out.clear()
+
+    integer(mut out, 0i64)
+    assert out.view_of().eq(b":0\r\n")
+    out.clear()
+    integer(mut out, -1i64)
+    assert out.view_of().eq(b":-1\r\n")
+    out.clear()
+    integer(mut out, 1234567890i64)
+    assert out.view_of().eq(b":1234567890\r\n")
+    out.clear()
+    integer(mut out, 9223372036854775807i64)
+    assert out.view_of().eq(b":9223372036854775807\r\n")
+    out.clear()
+    let min_i64: i64 = -9223372036854775807i64 - 1i64
+    integer(mut out, min_i64)
+    assert out.view_of().eq(b":-9223372036854775808\r\n")
+    out.clear()
+
+    bulk(mut out, b"hello")
+    assert out.view_of().eq(b"$5\r\nhello\r\n")
+    out.clear()
+    bulk(mut out, b"")
+    assert out.view_of().eq(b"$0\r\n\r\n")
+    out.clear()
+    let binary: Vec<u8> = b"a\x00\r\n\xff"
+    bulk(mut out, binary.view_of())
+    let want_bin: Vec<u8> = b"$5\r\na\x00\r\n\xff\r\n"
+    assert out.view_of().eq(want_bin.view_of())
+    out.clear()
+
+    null_bulk(mut out)
+    assert out.view_of().eq(b"$-1\r\n")
+    out.clear()
+    null_array(mut out)
+    assert out.view_of().eq(b"*-1\r\n")
+    out.clear()
+    array(mut out, 0u64)
+    assert out.view_of().eq(b"*0\r\n")
+    out.clear()
+    array(mut out, 3u64)
+    assert out.view_of().eq(b"*3\r\n")
+}
