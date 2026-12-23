@@ -137,6 +137,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - Clustering, replication, Lua, pub/sub, authentication, TLS and RESP3 are not supported.
 - `SET` doesn't accept `KEEPTTL`, `GET`, `EXAT` or `PXAT`.
 - The append-only file is never rewritten, so it only grows.
+- The key table never shrinks. After most keys are deleted, it keeps its memory until `FLUSHDB` or a restart.
 - There is no memory limit or eviction. Pulse keeps accepting keys until the machine runs out of memory.
 - If writing the append-only file fails, for example because the disk is full, Pulse stops.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.

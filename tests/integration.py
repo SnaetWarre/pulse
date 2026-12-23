@@ -1950,6 +1950,36 @@ def protocol_half_close(ctx):
         ctx.check("all_ran", raw == reply_bulk(b"1"), f"got {raw!r}")
 
 
+@test("protocol_read_ahead", checks=("load", "replies"))
+def protocol_read_ahead(ctx):
+    """Above 4096 keys, Pulse looks ahead in a pipeline. Requests it can't look into must still work."""
+    srv = ctx.start_target()
+    n = 6000
+    with ctx.conn(srv) as c:
+        c.send(b"".join(resp("SET", f"k{i}", f"v{i}") for i in range(n)))
+        raw = c.read_exact(5 * n)
+        ctx.check("load", raw == b"+OK\r\n" * n)
+        reqs, want = [], []
+        for i in range(0, 3000, 5):
+            many = [f"f{i}-{j}" for j in range(12)]
+            reqs += [
+                resp("GET", f"k{i}"), resp("GET", f"none{i}"), f"GET k{i + 1}\r\n".encode(), b"*0\r\n",
+                resp("PING"), resp("ECHO", "e" * 5000), resp("RPUSH", f"list{i}", *many), resp("DEL", f"k{i + 2}"),
+                resp("GET", f"k{i + 2}"), resp("SET", f"k{i + 3}", "new"), resp("GET", f"k{i + 3}"), resp("GET", ""),
+            ]
+            want += [
+                reply_bulk(f"v{i}".encode()), b"$-1\r\n", reply_bulk(f"v{i + 1}".encode()),
+                b"+PONG\r\n", reply_bulk(b"e" * 5000), b":12\r\n", b":1\r\n",
+                b"$-1\r\n", b"+OK\r\n", reply_bulk(b"new"), b"$-1\r\n",
+            ]
+        data, expect = b"".join(reqs), b"".join(want)
+        sender = threading.Thread(target=lambda: [c.send(data[i:i + 7001]) for i in range(0, len(data), 7001)])
+        sender.start()
+        got = c.read_exact(len(expect))
+        sender.join()
+        ctx.check("replies", got == expect)
+
+
 @test("memory_partial_request_after_pipeline", checks=("rss_bounded",), pulse_only=True)
 def memory_partial_request_after_pipeline(ctx):
     """The start of an unfinished request must not keep a large input buffer alive."""

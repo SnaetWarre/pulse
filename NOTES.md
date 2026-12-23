@@ -22,7 +22,7 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - Catch a struct error with `std.sys.IoError { kind, .. } => kind is .WouldBlock`.
 - Copy a slice into an owner: `k.to_vec()`, but not on a hot path (see Performance). Compare slices: `a.eq(b)`. `[u8]` fills from `b"a\x00\xff"`.
 - To fill a `Vec<u8>` struct field from a byte literal, bind it first: `let t: Vec<u8> = b"xy"`.
-- Untrusted keys go in `std.SecureMap` (keyed SipHash). Plain `Map` has no seed. Look up by slice without allocating: `m.index_of_slice_opt(k)`, then `m.values_view()[i]` or `let vs = m.values_view_mut()` and `vs[i].field.push(..)`.
+- Untrusted keys go in `std.SecureMap` (keyed SipHash). Plain `Map` has no seed. The keyspace has its own table in `src/db.blood`, for speed. It must keep hashing with `db.key`. Look up by slice without allocating: `m.index_of_slice_opt(k)`, then `m.values_view()[i]` or `let vs = m.values_view_mut()` and `vs[i].field.push(..)`.
 - `SecureMap` keeps insertion order until a `remove`, which moves the last entry into the hole.
 - Take a non-`Copy` value out of a slot: `let c = std.mem.take(mut slots[i])`, then `let .Some(k) = move c else { .. }`.
 - Raw descriptors are sealed (`fd.raw` is refused). Register with `std.sys.Poll.register_fd(mut poll, fd.borrow(), ..)`. To keep sockets in a table, store `std.os.into_raw(move fd)` (`i32`) and wrap it for one call: `let f = std.os.from_raw(raw)` .. `let _ = std.os.into_raw(move f)`.
