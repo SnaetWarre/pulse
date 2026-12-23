@@ -1,0 +1,21 @@
+/// Commands: checks a parsed request, runs it on the keyspace, writes the reply and journals the
+/// change. Nothing here does I/O or reads a clock.
+namespace pulse.cmd
+
+@derive(Copy, Eq)
+pub enum Action {
+    Continue
+    /// Send what is in `out`, then close the connection (QUIT).
+    Close
+}
+
+/// Runs the ready request in `p` for a client and appends exactly one reply to `out`.
+///
+/// When `db.journaling`, a command that changed something also appends itself to `db.journal`, with
+/// times made absolute: `SET k v PXAT ms` for EX and PX, `PEXPIREAT k ms` for EXPIRE, and `DEL k`
+/// for an EXPIRE in the past. Clients can't send those forms.
+pub fn exec(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action { .Continue }
+
+/// Repeats one journaled request on `db`, with nothing expiring meanwhile. Returns false when it is
+/// not something `exec` writes to the journal, or when it fails.
+pub fn replay(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) -> bool { false }

@@ -1,0 +1,94 @@
+/// The keyspace: strings, lists and hashes with optional expiry. Nothing here does I/O or reads a
+/// clock. Every `now` is wall-clock milliseconds, and `now == 0` means nothing expires (AOF replay).
+namespace pulse.db
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Str, List, Hash }
+
+/// One value. Blood 0.0.20 can't mutate an enum payload in place (NOTES.md), so `kind` says which
+/// field is in use: `text` for a string, `list[0]` for a list, `hash[0]` for a hash.
+pub struct Entry {
+    kind: Kind
+    /// When the key expires, or 0 for never.
+    expire_ms: i64 = 0
+    text: Vec<u8> = []
+    list: Vec<std.VecDeque<Vec<u8>>> = []
+    hash: Vec<std.SecureMap<Vec<u8>, Vec<u8>>> = []
+}
+
+pub struct Db {
+    key: std.crypto.SipKey
+    map: std.SecureMap<Vec<u8>, Entry>
+    /// How many entries have an expiry, so `sweep` can skip a keyspace without any.
+    volatile: u64 = 0
+    /// Where the next `sweep` starts.
+    cursor: u64 = 0
+    /// Whether changes are recorded in `journal`.
+    journaling: bool = false
+    /// RESP requests that repeat every change since the server last wrote them to the AOF.
+    journal: std.bytes.Bytes
+}
+
+/// The key holds another kind of value.
+@derive(Copy)
+pub struct WrongType {}
+
+/// The value is not a 64-bit signed decimal integer.
+@derive(Copy)
+pub struct NotInteger {}
+
+/// The result would not fit a 64-bit signed integer.
+@derive(Copy)
+pub struct WouldOverflow {}
+
+pub fn Db.new(key: std.crypto.SipKey) -> Db {
+    Db { key, map: std.SecureMap.with_key(key), journal: std.bytes.Bytes.new() }
+}
+
+/// Keys held, counting expired ones nothing has removed yet (as Redis's DBSIZE does).
+pub fn Db.len(db: Db) -> u64 { db.map.len() }
+
+/// Removes every key and frees the memory.
+pub fn Db.flush(mut db: Db) {}
+
+/// The map index of `k`. An expired key is removed first, and journaled as `DEL k`.
+/// Any other change to the keyspace may move the index.
+pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> { .None }
+
+pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool { false }
+
+/// Sets `k` to the string `v` whatever it held, expiring at `expire_ms` (0 for never).
+pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {}
+
+pub fn Db.get(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } { .None }
+
+/// Adds `delta` to the integer at `k` (0 when missing), keeping its expiry.
+pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongType, NotInteger, WouldOverflow } { 0 }
+
+/// When `k` expires: `.None` if there is no such key, `.Some(0)` if it never does.
+pub fn Db.expiry(mut db: Db, k: [u8], now: i64) -> Option<i64> { .None }
+
+/// Sets when `k` expires, 0 for never. Returns whether the key exists.
+pub fn Db.set_expiry(mut db: Db, k: [u8], expire_ms: i64, now: i64) -> bool { false }
+
+/// Adds `item` at the head (`front`) or tail, creating the list, and returns the new length.
+pub fn Db.push(mut db: Db, k: [u8], item: [u8], front: bool, now: i64) -> u64 fails { WrongType } { 0 }
+
+/// Takes the item at the head (`front`) or tail. The key goes when its list empties.
+pub fn Db.pop(mut db: Db, k: [u8], front: bool, now: i64) -> Option<Vec<u8>> fails { WrongType } { .None }
+
+pub fn Db.list(mut db: Db, k: [u8], now: i64) -> Option<view std.VecDeque<Vec<u8>>> from { db } fails { WrongType } { .None }
+
+/// Sets `field`, creating the hash, and returns whether the field is new.
+pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fails { WrongType } { false }
+
+pub fn Db.hget(mut db: Db, k: [u8], field: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } { .None }
+
+/// Removes `field` and returns whether it was there. The key goes when its hash empties.
+pub fn Db.hdel(mut db: Db, k: [u8], field: [u8], now: i64) -> bool fails { WrongType } { false }
+
+pub fn Db.hash(mut db: Db, k: [u8], now: i64) -> Option<view std.SecureMap<Vec<u8>, Vec<u8>>> from { db } fails { WrongType } { .None }
+
+/// Looks at up to `budget` entries from `cursor` on, wrapping round, and removes and journals the
+/// expired ones. Returns how many it removed.
+pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 { 0 }

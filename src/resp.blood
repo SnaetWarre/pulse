@@ -1,0 +1,86 @@
+/// RESP2: an incremental request parser and the reply encoders. Nothing here does I/O.
+namespace pulse.resp
+
+/// Most bytes one request may take on the wire, and so the most a client can make us buffer.
+pub const MAX_REQUEST: u64 = 67_108_864
+
+/// Most arguments one request may carry.
+pub const MAX_ARGS: u64 = 1_048_576
+
+/// Longest inline request or length line, without its CRLF.
+pub const MAX_LINE: u64 = 65_536
+
+/// What `Parser.next` found.
+pub enum Step {
+    /// The buffer ends inside a request: read more, then call `next` again.
+    Need
+    /// One whole request is ready: read it with `argc` and `arg`, then call `finish`.
+    Ready
+    /// The stream is broken: reply `-ERR <reason>` and close the connection.
+    Bad(str)
+}
+
+/// Where parsing stands in a client's buffer. It keeps its place between calls, so bytes already
+/// scanned are never scanned again however the request is split.
+pub struct Parser {
+    /// Offset of the current request's first byte.
+    start: u64 = 0
+    /// Offset of the next byte to parse.
+    pos: u64 = 0
+    /// Arguments still missing from the current multibulk request; 0 between requests.
+    left: u64 = 0
+    /// Length of the argument whose `$` line has been read, else `.None`.
+    bulk: Option<u64> = .None
+    /// Arguments so far, with offsets relative to `start`.
+    args: Vec<std.bytes.Span> = []
+}
+
+pub fn Parser.new() -> Parser { Parser {} }
+
+/// Parses on from `pos`. Empty requests (`*0`, `*-1`, a blank line) are skipped, as Redis does.
+pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step { .Need }
+
+pub fn Parser.argc(p: Parser) -> u64 { p.args.len() }
+
+/// Argument `i` of the ready request, viewed in `buf`.
+pub fn Parser.arg(p: Parser, buf: [u8], i: u64) -> [u8] from { buf } {
+    let s = p.args[i]
+    let from = p.start + s.off.to_u64()
+    buf[from..from + s.len.to_u64()]
+}
+
+/// Drops the ready request and moves to the byte after it.
+pub fn Parser.finish(mut p: Parser) {
+    p.start = p.pos
+    p.args.clear()
+}
+
+/// Rebases the offsets to 0 and returns how many bytes the caller must now drop from the front of
+/// its buffer (`Bytes.consume`).
+pub fn Parser.compact(mut p: Parser) -> u64 {
+    let gone = p.start
+    p.pos -= gone
+    p.start = 0
+    gone
+}
+
+/// `+text\r\n`. `text` must hold no CR or LF.
+pub fn simple(mut out: std.bytes.Bytes, text: str) {}
+
+/// `-text\r\n`, where `text` starts with its error code. CR and LF in `text` become spaces.
+pub fn error(mut out: std.bytes.Bytes, text: [u8]) {}
+
+/// `:n\r\n`
+pub fn integer(mut out: std.bytes.Bytes, n: i64) {}
+
+/// `$len\r\ndata\r\n`
+pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {}
+
+/// `$-1\r\n`
+pub fn null_bulk(mut out: std.bytes.Bytes) {}
+
+/// `*-1\r\n`
+pub fn null_array(mut out: std.bytes.Bytes) {}
+
+/// `*n\r\n`; the caller then writes `n` replies.
+pub fn array(mut out: std.bytes.Bytes, n: u64) {}

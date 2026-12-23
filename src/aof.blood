@@ -1,0 +1,35 @@
+/// The append-only file: RESP requests in the order they changed the keyspace.
+namespace pulse.aof
+
+/// The file is damaged before its last request, so it must not be loaded or appended to.
+@derive(Copy, Show)
+pub struct Corrupt {
+    /// Offset of the first request that can't be replayed.
+    at: u64
+}
+
+/// An open, exclusively locked append-only file.
+pub linear struct Aof {
+    fd: std.os.Fd
+    /// Whether bytes were written since the last sync.
+    dirty: bool
+}
+
+/// Opens (or creates) and locks the file at `path`, then replays it into `db`. A request cut short at
+/// the end, as a crash leaves, is cut off the file; its size in bytes is returned beside the handle.
+pub fn Aof.open(path: str, mut db: pulse.db.Db) -> (Aof, u64) needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    (Aof { fd: move fd, dirty: false }, 0)
+}
+
+/// Writes `db.journal` to the end of the file and clears it. Call it before sending the replies the
+/// journal belongs to.
+pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { std.sys.IoError } {}
+
+/// Pushes written bytes to disk; does nothing when there are none.
+pub fn Aof.sync(mut a: Aof) needs { std.sys.Fs } fails { std.sys.IoError } {}
+
+pub fn Aof.close(move a: Aof) needs { std.sys.Fs } {
+    let Aof { fd, dirty: _ } = move a
+    std.sys.Fs.close_quiet(move fd)
+}

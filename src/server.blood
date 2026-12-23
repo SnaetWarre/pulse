@@ -1,0 +1,11 @@
+/// The TCP server: one thread, non-blocking sockets and one readiness queue.
+namespace pulse.server
+
+pub struct Config {
+    host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+    port: u16 = 6379
+    aof: Option<str> = .None
+}
+
+/// Serves until SIGINT or SIGTERM, then returns once every written change is on disk.
+pub fn run(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pulse.aof.Corrupt } {}

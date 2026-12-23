@@ -1,0 +1,11 @@
+namespace pulse
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    try {
+        pulse.server.run(pulse.server.Config {})?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("pulse: ${std.sys.IoError { path: path.clone(), kind }}"); 1 }
+        pulse.aof.Corrupt { at } => { std.sys.Stdio.eprintln("pulse: AOF is corrupt at byte $at"); 1 }
+    }
+}
