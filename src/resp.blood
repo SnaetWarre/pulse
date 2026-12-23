@@ -37,8 +37,203 @@ pub struct Parser {
 
 pub fn Parser.new() -> Parser { Parser {} }
 
+@derive(Copy)
+priv struct Number {
+    neg: bool
+    mag: u64
+}
+
+@derive(Copy)
+priv enum CrlfScan {
+    Need
+    TooBig
+    BadEol
+    Found { end: u64, next: u64 }
+}
+
+@derive(Copy)
+priv enum LfScan {
+    Need
+    TooBig
+    Found { end: u64, next: u64 }
+}
+
+/// Strict decimal with an optional '-', matching Redis's string2ll (no leading zeros, no -0).
+priv fn parse_number(d: [u8]) -> Option<Number> {
+    let n = d.len()
+    if n == 0u64 { return .None }
+    let neg = d[0] == 45u8
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    if neg && n == 1u64 { return .None }
+    let first = d[i]
+    if first < 48u8 || first > 57u8 { return .None }
+    if first == 48u8 {
+        if neg || i + 1u64 != n { return .None }
+        return .Some(Number { neg: false, mag: 0u64 })
+    }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let j = i
+    let mag: u64 = 0u64
+    while j < n {
+        let c = d[j]
+        if c < 48u8 || c > 57u8 { return .None }
+        let digit = (c - 48u8).to_u64()
+        if mag > (limit - digit) / 10u64 { return .None }
+        mag = mag * 10u64 + digit
+        j += 1u64
+    }
+    .Some(Number { neg, mag })
+}
+
+/// A CRLF-terminated line whose content holds at most MAX_LINE bytes.
+priv fn scan_crlf(buf: [u8], from: u64) -> CrlfScan {
+    let avail: u64 = buf.len() - from
+    let cap: u64 = MAX_LINE + 1u64
+    let limit: u64 = if avail < cap { avail } else { cap }
+    let to: u64 = from + limit
+    let cr: u64 = std.bytes.find_byte(buf, from, to, 13u8)
+    if cr == to {
+        if avail > MAX_LINE { return .TooBig }
+        return .Need
+    }
+    if cr + 1u64 >= buf.len() { return .Need }
+    if buf[cr + 1u64] != 10u8 { return .BadEol }
+    .Found { end: cr, next: cr + 2u64 }
+}
+
+/// An LF-terminated inline line, with an optional CR before the LF and at most MAX_LINE bytes
+/// of content.
+priv fn scan_lf(buf: [u8], from: u64) -> LfScan {
+    let avail: u64 = buf.len() - from
+    let cap: u64 = MAX_LINE + 2u64
+    let limit: u64 = if avail < cap { avail } else { cap }
+    let to: u64 = from + limit
+    let nl: u64 = std.bytes.find_byte(buf, from, to, 10u8)
+    if nl == to {
+        if avail >= MAX_LINE + 2u64 { return .TooBig }
+        if avail == MAX_LINE + 1u64 && buf[from + MAX_LINE] != 13u8 { return .TooBig }
+        return .Need
+    }
+    let end: u64 = if nl > from && buf[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+    if end - from > MAX_LINE { return .TooBig }
+    .Found { end, next: nl + 1u64 }
+}
+
+priv fn expected_dollar(got: u8) -> str {
+    let c: u8 = if got >= 32u8 && got <= 126u8 { got } else { 63u8 }
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_str("Protocol error: expected '$', got '")
+    b.push_byte(c)
+    b.push_byte(39u8)
+    b.to_str() ?? "Protocol error: expected '$', got '?'"
+}
+
 /// Parses on from `pos`. Empty requests (`*0`, `*-1`, a blank line) are skipped, as Redis does.
-pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step { .Need }
+pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
+    loop {
+        if p.left > 0u64 {
+            if p.bulk is .Some(len) {
+                let need: u64 = len + 2u64
+                let avail: u64 = buf.len() - p.pos
+                if avail < need { return .Need }
+                let data_end: u64 = p.pos + len
+                if buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 {
+                    return .Bad("Protocol error: expected CRLF after bulk")
+                }
+                let off: u64 = p.pos - p.start
+                p.args.push(std.bytes.Span { off: off.to_u32(), len: len.to_u32() })
+                p.pos = data_end + 2u64
+                p.bulk = .None
+                p.left -= 1u64
+                if p.left == 0u64 { return .Ready }
+            } else {
+                if p.pos >= buf.len() { return .Need }
+                if buf[p.pos] != 36u8 {
+                    return .Bad(expected_dollar(buf[p.pos]))
+                }
+                match scan_crlf(buf, p.pos) {
+                    .Need => return .Need,
+                    .TooBig => return .Bad("Protocol error: too big bulk count string"),
+                    .BadEol => return .Bad("Protocol error: invalid bulk length"),
+                    .Found { end, next } => {
+                        let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
+                            return .Bad("Protocol error: invalid bulk length")
+                        }
+                        if num.neg || num.mag > MAX_REQUEST {
+                            return .Bad("Protocol error: invalid bulk length")
+                        }
+                        let total: u64 = (next - p.start) + num.mag + 2u64
+                        if total > MAX_REQUEST {
+                            return .Bad("Protocol error: request too large")
+                        }
+                        p.bulk = .Some(num.mag)
+                        p.pos = next
+                    }
+                }
+            }
+        } else {
+            if p.pos >= buf.len() { return .Need }
+            if buf[p.pos] == 42u8 {
+                match scan_crlf(buf, p.pos) {
+                    .Need => return .Need,
+                    .TooBig => return .Bad("Protocol error: too big mbulk count string"),
+                    .BadEol => return .Bad("Protocol error: invalid multibulk length"),
+                    .Found { end, next } => {
+                        let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
+                            return .Bad("Protocol error: invalid multibulk length")
+                        }
+                        if !num.neg && num.mag > MAX_ARGS {
+                            return .Bad("Protocol error: invalid multibulk length")
+                        }
+                        if num.neg || num.mag == 0u64 {
+                            p.start = next
+                            p.pos = next
+                        } else {
+                            p.left = num.mag
+                            p.pos = next
+                        }
+                    }
+                }
+            } else {
+                match scan_lf(buf, p.pos) {
+                    .Need => return .Need,
+                    .TooBig => return .Bad("Protocol error: too big inline request"),
+                    .Found { end, next } => {
+                        let line = buf[p.pos .. end]
+                        if std.bytes.find_byte(line, 0u64, line.len(), 34u8) < line.len()
+                            || std.bytes.find_byte(line, 0u64, line.len(), 39u8) < line.len() {
+                            return .Bad("Protocol error: unbalanced quotes in request")
+                        }
+                        let n: u64 = line.len()
+                        let i: u64 = 0u64
+                        while i < n {
+                            let c = line[i]
+                            if c == 32u8 || c == 9u8 {
+                                i += 1u64
+                            } else {
+                                let s = i
+                                while i < n && line[i] != 32u8 && line[i] != 9u8 {
+                                    i += 1u64
+                                }
+                                let abs: u64 = p.pos + s
+                                p.args.push(std.bytes.Span {
+                                    off: (abs - p.start).to_u32(),
+                                    len: (i - s).to_u32(),
+                                })
+                            }
+                        }
+                        p.pos = next
+                        if p.args.len() == 0u64 {
+                            p.start = next
+                        } else {
+                            return .Ready
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub fn Parser.argc(p: Parser) -> u64 { p.args.len() }
 
@@ -65,22 +260,55 @@ pub fn Parser.compact(mut p: Parser) -> u64 {
 }
 
 /// `+text\r\n`. `text` must hold no CR or LF.
-pub fn simple(mut out: std.bytes.Bytes, text: str) {}
+pub fn simple(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(43u8)
+    out.push_str(text)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+}
 
 /// `-text\r\n`, where `text` starts with its error code. CR and LF in `text` become spaces.
-pub fn error(mut out: std.bytes.Bytes, text: [u8]) {}
+pub fn error(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte(45u8)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c = text[i]
+        if c == 13u8 || c == 10u8 { out.push_byte(32u8) } else { out.push_byte(c) }
+        i += 1u64
+    }
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+}
 
 /// `:n\r\n`
-pub fn integer(mut out: std.bytes.Bytes, n: i64) {}
+pub fn integer(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte(58u8)
+    out.push_i64(n)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+}
 
 /// `$len\r\ndata\r\n`
-pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {}
+pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte(36u8)
+    out.push_u64(data.len())
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+    out.push_bytes(data)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+}
 
 /// `$-1\r\n`
-pub fn null_bulk(mut out: std.bytes.Bytes) {}
+pub fn null_bulk(mut out: std.bytes.Bytes) { out.push_bytes(b"$-1\r\n") }
 
 /// `*-1\r\n`
-pub fn null_array(mut out: std.bytes.Bytes) {}
+pub fn null_array(mut out: std.bytes.Bytes) { out.push_bytes(b"*-1\r\n") }
 
 /// `*n\r\n`; the caller then writes `n` replies.
-pub fn array(mut out: std.bytes.Bytes, n: u64) {}
+pub fn array(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(42u8)
+    out.push_u64(n)
+    out.push_byte(13u8)
+    out.push_byte(10u8)
+}
