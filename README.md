@@ -106,6 +106,14 @@ python3 tests/integration.py --pulse ./pulse
 
 The integration tests need Python 3, `redis-server` and `redis-cli`. They send the same commands to Pulse and to real Redis and compare the replies byte by byte. They also cover split and malformed requests, 100 concurrent clients, restarts with `--aof`, and shutdown. Run `python3 tests/integration.py --reference` to check the shared tests against real Redis alone.
 
+The unit tests include a model check of the connection code, in [`src/server_model_tests.blood`](src/server_model_tests.blood), written with Blood's [`verify`](https://github.com/anomalyco/blood/tree/v0.0.20/pkg/verify) package. It runs the server's own connection code on simulated sockets, and tries every order in which one client and the kernel can send, read, half-close, reset and fill buffers. In all 63,754 states:
+
+- replies are correct, in order, and never sent before their change is logged
+- the server never loops without progress, and never drops replies it owes to a client that is still there
+- if the client keeps reading, it gets every reply it is owed, and a finished connection is closed
+
+This is a proof for small sizes only: one client that sends four `INCR`s, with or without a `QUIT` or a malformed line after them, and buffers of a few bytes. It does not cover several clients at once, commands with binary values, the `--aof` file itself, or the real kernel. The other tests cover those by example.
+
 | Path | Contents |
 |---|---|
 | [`src/resp.blood`](src/resp.blood) | RESP2 parser and reply encoders |
