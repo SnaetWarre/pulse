@@ -1954,16 +1954,24 @@ def protocol_half_close(ctx):
 def memory_partial_request_after_pipeline(ctx):
     """The start of an unfinished request must not keep a large input buffer alive."""
     srv = ctx.start_target()
-    n = 1_600_000
-    payload = resp("EXISTS", "q") * n + b"*1\r\n"
+    n = 1_000_000
+    value = b"m" * 100
+    size = len(reply_bulk(value))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "m", value), b"+OK\r\n")
+    payload = resp("GET", "m") * n + b"*1\r\n"
     socks = []
     base = read_rss_bytes(srv.proc.pid)
     try:
         for _ in range(4):
-            s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+            s = socket.socket()
             socks.append(s)
+            # A small window makes the replies back up, so the server buffers the pipeline.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            s.settimeout(10.0)
+            s.connect((srv.host, srv.port))
             s.sendall(payload)
-            left = 4 * n
+            left = size * n
             while left:
                 chunk = s.recv(min(left, 1 << 20))
                 if not chunk:
