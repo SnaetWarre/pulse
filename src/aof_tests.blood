@@ -1,0 +1,584 @@
+/// Tests for `src/aof.blood`: appending, replay, crash tails and corruption.
+namespace pulse.aof
+
+priv fn new_db() -> pulse.db.Db {
+    pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+}
+
+priv fn encode(args: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn req1(a: [u8]) -> Vec<u8> {
+    let args: Vec<Vec<u8>> = [a.to_vec()]
+    encode(args)
+}
+
+priv fn req2(a: [u8], b: [u8]) -> Vec<u8> {
+    let args: Vec<Vec<u8>> = [a.to_vec(), b.to_vec()]
+    encode(args)
+}
+
+priv fn req3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let args: Vec<Vec<u8>> = [a.to_vec(), b.to_vec(), c.to_vec()]
+    encode(args)
+}
+
+priv fn req4(a: [u8], b: [u8], c: [u8], d: [u8]) -> Vec<u8> {
+    let args: Vec<Vec<u8>> = [a.to_vec(), b.to_vec(), c.to_vec(), d.to_vec()]
+    encode(args)
+}
+
+priv fn req5(a: [u8], b: [u8], c: [u8], d: [u8], e: [u8]) -> Vec<u8> {
+    let args: Vec<Vec<u8>> = [a.to_vec(), b.to_vec(), c.to_vec(), d.to_vec(), e.to_vec()]
+    encode(args)
+}
+
+priv fn add_bulk(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte('$')
+    out.push_u64(data.len())
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+}
+
+priv fn add_set(mut out: std.bytes.Bytes, key: [u8], value: [u8]) {
+    out.push_bytes(b"*3\r\n")
+    add_bulk(mut out, b"SET")
+    add_bulk(mut out, key)
+    add_bulk(mut out, value)
+}
+
+priv fn exec_all(mut db: pulse.db.Db, wire: [u8], now: i64) -> Vec<u8> {
+    let parser = pulse.resp.Parser.new()
+    let out = std.bytes.Bytes.new()
+    loop {
+        match parser.next(wire) {
+            .Ready => {
+                let _ = pulse.cmd.exec(mut db, parser, wire, now, mut out)
+                parser.finish()
+            }
+            .Bad(_) => {
+                assert false
+                break
+            }
+            .Need => break,
+        }
+    }
+    out.into_vec()
+}
+
+priv fn get_is(mut db: pulse.db.Db, key: [u8], want: [u8], now: i64) {
+    let ok: bool = try {
+        match pulse.db.Db.get(mut db, key, now)? {
+            .Some(v) => v.eq(want),
+            .None => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
+}
+
+priv fn get_none(mut db: pulse.db.Db, key: [u8], now: i64) {
+    let ok: bool = try {
+        match pulse.db.Db.get(mut db, key, now)? {
+            .None => true,
+            .Some(_) => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
+}
+
+priv fn expiry_is(mut db: pulse.db.Db, key: [u8], now: i64, want: i64) {
+    if pulse.db.Db.expiry(mut db, key, now) is .Some(at) {
+        assert at == want
+    } else {
+        assert false
+    }
+}
+
+priv fn hget_is(mut db: pulse.db.Db, key: [u8], field: [u8], want: [u8], now: i64) {
+    let ok: bool = try {
+        match pulse.db.Db.hget(mut db, key, field, now)? {
+            .Some(v) => v.eq(want),
+            .None => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
+}
+
+priv fn hget_none(mut db: pulse.db.Db, key: [u8], field: [u8], now: i64) {
+    let ok: bool = try {
+        match pulse.db.Db.hget(mut db, key, field, now)? {
+            .None => true,
+            .Some(_) => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
+}
+
+priv fn hash_len_is(mut db: pulse.db.Db, key: [u8], want: u64, now: i64) {
+    let ok: bool = try {
+        match pulse.db.Db.hash(mut db, key, now)? {
+            .Some(h) => h.len() == want,
+            .None => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
+}
+
+priv fn list_is(mut db: pulse.db.Db, key: [u8], now: i64, a: [u8], b: [u8], c: [u8]) {
+    let ok: bool = try {
+        if pulse.db.Db.list(mut db, key, now)? is .Some(d) {
+            if d.len() == 3 {
+                if d.get(0) is .Some(v0) {
+                    if d.get(1) is .Some(v1) {
+                        if d.get(2) is .Some(v2) {
+                            v0.view_of().eq(a) && v1.view_of().eq(b) && v2.view_of().eq(c)
+                        } else { false }
+                    } else { false }
+                } else { false }
+            } else { false }
+        } else { false }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
+}
+
+priv fn list_one_is(mut db: pulse.db.Db, key: [u8], want: [u8], now: i64) {
+    let ok: bool = try {
+        if pulse.db.Db.list(mut db, key, now)? is .Some(d) {
+            if d.len() == 1 {
+                if d.get(0) is .Some(v) { v.view_of().eq(want) } else { false }
+            } else { false }
+        } else { false }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
+}
+
+priv fn list_none(mut db: pulse.db.Db, key: [u8], now: i64) {
+    let ok: bool = try {
+        match pulse.db.Db.list(mut db, key, now)? {
+            .None => true,
+            .Some(_) => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
+}
+
+priv fn corrupt_at(path: str, mut db: pulse.db.Db) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let (aof, _) = Aof.open(path, mut db)?
+        Aof.close(move aof)
+        .None
+    } catch {
+        Corrupt { at } => .Some(at),
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn expect_corrupt(path: str, body: [u8], want_at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, body.to_vec())?
+    let db = new_db()
+    match corrupt_at(path, mut db) {
+        .Some(at) => assert at == want_at,
+        .None => assert false,
+    }
+    let after: Vec<u8> = std.sys.Fs.read(path)?
+    assert after.len() == body.len()
+    assert after.view_of().eq(body)
+    let db2 = new_db()
+    match corrupt_at(path, mut db2) {
+        .Some(at) => assert at == want_at,
+        .None => assert false,
+    }
+    let after2: Vec<u8> = std.sys.Fs.read(path)?
+    assert after2.view_of().eq(body)
+}
+
+test "AOF.open creates an empty file and append writes nothing for an empty journal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "empty.aof")?
+        let db = new_db()
+        {
+            let (aof, dropped) = Aof.open(path, mut db)?
+            defer Aof.close(move aof)
+            assert dropped == 0
+            assert std.sys.Fs.exists(path)?
+            assert std.sys.Fs.read(path)?.len() == 0
+            Aof.append(mut aof, mut db)?
+            Aof.sync(mut aof)?
+            assert std.sys.Fs.read(path)?.len() == 0
+        }
+        let db2 = new_db()
+        {
+            let (aof2, dropped2) = Aof.open(path, mut db2)?
+            defer Aof.close(move aof2)
+            assert dropped2 == 0
+        }
+    }
+}
+
+test "AOF replays strings, expiry, lists, hashes, deletes and binary data on reopen twice" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "data.aof")?
+        let now: i64 = 1_000_000
+        let db = new_db()
+        {
+            let (aof, dropped) = Aof.open(path, mut db)?
+            defer Aof.close(move aof)
+            assert dropped == 0
+            db.journaling = true
+            let _ = exec_all(mut db, req3(b"SET", b"plain", b"value"), now)
+            let _ = exec_all(mut db, req5(b"SET", b"exp", b"v", b"EX", b"100"), now)
+            let _ = exec_all(mut db, req3(b"SET", b"bin\x00k", b"\x00a\r\n\xffz\x00"), now)
+            let _ = exec_all(mut db, req3(b"LPUSH", b"l", b"1"), now)
+            let _ = exec_all(mut db, req3(b"RPUSH", b"l", b"2"), now)
+            let _ = exec_all(mut db, req3(b"RPUSH", b"l", b"3"), now)
+            let _ = exec_all(mut db, req4(b"HSET", b"h", b"f1", b"v1"), now)
+            let _ = exec_all(mut db, req4(b"HSET", b"h", b"f2", b"v2"), now)
+            let _ = exec_all(mut db, req4(b"HSET", b"h", b"f3", b"v3"), now)
+            let _ = exec_all(mut db, req3(b"HDEL", b"h", b"f2"), now)
+            let _ = exec_all(mut db, req3(b"SET", b"gone", b"x"), now)
+            let _ = exec_all(mut db, req2(b"DEL", b"gone"), now)
+            assert db.journal.len() > 0
+            Aof.append(mut aof, mut db)?
+            assert db.journal.len() == 0
+            let size_after: u64 = std.sys.Fs.read(path)?.len()
+            Aof.append(mut aof, mut db)?
+            assert std.sys.Fs.read(path)?.len() == size_after
+            Aof.sync(mut aof)?
+        }
+        let db2 = new_db()
+        {
+            let (aof2, dropped2) = Aof.open(path, mut db2)?
+            defer Aof.close(move aof2)
+            assert dropped2 == 0
+            assert db2.journal.len() == 0
+            get_is(mut db2, b"plain", b"value", now)
+            expiry_is(mut db2, b"plain", now, 0)
+            get_is(mut db2, b"exp", b"v", now)
+            expiry_is(mut db2, b"exp", now, now + 100_000)
+            get_is(mut db2, b"bin\x00k", b"\x00a\r\n\xffz\x00", now)
+            list_is(mut db2, b"l", now, b"1", b"2", b"3")
+            hget_is(mut db2, b"h", b"f1", b"v1", now)
+            hget_is(mut db2, b"h", b"f3", b"v3", now)
+            hget_none(mut db2, b"h", b"f2", now)
+            hash_len_is(mut db2, b"h", 2, now)
+            get_none(mut db2, b"gone", now)
+        }
+        let db3 = new_db()
+        {
+            let (aof3, dropped3) = Aof.open(path, mut db3)?
+            defer Aof.close(move aof3)
+            assert dropped3 == 0
+            get_is(mut db3, b"plain", b"value", now)
+            get_is(mut db3, b"exp", b"v", now)
+            expiry_is(mut db3, b"exp", now, now + 100_000)
+            get_is(mut db3, b"bin\x00k", b"\x00a\r\n\xffz\x00", now)
+            list_is(mut db3, b"l", now, b"1", b"2", b"3")
+            hget_is(mut db3, b"h", b"f1", b"v1", now)
+            get_none(mut db3, b"gone", now)
+        }
+    }
+}
+
+test "AOF replays FLUSHDB and the writes after it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "flush.aof")?
+        let now: i64 = 1_000_000
+        let db = new_db()
+        {
+            let (aof, dropped) = Aof.open(path, mut db)?
+            defer Aof.close(move aof)
+            assert dropped == 0
+            db.journaling = true
+            let _ = exec_all(mut db, req3(b"SET", b"old", b"a"), now)
+            let _ = exec_all(mut db, req3(b"RPUSH", b"oldlist", b"x"), now)
+            let _ = exec_all(mut db, req4(b"HSET", b"oldhash", b"f", b"v"), now)
+            let _ = exec_all(mut db, req1(b"FLUSHDB"), now)
+            let _ = exec_all(mut db, req3(b"SET", b"fresh", b"b"), now)
+            let _ = exec_all(mut db, req3(b"RPUSH", b"newlist", b"y"), now)
+            let _ = exec_all(mut db, req4(b"HSET", b"newhash", b"f", b"v"), now)
+            Aof.append(mut aof, mut db)?
+            Aof.sync(mut aof)?
+        }
+        let db2 = new_db()
+        {
+            let (aof2, dropped2) = Aof.open(path, mut db2)?
+            defer Aof.close(move aof2)
+            assert dropped2 == 0
+            get_none(mut db2, b"old", now)
+            list_none(mut db2, b"oldlist", now)
+            hget_none(mut db2, b"oldhash", b"f", now)
+            get_is(mut db2, b"fresh", b"b", now)
+            list_one_is(mut db2, b"newlist", b"y", now)
+            hget_is(mut db2, b"newhash", b"f", b"v", now)
+            assert pulse.db.Db.len(db2) == 3
+        }
+    }
+}
+
+test "AOF cuts a crash tail at every byte offset and stays usable" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "cut.aof")?
+        let parts: Vec<Vec<u8>> = [
+            req3(b"SET", b"a", b"1"),
+            req3(b"SET", b"b", b"2"),
+            req3(b"SET", b"c", b"3"),
+            req3(b"SET", b"d", b"4"),
+        ]
+        let full = std.bytes.Bytes.new()
+        let bounds = Vec.new<u64>()
+        for part in parts {
+            full.push_bytes(part)
+            bounds.push(full.len())
+        }
+        let bytes: Vec<u8> = full.into_vec()
+        let len: u64 = bytes.len()
+        for k in 0..=len {
+            let prefix: Vec<u8> = bytes[0..k].to_vec()
+            std.sys.Fs.write(path, prefix)?
+            let complete: u64 = 0
+            let prev: u64 = 0
+            for i in 0..4 {
+                let b: u64 = bounds[i]
+                if k >= b {
+                    complete = i + 1
+                    prev = b
+                }
+            }
+            let expected_dropped: u64 = k - prev
+            let db = new_db()
+            let extra = req3(b"SET", b"u", b"9")
+            let extra_len: u64 = extra.len()
+            {
+                let (aof, dropped) = Aof.open(path, mut db)?
+                defer Aof.close(move aof)
+                assert dropped == expected_dropped
+                assert std.sys.Fs.read(path)?.len() == prev
+                if complete > 0 { get_is(mut db, b"a", b"1", 0) } else { get_none(mut db, b"a", 0) }
+                if complete > 1 { get_is(mut db, b"b", b"2", 0) } else { get_none(mut db, b"b", 0) }
+                if complete > 2 { get_is(mut db, b"c", b"3", 0) } else { get_none(mut db, b"c", 0) }
+                if complete > 3 { get_is(mut db, b"d", b"4", 0) } else { get_none(mut db, b"d", 0) }
+                db.journaling = true
+                let _ = exec_all(mut db, extra, 0)
+                Aof.append(mut aof, mut db)?
+                Aof.sync(mut aof)?
+                assert std.sys.Fs.read(path)?.len() == prev + extra_len
+            }
+            let db2 = new_db()
+            {
+                let (aof2, dropped2) = Aof.open(path, mut db2)?
+                defer Aof.close(move aof2)
+                assert dropped2 == 0
+                get_is(mut db2, b"u", b"9", 0)
+                if complete > 0 { get_is(mut db2, b"a", b"1", 0) } else { get_none(mut db2, b"a", 0) }
+                if complete > 3 { get_is(mut db2, b"d", b"4", 0) } else { get_none(mut db2, b"d", 0) }
+            }
+        }
+    }
+}
+
+test "AOF rejects garbage at the start and in the middle without changing the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "garbage.aof")?
+        expect_corrupt(path, b"GET x\r\n", 0)?
+        expect_corrupt(path, b"*x\r\n", 0)?
+        let prefix = req3(b"SET", b"a", b"1")
+        let plen: u64 = prefix.len()
+        let bad_inline = std.bytes.Bytes.new()
+        bad_inline.push_bytes(prefix)
+        bad_inline.push_bytes(b"PING\r\n")
+        expect_corrupt(path, bad_inline.view_of(), plen)?
+        let bad_multibulk = std.bytes.Bytes.new()
+        bad_multibulk.push_bytes(prefix)
+        bad_multibulk.push_bytes(b"*x\r\n")
+        expect_corrupt(path, bad_multibulk.view_of(), plen)?
+        let not_journaled = std.bytes.Bytes.new()
+        not_journaled.push_bytes(prefix)
+        not_journaled.push_bytes(b"*2\r\n$3\r\nGET\r\n$1\r\nx\r\n")
+        expect_corrupt(path, not_journaled.view_of(), plen)?
+        expect_corrupt(path, b"*0\r\nSET a 1\r\n", 4)?
+    }
+}
+
+test "AOF replays a multi-chunk file with requests across chunk borders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "large.aof")?
+        let big_len: u64 = 1_048_576
+        let v1 = Vec.new<u8>()
+        v1.resize_u8(big_len, 'A')
+        let v2 = Vec.new<u8>()
+        v2.resize_u8(big_len, 'B')
+        let full = std.bytes.Bytes.new()
+        add_set(mut full, b"before", b"1")
+        add_set(mut full, b"big", v1.view_of())
+        add_set(mut full, b"mid", v2.view_of())
+        add_set(mut full, b"after", b"2")
+        assert full.len() > 2 * big_len
+        std.sys.Fs.write(path, full.into_vec())?
+        let db1 = new_db()
+        {
+            let (aof, dropped) = Aof.open(path, mut db1)?
+            defer Aof.close(move aof)
+            assert dropped == 0
+            get_is(mut db1, b"before", b"1", 0)
+            get_is(mut db1, b"big", v1.view_of(), 0)
+            get_is(mut db1, b"mid", v2.view_of(), 0)
+            get_is(mut db1, b"after", b"2", 0)
+            assert pulse.db.Db.len(db1) == 4
+            db1.journaling = true
+            let _ = exec_all(mut db1, req3(b"SET", b"later", b"ok"), 0)
+            Aof.append(mut aof, mut db1)?
+            Aof.sync(mut aof)?
+        }
+        let db2 = new_db()
+        {
+            let (aof2, dropped2) = Aof.open(path, mut db2)?
+            defer Aof.close(move aof2)
+            assert dropped2 == 0
+            get_is(mut db2, b"before", b"1", 0)
+            get_is(mut db2, b"big", v1.view_of(), 0)
+            get_is(mut db2, b"mid", v2.view_of(), 0)
+            get_is(mut db2, b"after", b"2", 0)
+            get_is(mut db2, b"later", b"ok", 0)
+            assert pulse.db.Db.len(db2) == 5
+        }
+    }
+}
+
+test "AOF.append writes a large journal and releases its buffer past 1 MiB" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "journal.aof")?
+        let big_len: u64 = 1_048_576 + 1024
+        let value = Vec.new<u8>()
+        value.resize_u8(big_len, 'C')
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(b"*3\r\n")
+        add_bulk(mut wire, b"SET")
+        add_bulk(mut wire, b"big")
+        add_bulk(mut wire, value.view_of())
+        let db = new_db()
+        {
+            let (aof, dropped) = Aof.open(path, mut db)?
+            defer Aof.close(move aof)
+            assert dropped == 0
+            db.journaling = true
+            let _ = exec_all(mut db, wire.view_of(), 0)
+            assert db.journal.len() > CHUNK
+            Aof.append(mut aof, mut db)?
+            assert db.journal.len() == 0
+            assert db.journal.cap() <= CHUNK
+            Aof.sync(mut aof)?
+        }
+        let db2 = new_db()
+        {
+            let (aof2, dropped2) = Aof.open(path, mut db2)?
+            defer Aof.close(move aof2)
+            assert dropped2 == 0
+            get_is(mut db2, b"big", value.view_of(), 0)
+        }
+    }
+}
+
+test "AOF.open refuses a locked file and opening works after close" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "lock.aof")?
+        let db1 = new_db()
+        let (aof1, dropped1) = Aof.open(path, mut db1)?
+        assert dropped1 == 0
+        let db2 = new_db()
+        let locked: bool = try {
+            let (aof2, _) = Aof.open(path, mut db2)?
+            Aof.close(move aof2)
+            false
+        } catch {
+            std.sys.IoError { kind, path: epath } => kind is std.sys.IoKind.WouldBlock && epath == path,
+            Corrupt { .. } => false,
+        }
+        assert locked
+        Aof.close(move aof1)
+        let db3 = new_db()
+        {
+            let (aof3, dropped3) = Aof.open(path, mut db3)?
+            defer Aof.close(move aof3)
+            assert dropped3 == 0
+        }
+    }
+}
+
+test "AOF replay of SET with a past PXAT keeps the later INCR value" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "past.aof")?
+        let now: i64 = 1_000_000
+        std.sys.Fs.write(path, req5(b"SET", b"k", b"5", b"PXAT", b"1000"))?
+        let db = new_db()
+        {
+            let (aof, dropped) = Aof.open(path, mut db)?
+            defer Aof.close(move aof)
+            assert dropped == 0
+            get_is(mut db, b"k", b"5", 0)
+            expiry_is(mut db, b"k", 0, 1000)
+            db.journaling = true
+            let reply = exec_all(mut db, req2(b"INCR", b"k"), now)
+            assert reply.view_of().eq(b":1\r\n")
+            Aof.append(mut aof, mut db)?
+            Aof.sync(mut aof)?
+        }
+        let db2 = new_db()
+        {
+            let (aof2, dropped2) = Aof.open(path, mut db2)?
+            defer Aof.close(move aof2)
+            assert dropped2 == 0
+            get_is(mut db2, b"k", b"1", now)
+            expiry_is(mut db2, b"k", now, 0)
+            let reply2 = exec_all(mut db2, req2(b"INCR", b"k"), now)
+            assert reply2.view_of().eq(b":2\r\n")
+            assert !reply2.view_of().eq(b":1\r\n")
+        }
+    }
+}
