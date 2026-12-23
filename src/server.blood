@@ -407,6 +407,9 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64, lim: Limits) {
                     c.write_wanted = true
                     break
                 }
+                if c.parser.start >= c.inbox.len() {
+                    break
+                }
             },
             .Bad(reason) => {
                 let msg = std.bytes.Bytes.with_capacity(reason.len + 16)
