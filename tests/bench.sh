@@ -17,7 +17,7 @@ if [[ ! -x "$PULSE_BIN" ]]; then
 fi
 
 # Requests per run with -P 16. Runs with -P 1 send a fifth as many.
-N="${N:-1000000}"
+N="${N:-2000000}"
 RUNS="${RUNS:-3}"
 if ! [[ "$N" =~ ^[1-9][0-9]*$ ]]; then
   echo "bench.sh: N must be a positive integer, got: $N" >&2
@@ -28,12 +28,13 @@ if ! [[ "$RUNS" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
-# Linux can pin the server and the client to one CPU each. macOS can't.
+# Linux can pin the server to one CPU and the client to three others, so the client is not the limit.
+# macOS can't.
 PIN_SERVER=()
 PIN_CLIENT=()
 PINNING="not pinned"
 if command -v taskset >/dev/null 2>&1; then
-  read -r SERVER_CPU CLIENT_CPU < <(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+  read -r SERVER_CPU CLIENT_CPU < <(python3 -c 'import os; c = sorted(os.sched_getaffinity(0)); print(c[0], ",".join(map(str, c[1:4])))')
   if [[ -z "${CLIENT_CPU:-}" ]]; then
     echo "bench.sh: need at least two CPUs to pin server and client separately" >&2
     exit 1
@@ -200,9 +201,9 @@ run_bench() {
     lpop|rpop) fill=(-n "$n" -d 64 -t lpush) ;;
   esac
   if (( ${#fill[@]} )); then
-    ${PIN_CLIENT[@]+"${PIN_CLIENT[@]}"} redis-benchmark -h 127.0.0.1 -p "$port" -c 50 -P 16 -q "${fill[@]}" >/dev/null 2>"$dir/bench.err"
+    ${PIN_CLIENT[@]+"${PIN_CLIENT[@]}"} redis-benchmark --threads 3 -h 127.0.0.1 -p "$port" -c 50 -P 16 -q "${fill[@]}" >/dev/null 2>"$dir/bench.err"
   fi
-  ${PIN_CLIENT[@]+"${PIN_CLIENT[@]}"} redis-benchmark \
+  ${PIN_CLIENT[@]+"${PIN_CLIENT[@]}"} redis-benchmark --threads 3 \
     -h 127.0.0.1 -p "$port" -n "$n" -c 50 -d 64 -r 100000 \
     -P "$pipe" -t "$cmd" --csv >"$csv" 2>"$dir/bench.err"
   stop_server
@@ -263,7 +264,7 @@ echo "./pulse --host 127.0.0.1 --port <port>"
 echo "./pulse --host 127.0.0.1 --port <port> --aof <dir>/appendonly.aof"
 echo "redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly no"
 echo "redis-server --bind 127.0.0.1 --port <port> --save \"\" --dir <dir>/data --daemonize no --appendonly yes --appendfsync everysec"
-echo "redis-benchmark -h 127.0.0.1 -p <port> -n <N> -c 50 -d 64 -r 100000 -P <1|16> -t <command> --csv"
+echo "redis-benchmark --threads 3 -h 127.0.0.1 -p <port> -n <N> -c 50 -d 64 -r 100000 -P <1|16> -t <command> --csv"
 echo '```'
 echo
 python3 - "$RESULTS" "$RUNS" <<'PY'

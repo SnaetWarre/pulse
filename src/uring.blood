@@ -72,8 +72,9 @@ priv fn serve_uring(
             match next_timeout(aof.is_some(), db.volatile, accept_failed, next_sweep, next_sync, std.sys.Clock.now()) {
                 .None => {},
                 .Some(0) => wait_for = 0,
-                // Any other completion ends this timer too, so there is never an outdated one.
-                .Some(delay) => if ring.push_timeout(delay, op_data(OP_TIMEOUT, 0)) { timer_set = true } else { wait_for = 0 },
+                // A completion can come before the timer starts and make something due earlier. The cap
+                // keeps that at most one sweep late.
+                .Some(delay) => if ring.push_timeout(if delay < SWEEP_NS { delay } else { SWEEP_NS }, op_data(OP_TIMEOUT, 0)) { timer_set = true } else { wait_for = 0 },
             }
         }
         let rc = ring.submit_and_wait(wait_for)
@@ -105,12 +106,6 @@ priv fn serve_uring(
             } else if op == OP_SEND {
                 on_send(mut ring, mut conns[idx], done.res, mut db, now_ms, lim)
                 queue_send(mut touched, mut conns[idx].c)
-            } else if op == OP_CANCEL {
-                // Too late or too early to cancel: settle_client looks again.
-                if done.res < 0 && conns[idx].c.fd >= 0 && conns[idx].cancelling {
-                    conns[idx].cancelling = false
-                    queue_send(mut touched, mut conns[idx].c)
-                }
             } else if op == OP_ACCEPT {
                 accepting = false
                 if done.res < 0 {

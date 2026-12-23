@@ -69,7 +69,7 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 
 - Close a socket only after its receive and its send have both completed. `RingConn` tracks this, and `finished` is the only test for closing.
 - `push_send` takes the buffer. Pulse runs no commands for that client until it comes back, so there is never a second unsent buffer to keep in order.
-- `push_timeout` also completes when any other operation does, so there is no old timer to cancel.
+- `push_timeout` also completes when a later operation does. Pulse keeps timers to 100 ms, so an outdated one does no harm and needs no cancelling.
 - Receive buffers are shared: 128 of 16 KiB. When they run out, a receive ends with `ENOBUFS`. Pulse gives every buffer back and only then starts receives again, at the end of the turn.
 - Sends are queued only after the log is written, as in the epoll loop.
 
