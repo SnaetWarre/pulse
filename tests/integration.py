@@ -806,6 +806,10 @@ def differential_commands(ctx):
         add("bad_option", "EXPIRE", "k", "10", "NX", "GT")
         add("bad_option", "EXPIRE", "k", "10", "NX", "LT")
         add("bad_option", "EXPIRE", "k", "abc")
+        add("bad_option", "SET", "k", "v")
+        for secs in ("-9223372036854775808", "-9223372036854776", "9223372036854775807", "-9223372036854775"):
+            add("bad_option", "EXPIRE", "k", secs)
+            add("bad_option", "EXISTS", "k")
         add("bad_option", "EXPIRE", "k", "9999999999999999999")
         add("bad_option", "EXPIRE", "k", "9223372036854775807")
         add("bad_option", "EXPIRE", "k", "10", "1", "2")
@@ -1834,6 +1838,106 @@ def malformed_huge_bulk_rss(ctx):
     ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after huge bulk dribble")
 
 
+@test("malformed_http_post", checks=("closed", "body_not_run"))
+def malformed_http_post(ctx):
+    """A web page can POST to localhost. The body must not run as commands."""
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+    for head in (b"POST / HTTP/1.1\r\nHost: x\r\n\r\n", b"PUT / HTTP/1.1\r\nHost: x\r\n\r\n"):
+        with socket.create_connection((srv.host, srv.port), timeout=5.0) as s:
+            s.sendall(head + b"FLUSHDB\r\n")
+            got = b""
+            try:
+                while chunk := s.recv(4096):
+                    got += chunk
+            except ConnectionResetError:
+                pass
+            except socket.timeout:
+                raise AssertionError("connection stayed open")
+            ctx.check("closed", b"+OK" not in got, f"got {got!r}")
+    with ctx.conn(srv) as c:
+        raw, _ = c.command("GET", "k")
+        ctx.check("body_not_run", raw == reply_bulk(b"v"), f"got {raw!r}")
+
+
+@test("protocol_pipeline_before_reading", checks=("sent", "replies"))
+def protocol_pipeline_before_reading(ctx):
+    """Many clients write the whole pipeline before they read any reply."""
+    srv = ctx.start_target()
+    n = 1_000_000
+    value = b"m" * 100
+    want = reply_bulk(value)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "m", value), b"+OK\r\n")
+    with socket.create_connection((srv.host, srv.port), timeout=10.0) as s:
+        try:
+            s.sendall(resp("GET", "m") * n)
+        except socket.timeout:
+            raise AssertionError("the server stopped reading")
+        ctx.check("sent", True)
+        left = n * len(want)
+        tail = b""
+        while left:
+            chunk = s.recv(min(left, 1 << 20))
+            if not chunk:
+                break
+            got = tail + chunk
+            whole = len(got) // len(want)
+            if got[:whole * len(want)] != want * whole:
+                raise AssertionError("wrong reply")
+            tail = got[whole * len(want):]
+            left -= len(chunk)
+        ctx.check("replies", left == 0, f"{left} bytes missing")
+
+
+@test("memory_slow_reader", checks=("rss_bounded",), pulse_only=True)
+def memory_slow_reader(ctx):
+    """Replies already sent must not pile up behind a backlog that never drains."""
+    srv = ctx.start_target()
+    value = b"x" * 10_000
+    size = len(reply_bulk(value))
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "k", value), b"+OK\r\n")
+    base = read_rss_bytes(srv.proc.pid)
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        s.settimeout(10.0)
+        s.connect((srv.host, srv.port))
+        get = resp("GET", "k")
+        s.sendall(get * 300)
+        got = asked = 0
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            got += len(s.recv(size))
+            due = got // size - asked
+            if due > 0:
+                s.sendall(get * due)
+                asked += due
+        grown = read_rss_bytes(srv.proc.pid) - base
+    ctx.check("rss_bounded", grown < 16 << 20, f"grew {grown} bytes after {asked} replies")
+
+
+@test("memory_many_arguments", checks=("rss_bounded",), pulse_only=True)
+def memory_many_arguments(ctx):
+    """An idle client must not keep the memory of a request with many arguments."""
+    srv = ctx.start_target()
+    base = read_rss_bytes(srv.proc.pid)
+    payload = b"*1048576\r\n" + b"$0\r\n\r\n" * 1048576
+    socks = []
+    try:
+        for _ in range(12):
+            s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+            socks.append(s)
+            s.sendall(payload)
+            s.recv(1024)
+        grown = read_rss_bytes(srv.proc.pid) - base
+    finally:
+        for s in socks:
+            s.close()
+    ctx.check("rss_bounded", grown < 48 << 20, f"grew {grown} bytes")
+
+
 # ---------------------------------------------------------------------------
 # Expiry tests
 
@@ -2580,8 +2684,7 @@ def lifecycle_idle_cpu(ctx):
 
 
 def run_one(test_obj):
-    root = "/tmp/opencode" if os.path.isdir("/tmp/opencode") and os.access("/tmp/opencode", os.W_OK | os.X_OK) else None
-    tmpdir = tempfile.mkdtemp(prefix="pulse-it-", dir=root)
+    tmpdir = tempfile.mkdtemp(prefix="pulse-it-")
     ctx = Ctx(tmpdir, test_obj.checks)
     result = {"error": None, "done": False}
 
@@ -2650,7 +2753,7 @@ def check_tools(pulse_path):
     if missing:
         print(
             "integration.py: missing on PATH: " + ", ".join(missing) +
-            " (source ~/.local/opt/pulse-tools/env.sh)",
+            " (install the redis-server and redis-tools packages, or brew install redis)",
             file=sys.stderr,
         )
         sys.exit(2)
@@ -2667,6 +2770,7 @@ def main():
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--reference", action="store_true", help="run portable tests against redis-server")
     group.add_argument("--pulse", metavar="BINARY", help="run against this Pulse binary")
+    ap.add_argument("--only", metavar="TEXT", help="run only tests whose name contains this")
     ns = ap.parse_args()
 
     check_tools(None if ns.reference else ns.pulse)
@@ -2679,6 +2783,8 @@ def main():
     passed = failed = skipped = 0
     try:
         for t in TESTS:
+            if ns.only and ns.only not in t.name:
+                continue
             if t.pulse_only and PULSE_BIN is None:
                 print(f"SKIP {t.name} (pulse only)")
                 skipped += 1
@@ -2695,7 +2801,7 @@ def main():
                 failed += 1
     finally:
         cleanup_servers()
-    print(f"{len(TESTS)} tests: {passed} passed, {failed} failed, {skipped} skipped")
+    print(f"{passed + failed + skipped} tests: {passed} passed, {failed} failed, {skipped} skipped")
     if failed:
         sys.exit(1)
 

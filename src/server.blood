@@ -34,6 +34,8 @@ priv struct Conn {
     mode: Mode = .ReadOnly
     write_wanted: bool = false
     paused: bool = false
+    /// The client sent everything it will. Run what is buffered, send the replies, then close.
+    eof: bool = false
     closing: bool = false
     queued: bool = false
 }
@@ -303,6 +305,13 @@ priv fn handle_client(
         return false
     }
     if c.paused {
+        // Keep reading, or a client that sends its whole pipeline before it reads would never finish.
+        if readable && wants_read(c) {
+            match recv_some(c.fd, mut c.inbox) {
+                .Data | .Blocked => {},
+                .Closed => c.eof = true,
+            }
+        }
         if !writable {
             if hangup {
                 return false
@@ -319,6 +328,9 @@ priv fn handle_client(
                 c.write_wanted = false
                 c.paused = false
                 process(mut c, mut db, now)
+                if c.eof && !c.paused {
+                    c.closing = true
+                }
                 if c.closing && unsent(c) == 0 {
                     return false
                 }
@@ -402,11 +414,19 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
             },
         }
     }
-    let gone = c.parser.compact()
-    c.inbox.consume(gone)
+    // Moving a long unread pipeline after every pause would cost more than running it.
+    if !c.paused || c.parser.start > c.inbox.len() / 2 {
+        let gone = c.parser.compact()
+        c.inbox.consume(gone)
+    }
     if c.inbox.is_empty() && c.inbox.cap() > MAX_OUTPUT {
         c.inbox = std.bytes.Bytes.new()
     }
+}
+
+/// Paused clients may still buffer as much input as one request may take.
+priv fn wants_read(c: Conn) -> bool {
+    !c.closing && !c.eof && (!c.paused || c.inbox.len() < pulse.resp.MAX_REQUEST)
 }
 
 priv fn unsent(c: Conn) -> u64 {
@@ -422,7 +442,7 @@ priv fn queue_send(mut send_list: Vec<i32>, mut c: Conn) {
 
 priv fn sync_interest(mut poll: std.sys.Poller, mut c: Conn) -> bool needs { std.sys.Poll } {
     let want_write = c.write_wanted && unsent(c) > 0
-    let want_read = !c.paused && !c.closing
+    let want_read = wants_read(c)
     let want: Mode = if want_write {
         if want_read { .WriteBoth } else { .WriteOnly }
     } else {
@@ -452,7 +472,14 @@ priv fn flush(mut c: Conn) -> Flush needs { std.sys.Net } {
     while c.out_at < c.outbox.len() {
         match send_some(c.fd, c.outbox, c.out_at) {
             .Moved(n) => c.out_at += n,
-            .Blocked => return .Blocked,
+            .Blocked => {
+                // Give back the sent part once it outweighs the rest, so it can't pile up.
+                if c.out_at > unsent(c) {
+                    c.outbox.consume(c.out_at)
+                    c.out_at = 0
+                }
+                return .Blocked
+            },
             .Failed => return .Failed,
         }
     }

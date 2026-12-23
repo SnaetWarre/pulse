@@ -7,7 +7,7 @@ PULSE_BIN="$ROOT/pulse"
 
 for cmd in redis-server redis-benchmark python3 taskset; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "bench.sh: missing $cmd on PATH (source ~/.local/opt/pulse-tools/env.sh)" >&2
+    echo "bench.sh: missing $cmd on PATH (redis-server and redis-tools packages, or brew install redis)" >&2
     exit 1
   fi
 done

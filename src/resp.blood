@@ -249,7 +249,7 @@ pub fn Parser.arg(p: Parser, buf: [u8], i: u64) -> [u8] from { buf } {
 /// Drops the ready request and moves to the byte after it.
 pub fn Parser.finish(mut p: Parser) {
     p.start = p.pos
-    p.args.clear()
+    if p.args.cap() > 1024 { p.args = [] } else { p.args.clear() }
 }
 
 /// Rebases the offsets to 0 and returns how many bytes the caller must now drop from the front of

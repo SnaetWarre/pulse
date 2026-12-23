@@ -5,7 +5,7 @@ namespace pulse.cmd
 @derive(Copy, Eq)
 pub enum Action {
     Continue
-    /// Send what is in `out`, then close the connection (QUIT).
+    /// Send what is in `out`, then close the connection (QUIT, or an HTTP request).
     Close
 }
 
@@ -382,6 +382,8 @@ priv fn dispatch(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8], now: i64,
     }
 
     if replay { return .None }
+    // An HTTP request, perhaps from a web page aimed at localhost. Its body could hold commands.
+    if name_is(name, "POST") || name_is(name, "Host:") { return .Some(.Close) }
     reply_unknown(mut out, p, buf)
     .Some(.Continue)
 }
@@ -557,13 +559,9 @@ priv fn cmd_expire(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8], now: i6
         reply_not_integer(mut out)
         return true
     }
-    let expire_ms: i64 = 0
-    if secs > 0 {
-        let .Some(at) = expire_secs(secs, now) else {
-            reply_expire_expire(mut out)
-            return true
-        }
-        expire_ms = at
+    let .Some(expire_ms) = expire_secs(secs, now) else {
+        reply_expire_expire(mut out)
+        return true
     }
     let k = p.arg(buf, 1)
     let .Some(old) = db.expiry(k, now) else {
@@ -903,7 +901,7 @@ priv fn cmd_pexpireat_replay(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8
     true
 }
 
-/// Runs the ready request in `p` for a client and appends exactly one reply to `out`.
+/// Runs the ready request in `p` for a client and appends its reply to `out`.
 ///
 /// When `db.journaling`, a command that changed something also appends itself to `db.journal`, with
 /// times made absolute: `SET k v PXAT ms` for EX and PX, `PEXPIREAT k ms` for EXPIRE, and `DEL k`
