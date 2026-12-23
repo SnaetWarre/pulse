@@ -91,7 +91,7 @@ Not measured yet. This section will hold `redis-benchmark` results for Pulse and
 - There is no memory limit or eviction. Pulse keeps accepting keys until the machine runs out of memory.
 - If writing the append-only file fails, for example because the disk is full, Pulse stops.
 - Pulse serves up to 10,000 clients at once, and fewer if your open file limit (`ulimit -n`) is lower.
-- A client that sends commands without reading the replies can queue 64 MiB of commands. After that, Pulse stops reading from it until it catches up.
+- A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
 - Inline requests, the kind you type into `nc`, can't contain quotes.

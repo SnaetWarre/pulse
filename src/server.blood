@@ -9,6 +9,8 @@ priv const MAX_CLIENTS: u64 = 10_000
 /// Unsent output that pauses a client's pipeline.
 priv const MAX_OUTPUT: u64 = 1_048_576
 priv const RECV_MAX: u64 = 65_536
+/// Input bytes one client may run before the others get a turn.
+priv const MAX_RUN: u64 = 262_144
 priv const SWEEP_NS: u64 = 100_000_000
 priv const SYNC_NS: u64 = 1_000_000_000
 
@@ -313,9 +315,6 @@ priv fn handle_client(
             }
         }
         if !writable {
-            if hangup {
-                return false
-            }
             return sync_interest(mut poll, mut c)
         }
         match flush(mut c) {
@@ -370,7 +369,14 @@ priv fn handle_client(
                 }
                 return sync_interest(mut poll, mut c)
             },
-            .Closed => return false,
+            .Closed => {
+                if unsent(c) == 0 {
+                    return false
+                }
+                c.closing = true
+                queue_send(mut send_list, mut c)
+                return sync_interest(mut poll, mut c)
+            },
         }
     }
     if writable {
@@ -388,6 +394,7 @@ priv fn handle_client(
 }
 
 priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
+    let from = c.parser.start
     while !c.closing {
         match c.parser.next(c.inbox.view_of()) {
             .Need => break,
@@ -398,7 +405,9 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
                     c.closing = true
                     break
                 }
-                if c.outbox.len() - c.out_at > MAX_OUTPUT {
+                // The second test lets other clients in between the parts of a long pipeline.
+                if unsent(c) > MAX_OUTPUT
+                    || (c.parser.start - from > MAX_RUN && c.parser.start < c.inbox.len()) {
                     c.paused = true
                     c.write_wanted = true
                     break
@@ -419,8 +428,10 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64) {
         let gone = c.parser.compact()
         c.inbox.consume(gone)
     }
-    if c.inbox.is_empty() && c.inbox.cap() > MAX_OUTPUT {
-        c.inbox = std.bytes.Bytes.new()
+    if c.inbox.cap() > MAX_OUTPUT && c.inbox.len() < RECV_MAX {
+        let rest = std.bytes.Bytes.with_capacity(c.inbox.len())
+        rest.push_bytes(c.inbox.view_of())
+        c.inbox = move rest
     }
 }
 

@@ -103,8 +103,20 @@ pub fn Aof.open(path: str, mut db: pulse.db.Db) -> (Aof, u64) needs { std.sys.Fs
     } catch {
         e => fail named(e, path)
     }
-    // Without this, a power cut could lose the name of a file just created.
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(std.path.OsPath.from_str(path).parent() ?? b""))?
+    let size: u64 = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        e => fail named(e, path)
+    }
+    if size == 0 {
+        // Without this, a power cut could lose the name of a file just created. Syncing a directory
+        // needs read permission on it, which appending to the file doesn't.
+        try {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(std.path.OsPath.from_str(path).parent() ?? b""))?
+        } catch {
+            e => if e.kind is .Denied {} else { fail named(e, path) }
+        }
+    }
     let dropped: u64 = replay(fd, path, mut db)?
     let end: u64 = try {
         std.sys.Fs.size(fd)?

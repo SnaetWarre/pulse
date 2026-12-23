@@ -1891,7 +1891,7 @@ def protocol_pipeline_before_reading(ctx):
         ctx.check("replies", left == 0, f"{left} bytes missing")
 
 
-@test("memory_slow_reader", checks=("rss_bounded",), pulse_only=True)
+@test("memory_slow_reader", checks=("enough_replies", "rss_bounded"), pulse_only=True)
 def memory_slow_reader(ctx):
     """Replies already sent must not pile up behind a backlog that never drains."""
     srv = ctx.start_target()
@@ -1909,13 +1909,73 @@ def memory_slow_reader(ctx):
         got = asked = 0
         end = time.monotonic() + 4
         while time.monotonic() < end:
-            got += len(s.recv(size))
+            chunk = s.recv(size)
+            if not chunk:
+                raise AssertionError("the server closed the connection")
+            got += len(chunk)
             due = got // size - asked
             if due > 0:
                 s.sendall(get * due)
                 asked += due
         grown = read_rss_bytes(srv.proc.pid) - base
+    ctx.check("enough_replies", asked > 10_000, f"only {asked}")
     ctx.check("rss_bounded", grown < 16 << 20, f"grew {grown} bytes after {asked} replies")
+
+
+@test("protocol_half_close", checks=("replies", "all_ran"), pulse_only=True)
+def protocol_half_close(ctx):
+    """A client may stop sending and still read. Every reply must arrive."""
+    srv = ctx.start_target()
+    value = b"x" * 10_000
+    want = reply_bulk(value)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SET", "k", value), b"+OK\r\n")
+    # 250 replies leave under 1 MiB unsent. 880 make the server pause the client.
+    for gets in (200, 250, 880):
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.settimeout(10.0)
+            s.connect((srv.host, srv.port))
+            for _ in range(gets):
+                s.sendall(resp("GET", "k"))
+            s.sendall(resp("INCR", f"n{gets}"))
+            time.sleep(0.1)
+            s.shutdown(socket.SHUT_WR)
+            got = bytearray()
+            while chunk := s.recv(1 << 16):
+                got += chunk
+        ctx.check("replies", bytes(got) == want * gets + b":1\r\n", f"{gets} GETs: got {len(got)} bytes")
+        with ctx.conn(srv) as c:
+            raw, _ = c.command("GET", f"n{gets}")
+        ctx.check("all_ran", raw == reply_bulk(b"1"), f"got {raw!r}")
+
+
+@test("memory_partial_request_after_pipeline", checks=("rss_bounded",), pulse_only=True)
+def memory_partial_request_after_pipeline(ctx):
+    """The start of an unfinished request must not keep a large input buffer alive."""
+    srv = ctx.start_target()
+    n = 1_600_000
+    payload = resp("EXISTS", "q") * n + b"*1\r\n"
+    socks = []
+    base = read_rss_bytes(srv.proc.pid)
+    try:
+        for _ in range(4):
+            s = socket.create_connection((srv.host, srv.port), timeout=10.0)
+            socks.append(s)
+            s.sendall(payload)
+            left = 4 * n
+            while left:
+                chunk = s.recv(min(left, 1 << 20))
+                if not chunk:
+                    raise AssertionError("the server closed the connection")
+                left -= len(chunk)
+        with ctx.conn(srv) as c:
+            c.command("PING")
+        grown = read_rss_bytes(srv.proc.pid) - base
+    finally:
+        for s in socks:
+            s.close()
+    ctx.check("rss_bounded", grown < 32 << 20, f"grew {grown} bytes")
 
 
 @test("memory_many_arguments", checks=("rss_bounded",), pulse_only=True)
@@ -2477,6 +2537,19 @@ def aof_corrupt_middle(ctx):
     ctx.check("file_unchanged", after == corrupted, f"{len(after)} bytes vs {len(corrupted)}")
 
 
+@test("aof_unreadable_directory", checks=("starts",), pulse_only=True)
+def aof_unreadable_directory(ctx):
+    """Appending needs no permission to list the directory."""
+    d = os.path.join(ctx.tmpdir, "noread")
+    os.mkdir(d)
+    os.chmod(d, 0o300)
+    try:
+        srv = ctx.start_pulse(aof=os.path.join(d, "a.aof"))
+        ctx.check("starts", ping_ok(srv.host, srv.port))
+    finally:
+        os.chmod(d, 0o700)
+
+
 @test(
     "aof_second_server_fails",
     checks=("second_fails", "first_alive", "lock_released"),
@@ -2778,6 +2851,10 @@ def main():
     names = [t.name for t in TESTS]
     if len(names) != len(set(names)):
         print("integration.py: duplicate test names", file=sys.stderr)
+        sys.exit(2)
+
+    if ns.only and not any(ns.only in n for n in names):
+        print(f"integration.py: no test name contains {ns.only!r}", file=sys.stderr)
         sys.exit(2)
 
     passed = failed = skipped = 0
