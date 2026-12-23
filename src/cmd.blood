@@ -136,6 +136,10 @@ priv fn reply_unknown(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8])
 }
 
 priv fn journal_raw(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) {
+    if buf[p.start] == 42u8 {
+        db.journal.push_bytes(buf[p.start..p.pos])
+        return
+    }
     let n = p.argc()
     pulse.resp.array(mut db.journal, n)
     let i: u64 = 0
