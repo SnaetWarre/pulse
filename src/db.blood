@@ -49,46 +49,270 @@ pub fn Db.new(key: std.crypto.SipKey) -> Db {
 pub fn Db.len(db: Db) -> u64 { db.map.len() }
 
 /// Removes every key and frees the memory.
-pub fn Db.flush(mut db: Db) {}
+pub fn Db.flush(mut db: Db) {
+    db.map = std.SecureMap.with_key(db.key)
+    db.volatile = 0
+    db.cursor = 0
+}
+
+/// Appends `DEL k` to the journal when journaling is on.
+priv fn journal_del(mut db: Db, k: [u8]) {
+    if !db.journaling { return }
+    db.journal.push_str("*2\r\n$3\r\nDEL\r\n$")
+    db.journal.push_u64(k.len())
+    db.journal.push_str("\r\n")
+    db.journal.push_bytes(k)
+    db.journal.push_str("\r\n")
+}
+
+/// Removes entry `i` and keeps `volatile` right.
+priv fn remove_at(mut db: Db, i: u64) {
+    let had = db.map.values_view()[i].expire_ms != 0
+    let key = db.map.keys_view()[i].clone()
+    let _ = db.map.remove(key)
+    if had { db.volatile -= 1 }
+}
 
 /// The map index of `k`. An expired key is removed first, and journaled as `DEL k`.
 /// Any other change to the keyspace may move the index.
-pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> { .None }
+pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> {
+    let .Some(i) = db.map.index_of_slice_opt(k) else { return .None }
+    let exp = db.map.values_view()[i].expire_ms
+    if exp != 0 && now != 0 && exp <= now {
+        journal_del(mut db, k)
+        remove_at(mut db, i)
+        return .None
+    }
+    .Some(i)
+}
 
-pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool { false }
+pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool {
+    let .Some(i) = Db.find(mut db, k, now) else { return false }
+    let had = db.map.values_view()[i].expire_ms != 0
+    let key = db.map.keys_view()[i].clone()
+    let _ = db.map.remove(key)
+    if had { db.volatile -= 1 }
+    true
+}
 
 /// Sets `k` to the string `v` whatever it held, expiring at `expire_ms` (0 for never).
-pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {}
+pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
+    let .Some(i) = db.map.index_of_slice_opt(k) else {
+        db.map.insert(k.to_vec(), Entry { kind: .Str, expire_ms, text: v.to_vec() })
+        if expire_ms != 0 { db.volatile += 1 }
+        return
+    }
+    let old_exp = db.map.values_view()[i].expire_ms
+    if old_exp != 0 && expire_ms == 0 { db.volatile -= 1 } else if old_exp == 0 && expire_ms != 0 { db.volatile += 1 }
+    let es = db.map.values_view_mut()
+    if es[i].kind == .Str {
+        es[i].expire_ms = expire_ms
+        let cap = es[i].text.cap()
+        if cap > 64 && cap / 4 > v.len() {
+            let fresh: Vec<u8> = Vec.with_capacity(v.len())
+            fresh.push_bytes(v)
+            let _ = std.mem.take(mut es[i].text)
+            es[i].text = move fresh
+        } else {
+            es[i].text.clear()
+            es[i].text.push_bytes(v)
+        }
+    } else {
+        es[i] = Entry { kind: .Str, expire_ms, text: v.to_vec() }
+    }
+}
 
-pub fn Db.get(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } { .None }
+pub fn Db.get(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let es = db.map.values_view()
+    if es[i].kind != .Str { fail WrongType {} }
+    .Some(es[i].text.view_of())
+}
+
+priv fn parse_strict_i64(s: [u8]) -> Option<i64> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let neg = s[0] == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= n { return .None }
+    let first = s[start]
+    if first < '0' || first > '9' { return .None }
+    if first == '0' && n - start > 1 { return .None }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    let acc: u64 = 0
+    for i in start..n {
+        let c = s[i]
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (limit - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    if neg {
+        if acc == 0 { return .None }
+        if acc == 9_223_372_036_854_775_808 { return .Some(std.i64.MIN) }
+        .Some(-(acc.to_i64()))
+    } else {
+        .Some(acc.to_i64())
+    }
+}
 
 /// Adds `delta` to the integer at `k` (0 when missing), keeping its expiry.
-pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongType, NotInteger, WouldOverflow } { 0 }
+pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongType, NotInteger, WouldOverflow } {
+    let idx = Db.find(mut db, k, now)
+    if idx is .None {
+        let text: Vec<u8> = []
+        text.push_i64(delta)
+        db.map.insert(k.to_vec(), Entry { kind: .Str, text: move text })
+        return delta
+    }
+    let i = idx ?? 0
+    let old = {
+        let es = db.map.values_view()
+        if es[i].kind != .Str { fail WrongType {} }
+        let .Some(n) = parse_strict_i64(es[i].text.view_of()) else { fail NotInteger {} }
+        n
+    }
+    let sum: i64 = try { old.checked_add(delta)? } catch { std.Overflow { .. } => fail WouldOverflow {} }
+    let es = db.map.values_view_mut()
+    es[i].text.clear()
+    es[i].text.push_i64(sum)
+    sum
+}
 
 /// When `k` expires: `.None` if there is no such key, `.Some(0)` if it never does.
-pub fn Db.expiry(mut db: Db, k: [u8], now: i64) -> Option<i64> { .None }
+pub fn Db.expiry(mut db: Db, k: [u8], now: i64) -> Option<i64> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    .Some(db.map.values_view()[i].expire_ms)
+}
 
 /// Sets when `k` expires, 0 for never. Returns whether the key exists.
-pub fn Db.set_expiry(mut db: Db, k: [u8], expire_ms: i64, now: i64) -> bool { false }
+pub fn Db.set_expiry(mut db: Db, k: [u8], expire_ms: i64, now: i64) -> bool {
+    let .Some(i) = Db.find(mut db, k, now) else { return false }
+    let old_exp = db.map.values_view()[i].expire_ms
+    if old_exp != 0 && expire_ms == 0 { db.volatile -= 1 } else if old_exp == 0 && expire_ms != 0 { db.volatile += 1 }
+    let es = db.map.values_view_mut()
+    es[i].expire_ms = expire_ms
+    true
+}
 
 /// Adds `item` at the head (`front`) or tail, creating the list, and returns the new length.
-pub fn Db.push(mut db: Db, k: [u8], item: [u8], front: bool, now: i64) -> u64 fails { WrongType } { 0 }
+pub fn Db.push(mut db: Db, k: [u8], item: [u8], front: bool, now: i64) -> u64 fails { WrongType } {
+    let idx = Db.find(mut db, k, now)
+    if idx is .None {
+        let dq: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+        if front { dq.push_front(item.to_vec()) } else { dq.push_back(item.to_vec()) }
+        db.map.insert(k.to_vec(), Entry { kind: .List, list: [dq] })
+        return 1
+    }
+    let i = idx ?? 0
+    let es = db.map.values_view_mut()
+    if es[i].kind != .List { fail WrongType {} }
+    if front { es[i].list[0].push_front(item.to_vec()) } else { es[i].list[0].push_back(item.to_vec()) }
+    es[i].list[0].len()
+}
 
 /// Takes the item at the head (`front`) or tail. The key goes when its list empties.
-pub fn Db.pop(mut db: Db, k: [u8], front: bool, now: i64) -> Option<Vec<u8>> fails { WrongType } { .None }
+pub fn Db.pop(mut db: Db, k: [u8], front: bool, now: i64) -> Option<Vec<u8>> fails { WrongType } {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let empty = false
+    let out: Option<Vec<u8>> = {
+        let es = db.map.values_view_mut()
+        if es[i].kind != .List { fail WrongType {} }
+        let item = if front { es[i].list[0].pop_front() } else { es[i].list[0].pop_back() }
+        empty = es[i].list[0].len() == 0
+        item
+    }
+    if empty { remove_at(mut db, i) }
+    out
+}
 
-pub fn Db.list(mut db: Db, k: [u8], now: i64) -> Option<view std.VecDeque<Vec<u8>>> from { db } fails { WrongType } { .None }
+pub fn Db.list(mut db: Db, k: [u8], now: i64) -> Option<view std.VecDeque<Vec<u8>>> from { db } fails { WrongType } {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let es = db.map.values_view()
+    if es[i].kind != .List { fail WrongType {} }
+    .Some(es[i].list[0])
+}
 
 /// Sets `field`, creating the hash, and returns whether the field is new.
-pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fails { WrongType } { false }
+pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fails { WrongType } {
+    let idx = Db.find(mut db, k, now)
+    if idx is .None {
+        let h: std.SecureMap<Vec<u8>, Vec<u8>> = std.SecureMap.with_key(db.key)
+        h.insert(field.to_vec(), v.to_vec())
+        db.map.insert(k.to_vec(), Entry { kind: .Hash, hash: [h] })
+        return true
+    }
+    let i = idx ?? 0
+    let es = db.map.values_view_mut()
+    if es[i].kind != .Hash { fail WrongType {} }
+    if es[i].hash[0].index_of_slice_opt(field) is .Some(j) {
+        let hv = es[i].hash[0].values_view_mut()
+        hv[j] = v.to_vec()
+        return false
+    }
+    es[i].hash[0].insert(field.to_vec(), v.to_vec())
+    true
+}
 
-pub fn Db.hget(mut db: Db, k: [u8], field: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } { .None }
+pub fn Db.hget(mut db: Db, k: [u8], field: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let es = db.map.values_view()
+    if es[i].kind != .Hash { fail WrongType {} }
+    let .Some(j) = es[i].hash[0].index_of_slice_opt(field) else { return .None }
+    let hv = es[i].hash[0].values_view()
+    .Some(hv[j].view_of())
+}
 
 /// Removes `field` and returns whether it was there. The key goes when its hash empties.
-pub fn Db.hdel(mut db: Db, k: [u8], field: [u8], now: i64) -> bool fails { WrongType } { false }
+pub fn Db.hdel(mut db: Db, k: [u8], field: [u8], now: i64) -> bool fails { WrongType } {
+    let .Some(i) = Db.find(mut db, k, now) else { return false }
+    let empty = false
+    let removed = {
+        let es = db.map.values_view_mut()
+        if es[i].kind != .Hash { fail WrongType {} }
+        let r = es[i].hash[0].remove(field.to_vec())
+        empty = es[i].hash[0].len() == 0
+        r
+    }
+    if removed is .None { return false }
+    if empty { remove_at(mut db, i) }
+    true
+}
 
-pub fn Db.hash(mut db: Db, k: [u8], now: i64) -> Option<view std.SecureMap<Vec<u8>, Vec<u8>>> from { db } fails { WrongType } { .None }
+pub fn Db.hash(mut db: Db, k: [u8], now: i64) -> Option<view std.SecureMap<Vec<u8>, Vec<u8>>> from { db } fails { WrongType } {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let es = db.map.values_view()
+    if es[i].kind != .Hash { fail WrongType {} }
+    .Some(es[i].hash[0])
+}
 
 /// Looks at up to `budget` entries from `cursor` on, wrapping round, and removes and journals the
 /// expired ones. Returns how many it removed.
-pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 { 0 }
+pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
+    if db.volatile == 0 || now == 0 || budget == 0 { return 0 }
+    let n = db.map.len()
+    if n == 0 { return 0 }
+    let limit = if budget < n { budget } else { n }
+    let i = if db.cursor < n { db.cursor } else { 0 }
+    let looked: u64 = 0
+    let removed: u64 = 0
+    while looked < limit {
+        let len = db.map.len()
+        if len == 0 { i = 0; break }
+        if i >= len { i = 0 }
+        looked += 1
+        let exp = db.map.values_view()[i].expire_ms
+        if exp != 0 && exp <= now {
+            let key = db.map.keys_view()[i].clone()
+            journal_del(mut db, key)
+            let _ = db.map.remove(key)
+            db.volatile -= 1
+            removed += 1
+        } else {
+            i += 1
+        }
+    }
+    let len = db.map.len()
+    db.cursor = if i < len { i } else { 0 }
+    removed
+}
