@@ -7,6 +7,7 @@ What we learned building Pulse. Read this before writing code here. Don't guess 
 - Blood 0.0.20 (`blood --version` prints `#46d1449e`), pinned by `toolchain` in `package.blood`.
 - Blood needs Clang 16+ (`$BLOOD_CC` or `clang` on `PATH`) and an x86-64-v3 CPU. We used Clang 18.1.3 on Ubuntu 24.04.
 - Look things up offline: `blood guide list`, `blood guide std`, `blood show std.sys.Net` (definition and docs), `blood map --sig 'std.VecDeque*'` (signatures by name).
+- Run one `blood` command at a time per checkout. A second one cancels the first (`superseded`), so use separate clones to run them in parallel.
 - After an edit: `blood test`. Before a commit: `blood check && blood lint && blood test && blood build pulse.main -o pulse`.
 
 ## Networking and concurrency work
@@ -39,6 +40,8 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - `Bytes` can't shrink. Replace it with `Bytes.new()` to give the memory back.
 - Close an fd on failure but keep it on success: `errdefer std.sys.Fs.close_quiet(move fd)`. A linear value in a test needs `defer Aof.close(move a)`.
 - Tests on real files: `provide { std.sys.SystemFs, std.sys.SystemEnv } { .. }` with `std.r#test.TempDir`.
+- A linear local, `Option<linear T>` included, can't be reassigned with `=`. Use `std.mem.replace(mut x, new)` and consume what it returns. Write its `defer close(move x)` right after creating it, before any `?`.
+- A `catch` arm that returns an `Option` needs the type spelled out: `let x: Option<T> = try { .. } catch { .. => .None }`.
 - Tests sit in a sibling `foo_tests.blood` with the same `namespace`: `test "title" { assert x == y }`.
 
 ## Compiler limits and workarounds

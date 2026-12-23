@@ -1,0 +1,33 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood and Redis
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.20
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -qy clang redis-server redis-tools
+          sudo systemctl stop redis-server
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood test --release
+      - run: blood build pulse.main -o pulse
+      - run: python3 tests/integration.py --pulse ./pulse
