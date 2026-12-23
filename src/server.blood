@@ -58,6 +58,10 @@ priv fn conn_new(fd: i32) -> Conn {
     }
 }
 
+priv fn conn_dead() -> Conn {
+    Conn { fd: -1, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), parser: pulse.resp.Parser.new() }
+}
+
 @derive(Copy)
 priv enum Accept {
     Client(i32),
@@ -127,7 +131,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     std.sys.Net.set_nonblocking(listener, true)?
     let port = std.sys.Net.local_port(listener)?
 
-    let conns: Vec<Option<Conn>> = Vec.with_capacity(64)
+    let conns: Vec<Conn> = Vec.with_capacity(64)
     defer close_conns(mut conns)
     let client_count: u64 = 0
     let lim = Limits {}
@@ -199,9 +203,9 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                                 }
                                 if ok {
                                     while conns.len() <= fd.to_u64() {
-                                        conns.push(.None)
+                                        conns.push(conn_dead())
                                     }
-                                    conns[fd.to_u64()] = .Some(conn_new(fd))
+                                    conns[fd.to_u64()] = conn_new(fd)
                                     client_count += 1
                                 } else {
                                     close_raw(fd)
@@ -216,17 +220,14 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 }
                 let fd = ev.token.raw.to_i32()
                 let idx = ev.token.raw
-                if idx >= conns.len() || closed_batch_has(closed_batch, fd) {
+                if idx >= conns.len() || conns[idx].fd < 0 || closed_batch_has(closed_batch, fd) {
                     continue
                 }
-                let held = std.mem.take(mut conns[idx])
-                let .Some(c) = move held else { continue }
-                let keep = handle_client(mut poll, mut c, mut db, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list, lim)
-                if keep {
-                    conns[idx] = .Some(move c)
-                } else {
+                let keep = handle_client(mut poll, mut conns[idx], mut db, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list, lim)
+                if !keep {
                     close_registered(mut poll, fd)
                     closed_batch.push(fd)
+                    conns[idx] = conn_dead()
                     client_count -= 1
                 }
             }
@@ -249,18 +250,14 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
             if idx >= conns.len() {
                 continue
             }
-            let held = std.mem.take(mut conns[idx])
-            let .Some(c) = move held else { continue }
-            if !c.queued {
-                conns[idx] = .Some(move c)
+            if conns[idx].fd < 0 || !conns[idx].queued {
                 continue
             }
-            let ok = send_replies(mut poll, mut c, lim)
-            if ok {
-                conns[idx] = .Some(move c)
-            } else {
+            let ok = send_replies(mut poll, mut conns[idx], lim)
+            if !ok {
                 close_registered(mut poll, fd)
                 closed_batch.push(fd)
+                conns[idx] = conn_dead()
                 client_count -= 1
             }
         }
@@ -563,22 +560,19 @@ priv fn closed_batch_has(list: Vec<i32>, fd: i32) -> bool {
     false
 }
 
-priv fn close_conns(mut conns: Vec<Option<Conn>>) needs { std.sys.Net } {
+priv fn close_conns(mut conns: Vec<Conn>) needs { std.sys.Net } {
     for i in 0..conns.len() {
-        let held = std.mem.take(mut conns[i])
-        let .Some(c) = move held else { continue }
-        close_raw(c.fd)
+        if conns[i].fd >= 0 {
+            close_raw(conns[i].fd)
+        }
     }
 }
 
-priv fn flush_pending_once(mut conns: Vec<Option<Conn>>, lim: Limits) needs { std.sys.Net } {
+priv fn flush_pending_once(mut conns: Vec<Conn>, lim: Limits) needs { std.sys.Net } {
     for i in 0..conns.len() {
-        let held = std.mem.take(mut conns[i])
-        let .Some(c) = move held else { continue }
-        if c.outbox.len() > c.out_at {
-            let _ = flush(mut c, lim)
+        if conns[i].fd >= 0 && conns[i].outbox.len() > conns[i].out_at {
+            let _ = flush(mut conns[i], lim)
         }
-        conns[i] = .Some(move c)
     }
 }
 
