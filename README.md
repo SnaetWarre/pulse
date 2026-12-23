@@ -12,7 +12,7 @@
 
 > [!WARNING]
 > **Pulse v0.1 is still being built, on a language that is itself early pre-alpha.**
-> This page describes the v0.1 design. The parser and the storage engine are in; the server, commands and append-only file are not merged yet. **Do not keep data in it that you can't lose.**
+> This page describes the v0.1 design. The parser, storage engine and commands are in; the server and append-only file are not merged yet. **Do not keep data in it that you can't lose.**
 
 Pulse is a small in-memory data store that speaks the Redis protocol. It is written in [Blood](https://blood-lang.org), a new systems language from Anomaly.
 

@@ -33,6 +33,8 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - `b"".to_vec()` is refused (`type_mismatch`, no element type). Write `let v: Vec<u8> = []`.
 - Put `@derive(Copy)` on small private enums and structs, or lint reports `unmarked_copy`.
 - A test helper that uses `assert` needs `needs { std.test.Asserts }`. `test "name" (seed: u64)` runs 8 seeds by default.
+- `try { f()? } catch { .. }` needs the `?` inside, or the compiler reports `unhandled_failure`. For a default, `a.checked_sub(b) ?? 0` is enough.
+- `for x in xs` borrows each element. To move one into an array literal, `.clone()` it.
 - Tests sit in a sibling `foo_tests.blood` with the same `namespace`: `test "title" { assert x == y }`.
 
 ## Compiler limits and workarounds
