@@ -136,6 +136,13 @@ priv enum Fast {
     Miss
 }
 
+/// Callers only pass offsets at or after `start`; wrapping skips a trap check the parser proved.
+@inline(always)
+@overflow(wrap)
+priv fn span_offset(from: u64, start: u64) -> u32 {
+    (from - start).to_u32()
+}
+
 /// One pass over a complete multibulk request with one-digit counts and up to two-digit lengths.
 /// Anything else, including a request split across reads, falls back to the general parser for
 /// the exact reply.
@@ -148,36 +155,39 @@ priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
     if c1 < 49u8 || c1 > 57u8 { return .Miss }
     if buf[start + 2u64] != 13u8 || buf[start + 3u64] != 10u8 { return .Miss }
     let argc: u64 = (c1 - 48u8).to_u64()
+    if n < 5u64 { return .Miss }
+    let header_limit: u64 = n - 5u64
+    let data_limit: u64 = n - 2u64
     let i: u64 = start + 4u64
-    let k: u64 = 0u64
-    while k < argc {
-        if n - i < 5u64 || buf[i] != 36u8 { return .Miss }
-        let d0 = buf[i + 1u64]
-        if d0 < 48u8 || d0 > 57u8 { return .Miss }
-        let d1 = buf[i + 2u64]
+    let remaining: u64 = argc
+    while remaining > 0u64 {
+        if i > header_limit || buf[i] != 36u8 { return .Miss }
+        let w: u32 = std.bytes.load_u32_le(buf, i + 1u64)
+        let d0: u32 = w & 0xFFu32
+        if d0 < 48u32 || d0 > 57u32 { return .Miss }
         let len: u64 = 0u64
         let data_start: u64 = 0u64
-        if d1 == 13u8 {
-            if buf[i + 3u64] != 10u8 { return .Miss }
-            len = (d0 - 48u8).to_u64()
+        if ((w >> 8u32) & 0xFFu32) == 13u32 {
+            if ((w >> 16u32) & 0xFFu32) != 10u32 { return .Miss }
+            len = (d0 - 48u32).to_u64()
             data_start = i + 4u64
         } else {
-            if d1 < 48u8 || d1 > 57u8 || d0 == 48u8 { return .Miss }
-            if buf[i + 3u64] != 13u8 || buf[i + 4u64] != 10u8 { return .Miss }
-            len = (d0 - 48u8).to_u64() * 10u64 + (d1 - 48u8).to_u64()
+            if (w >> 16u32) != 0x0A0Du32 || d0 == 48u32 { return .Miss }
+            let d1: u32 = (w >> 8u32) & 0xFFu32
+            if d1 < 48u32 || d1 > 57u32 { return .Miss }
+            len = (d0 - 48u32).to_u64() * 10u64 + (d1 - 48u32).to_u64()
             data_start = i + 5u64
         }
-        if n - data_start < len + 2u64 { return .Miss }
         let data_end: u64 = data_start + len
-        if buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 { return .Miss }
+        if data_end > data_limit || buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 { return .Miss }
         p.args.push(std.bytes.Span {
-            off: (data_start - p.start).to_u32(),
+            off: span_offset(data_start, start),
             len: len.to_u32(),
         })
         i = data_end + 2u64
-        k += 1u64
+        remaining -= 1u64
     }
-    if i - p.start > p.max { return .Miss }
+    if i - start > p.max { return .Miss }
     p.pos = i
     .Done
 }
