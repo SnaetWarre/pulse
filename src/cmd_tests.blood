@@ -1,0 +1,820 @@
+namespace pulse.cmd
+
+priv fn new_db() -> pulse.db.Db {
+    pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+}
+
+priv fn rq(args: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> (Vec<u8>, pulse.cmd.Action) needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let out = std.bytes.Bytes.new()
+    let act = pulse.cmd.exec(mut db, p, req, now, mut out)
+    p.finish()
+    (out.into_vec(), act)
+}
+
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let pair = feed(mut db, req, now)
+    let out = pair.0
+    out
+}
+
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
+    let got = run(mut db, req, now)
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+priv fn expect_bulk(mut db: pulse.db.Db, req: [u8], now: i64, data: [u8]) needs { std.test.Asserts } {
+    let want = std.bytes.Bytes.new()
+    want.push_str("$")
+    want.push_u64(data.len())
+    want.push_str("\r\n")
+    want.push_bytes(data)
+    want.push_str("\r\n")
+    expect(mut db, req, now, want.view_of())
+}
+
+priv fn replay_one(req: [u8]) -> bool needs { std.test.Asserts } {
+    let db = new_db()
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let ok = pulse.cmd.replay(mut db, p, req)
+    p.finish()
+    ok
+}
+
+priv fn replay_one_into(mut db: pulse.db.Db, req: [u8]) -> bool needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let ok = pulse.cmd.replay(mut db, p, req)
+    p.finish()
+    ok
+}
+
+priv fn replay_all(mut db: pulse.db.Db, data: [u8]) -> bool {
+    let p = pulse.resp.Parser.new()
+    let go: bool = true
+    while go {
+        let step = p.next(data)
+        match step {
+            .Ready => {
+                if !pulse.cmd.replay(mut db, p, data) { return false }
+                p.finish()
+            }
+            .Need => { go = false }
+            .Bad(_) => { return false }
+        }
+    }
+    true
+}
+
+test "ping echo quit" {
+    let db = new_db()
+    expect(mut db, rq(["PING"]), 1000, b"+PONG\r\n")
+    expect(mut db, rq(["piNg"]), 1000, b"+PONG\r\n")
+    expect(mut db, rq(["PING", "hello"]), 1000, b"$5\r\nhello\r\n")
+    expect(mut db, rq(["PING", ""]), 1000, b"$0\r\n\r\n")
+    expect(mut db, rq(["PING", "a", "b"]), 1000, b"-ERR wrong number of arguments for 'ping' command\r\n")
+    expect(mut db, rq(["ECHO", "hi"]), 1000, b"$2\r\nhi\r\n")
+    expect(mut db, rq(["EcHo"]), 1000, b"-ERR wrong number of arguments for 'echo' command\r\n")
+    expect(mut db, rq(["ECHO", "a", "b"]), 1000, b"-ERR wrong number of arguments for 'echo' command\r\n")
+    // Binary arguments, including CR/LF.
+    expect(mut db, b"*2\r\n$4\r\nPING\r\n$5\r\na\x00\r\nb\r\n", 1000, b"$5\r\na\x00\r\nb\r\n")
+    expect(mut db, b"*2\r\n$4\r\nECHO\r\n$5\r\na\x00\r\nb\r\n", 1000, b"$5\r\na\x00\r\nb\r\n")
+    let (out, act) = feed(mut db, rq(["QUIT"]), 1000)
+    assert std.bytes.eq(out.view_of(), b"+OK\r\n")
+    assert act == .Close
+    let (out2, act2) = feed(mut db, rq(["QUIT", "extra", "args"]), 1000)
+    assert std.bytes.eq(out2.view_of(), b"+OK\r\n")
+    assert act2 == .Close
+    let (_, act3) = feed(mut db, rq(["PING"]), 1000)
+    assert act3 == .Continue
+}
+
+test "unknown command formatting" {
+    let db = new_db()
+    expect(mut db, rq(["FOO"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: \r\n")
+    expect(mut db, rq(["FOO", "a", "b"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a' 'b' \r\n")
+    expect(mut db, rq(["PEXPIREAT", "a", "1000"]), 1000, b"-ERR unknown command 'PEXPIREAT', with args beginning with: 'a' '1000' \r\n")
+    // Command names are cut at 128 bytes.
+    let n128 = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 200 {
+        n128.push_byte('A')
+        i += 1
+    }
+    let req = std.bytes.Bytes.new()
+    req.push_str("*1\r\n$200\r\n")
+    req.push_bytes(n128.view_of())
+    req.push_str("\r\n")
+    let got = run(mut db, req.view_of(), 1000)
+    let want = std.bytes.Bytes.new()
+    want.push_str("-ERR unknown command '")
+    let j: u64 = 0
+    while j < 128 {
+        want.push_byte('A')
+        j += 1
+    }
+    want.push_str("', with args beginning with: \r\n")
+    assert std.bytes.eq(got.view_of(), want.view_of())
+    // Truncation counts bytes before CR/LF sanitizing.
+    let crlf_name = std.bytes.Bytes.new()
+    crlf_name.push_str("*1\r\n$202\r\n")
+    let a: u64 = 0
+    while a < 100 { crlf_name.push_byte('A'); a += 1 }
+    crlf_name.push_str("\r\n")
+    let b2: u64 = 0
+    while b2 < 100 { crlf_name.push_byte('B'); b2 += 1 }
+    crlf_name.push_str("\r\n")
+    let got_crlf = run(mut db, crlf_name.view_of(), 1000)
+    let want_crlf = std.bytes.Bytes.new()
+    want_crlf.push_str("-ERR unknown command '")
+    let c1: u64 = 0
+    while c1 < 100 { want_crlf.push_byte('A'); c1 += 1 }
+    want_crlf.push_str("  ")
+    let c2: u64 = 0
+    while c2 < 26 { want_crlf.push_byte('B'); c2 += 1 }
+    want_crlf.push_str("', with args beginning with: \r\n")
+    assert std.bytes.eq(got_crlf.view_of(), want_crlf.view_of())
+    // Arguments share a 128-byte budget with their quotes and spaces.
+    expect(mut db, rq(["FOO", "BBBB", "CCCC"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: 'BBBB' 'CCCC' \r\n")
+
+    let arg = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < 200 {
+        arg.push_byte('B')
+        k += 1
+    }
+    let req2 = std.bytes.Bytes.new()
+    req2.push_str("*2\r\n$3\r\nFOO\r\n$200\r\n")
+    req2.push_bytes(arg.view_of())
+    req2.push_str("\r\n")
+    let got2 = run(mut db, req2.view_of(), 1000)
+    let want2 = std.bytes.Bytes.new()
+    want2.push_str("-ERR unknown command 'FOO', with args beginning with: '")
+    let m: u64 = 0
+    while m < 128 {
+        want2.push_byte('B')
+        m += 1
+    }
+    want2.push_str("' \r\n")
+    assert std.bytes.eq(got2.view_of(), want2.view_of())
+    // CR and LF become spaces; NUL ends the C string; other bytes pass through.
+    expect(mut db, b"*1\r\n$4\r\nA\r\nB\r\n", 1000, b"-ERR unknown command 'A  B', with args beginning with: \r\n")
+    expect(mut db, b"*2\r\n$3\r\nFOO\r\n$4\r\na\r\nb\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a  b' \r\n")
+    expect(mut db, b"*2\r\n$3\r\nFOO\r\n$5\r\na\x00b\xffc\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a' \r\n")
+    expect(mut db, b"*2\r\n$3\r\nFOO\r\n$3\r\na\xffb\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a\xffb' \r\n")
+    expect(mut db, b"*1\r\n$0\r\n\r\n", 1000, b"-ERR unknown command '', with args beginning with: \r\n")
+}
+
+test "set get basics and options" {
+    let db = new_db()
+    expect(mut db, rq(["GET", "k"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["SET", "k", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["GET", "k"]), 1000, b"$1\r\nv\r\n")
+    expect(mut db, rq(["get", "k"]), 1000, b"$1\r\nv\r\n")
+    expect(mut db, rq(["SET", "k"]), 1000, b"-ERR wrong number of arguments for 'set' command\r\n")
+    expect(mut db, rq(["GET"]), 1000, b"-ERR wrong number of arguments for 'get' command\r\n")
+    expect(mut db, rq(["GET", "k", "x"]), 1000, b"-ERR wrong number of arguments for 'get' command\r\n")
+    // Binary empty and NUL values.
+    expect(mut db, rq(["SET", "", ""]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["GET", ""]), 1000, b"$0\r\n\r\n")
+    expect(mut db, rq(["SET", "b", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, b"*3\r\n$3\r\nSET\r\n$2\r\nk\x00\r\n$5\r\nv\x00\r\n\xff\r\n", 1000, b"+OK\r\n")
+    expect(mut db, b"*2\r\n$3\r\nGET\r\n$2\r\nk\x00\r\n", 1000, b"$5\r\nv\x00\r\n\xff\r\n")
+    // Wrong type on GET.
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["GET", "l"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    // SET overwrites any kind.
+    expect(mut db, rq(["SET", "l", "now"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["GET", "l"]), 1000, b"$3\r\nnow\r\n")
+}
+
+test "set option errors" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "k", "v", "EX"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PX"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "1", "PX", "2"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PX", "2", "EX", "1"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "NX", "XX"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "1", "BOGUS"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "+1"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "01"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "-0"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "9223372036854775808"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "0"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EX", "9223372036854775"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PX", "0"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PX", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PX", "9223372036854775807"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
+    // Options outside the supported set are syntax errors, even though Redis has them.
+    expect(mut db, rq(["SET", "k", "v", "KEEPTTL"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "GET"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EXAT", "123"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PXAT", "123"]), 1000, b"-ERR syntax error\r\n")
+    // Errors happen before the db is touched.
+    expect(mut db, rq(["SET", "keep", "old"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "keep", "new", "NX", "XX"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["GET", "keep"]), 1000, b"$3\r\nold\r\n")
+    expect(mut db, rq(["SET", "gone", "v", "NX", "EX", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
+    expect(mut db, rq(["EXISTS", "gone"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "keep", "v", "EX", "abc", "NX", "XX"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "keep", "new", "EX", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["GET", "keep"]), 1000, b"$3\r\nold\r\n")
+}
+
+test "set nx xx expiry" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "m", "v", "XX"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["SET", "m", "v", "NX"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["GET", "m"]), 1000, b"$1\r\nv\r\n")
+    expect(mut db, rq(["SET", "m", "v2", "NX"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["GET", "m"]), 1000, b"$1\r\nv\r\n")
+    expect(mut db, rq(["SET", "m", "v2", "XX"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["GET", "m"]), 1000, b"$2\r\nv2\r\n")
+    // Duplicate flags of the same kind and duplicate expiry options are accepted.
+    expect(mut db, rq(["SET", "d", "v", "NX", "NX"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "d", "v2", "XX", "XX"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "e", "v", "EX", "5", "EX", "10"]), 10000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "e"]), 10000, b":10\r\n")
+    expect(mut db, rq(["SET", "e", "v", "EX", "10", "EX", "5"]), 10000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "e"]), 10000, b":5\r\n")
+    expect(mut db, rq(["SET", "e2", "v", "EX", "5"]), 10000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "e2"]), 10000, b":5\r\n")
+    expect(mut db, rq(["SET", "e2", "v", "ex", "10"]), 10000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "e2"]), 10000, b":10\r\n")
+    // TTL rounds (ms_left + 500) / 1000.
+    expect(mut db, rq(["SET", "p", "v", "PX", "1500"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "p"]), 1000, b":2\r\n")
+    expect(mut db, rq(["TTL", "p"]), 1001, b":1\r\n")
+    expect(mut db, rq(["SET", "p2", "v", "PX", "499"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "p2"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "p3", "v", "PX", "500"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "p3"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SET", "x", "v", "NX", "PX", "5000"]), 2000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "x"]), 2000, b":5\r\n")
+    expect(mut db, rq(["SET", "x", "v2", "XX", "EX", "100"]), 2000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "x"]), 2000, b":100\r\n")
+    expect(mut db, rq(["SET", "dup", "v", "EX", "abc", "EX", "5"]), 2000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "dup"]), 2000, b":5\r\n")
+    expect(mut db, rq(["SET", "dup", "v", "EX", "5", "EX", "abc"]), 2000, b"-ERR value is not an integer or out of range\r\n")
+    // Very long digit strings must not trap.
+    let big = std.bytes.Bytes.new()
+    big.push_str("*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nEX\r\n$500\r\n")
+    let bi: u64 = 0
+    while bi < 500 { big.push_byte('9'); bi += 1 }
+    big.push_str("\r\n")
+    let got_big = run(mut db, big.view_of(), 2000)
+    assert std.bytes.eq(got_big.view_of(), b"-ERR value is not an integer or out of range\r\n")
+}
+
+test "incr decr" {
+    let db = new_db()
+    expect(mut db, rq(["INCR", "n"]), 1000, b":1\r\n")
+    expect(mut db, rq(["INCR", "n"]), 1000, b":2\r\n")
+    expect(mut db, rq(["decr", "n"]), 1000, b":1\r\n")
+    expect(mut db, rq(["INCR"]), 1000, b"-ERR wrong number of arguments for 'incr' command\r\n")
+    expect(mut db, rq(["DECR", "n", "x"]), 1000, b"-ERR wrong number of arguments for 'decr' command\r\n")
+    expect(mut db, rq(["SET", "s", "10"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["INCR", "s"]), 1000, b":11\r\n")
+    for bad in ["abc", "", " 1", "+1", "01", "-0", "-"] {
+        expect(mut db, rq(["SET", "bad", bad.clone()]), 1000, b"+OK\r\n")
+        expect(mut db, rq(["INCR", "bad"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+        expect_bulk(mut db, rq(["GET", "bad"]), 1000, bad)
+    }
+    expect(mut db, rq(["SET", "min", "-9223372036854775808"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["DECR", "min"]), 1000, b"-ERR increment or decrement would overflow\r\n")
+    expect(mut db, rq(["GET", "min"]), 1000, b"$20\r\n-9223372036854775808\r\n")
+    expect(mut db, rq(["SET", "max", "9223372036854775807"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["INCR", "max"]), 1000, b"-ERR increment or decrement would overflow\r\n")
+    expect(mut db, rq(["GET", "max"]), 1000, b"$19\r\n9223372036854775807\r\n")
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["INCR", "l"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["DECR", "l"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SET", "exp", "5", "PX", "1000"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["INCR", "exp"]), 1000, b":6\r\n")
+    expect(mut db, rq(["TTL", "exp"]), 1000, b":1\r\n")
+}
+
+test "del exists" {
+    let db = new_db()
+    expect(mut db, rq(["DEL"]), 1000, b"-ERR wrong number of arguments for 'del' command\r\n")
+    expect(mut db, rq(["EXISTS"]), 1000, b"-ERR wrong number of arguments for 'exists' command\r\n")
+    expect(mut db, rq(["DEL", "zz"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "b", "2"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["LPUSH", "l", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "a", "a", "b", "missing", "l"]), 1000, b":4\r\n")
+    expect(mut db, rq(["DEL", "a", "a", "zz", "l"]), 1000, b":2\r\n")
+    expect(mut db, rq(["DBSIZE"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "a", "b"]), 1000, b":1\r\n")
+}
+
+test "expire ttl persist" {
+    let db = new_db()
+    expect(mut db, rq(["TTL", "missing"]), 1000, b":-2\r\n")
+    expect(mut db, rq(["TTL"]), 1000, b"-ERR wrong number of arguments for 'ttl' command\r\n")
+    expect(mut db, rq(["PERSIST"]), 1000, b"-ERR wrong number of arguments for 'persist' command\r\n")
+    expect(mut db, rq(["SET", "k", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["PERSIST", "k"]), 1000, b":0\r\n")
+    expect(mut db, rq(["PERSIST", "missing"]), 1000, b":0\r\n")
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "l"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["PERSIST", "l"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXPIRE", "missing", "10"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXPIRE"]), 1000, b"-ERR wrong number of arguments for 'expire' command\r\n")
+    expect(mut db, rq(["EXPIRE", "k"]), 1000, b"-ERR wrong number of arguments for 'expire' command\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "10"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":10\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1500, b":10\r\n")
+    expect(mut db, rq(["PERSIST", "k"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["PERSIST", "k"]), 1000, b":0\r\n")
+    // Zero or negative seconds delete the key.
+    expect(mut db, rq(["EXPIRE", "k", "0"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "k"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "k", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "-5"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "k"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXPIRE", "missing", "0"]), 1000, b":0\r\n")
+    // Integer parsing and expire bounds.
+    expect(mut db, rq(["SET", "k", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "+5"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "05"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "-0"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "9223372036854775808"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "9223372036854775807"]), 1000, b"-ERR invalid expire time in 'expire' command\r\n")
+    expect(mut db, rq(["EXPIRE", "missing", "9223372036854775807"]), 1000, b"-ERR invalid expire time in 'expire' command\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":-1\r\n")
+    // Conditions.
+    expect(mut db, rq(["EXPIRE", "k", "50", "GT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "50", "NX"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "20", "NX"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "20", "XX"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":20\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "10", "GT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "30", "GT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":30\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "40", "LT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "10", "LT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":10\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "10", "XX", "GT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "20", "XX", "GT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "k"]), 1000, b":20\r\n")
+    expect(mut db, rq(["EXPIRE", "missing", "10", "XX"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "k2", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXPIRE", "k2", "10", "LT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "k2"]), 1000, b":10\r\n")
+    // Non-positive seconds still respect conditions.
+    expect(mut db, rq(["SET", "c1", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXPIRE", "c1", "0", "XX"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "c1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXPIRE", "c1", "0", "GT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "c1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXPIRE", "c1", "-5", "LT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "c1"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "c2", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXPIRE", "c2", "0", "NX"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "c2"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "c3", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXPIRE", "c3", "20"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXPIRE", "c3", "-5", "XX"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "c3"]), 1000, b":0\r\n")
+    // Option errors.
+    expect(mut db, rq(["SET", "k3", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "NX", "XX"]), 1000, b"-ERR NX and XX, GT or LT options at the same time are not compatible\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "NX", "GT"]), 1000, b"-ERR NX and XX, GT or LT options at the same time are not compatible\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "LT", "NX"]), 1000, b"-ERR NX and XX, GT or LT options at the same time are not compatible\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "GT", "LT"]), 1000, b"-ERR GT and LT options at the same time are not compatible\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "LT", "GT"]), 1000, b"-ERR GT and LT options at the same time are not compatible\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "XX", "GT", "LT"]), 1000, b"-ERR GT and LT options at the same time are not compatible\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "ZZ"]), 1000, b"-ERR Unsupported option ZZ\r\n")
+    expect(mut db, rq(["EXPIRE", "missing", "10", "ZZ"]), 1000, b"-ERR Unsupported option ZZ\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "abc", "ZZ"]), 1000, b"-ERR Unsupported option ZZ\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "abc", "NX", "XX"]), 1000, b"-ERR NX and XX, GT or LT options at the same time are not compatible\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "nx", "nx"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "zz"]), 1000, b"-ERR Unsupported option zz\r\n")
+    expect(mut db, b"*4\r\n$6\r\nEXPIRE\r\n$2\r\nk3\r\n$2\r\n10\r\n$3\r\nZ\x00Z\r\n", 1000, b"-ERR Unsupported option Z\r\n")
+    expect(mut db, b"*4\r\n$6\r\nEXPIRE\r\n$2\r\nk3\r\n$2\r\n10\r\n$4\r\nZ\r\nZ\r\n", 1000, b"-ERR Unsupported option Z  Z\r\n")
+    expect(mut db, rq(["EXPIRE", "k3", "10", "NX", "XX", "ZZ"]), 1000, b"-ERR Unsupported option ZZ\r\n")
+}
+
+test "dbsize flushdb" {
+    let db = new_db()
+    expect(mut db, rq(["DBSIZE"]), 1000, b":0\r\n")
+    expect(mut db, rq(["DBSIZE", "x"]), 1000, b"-ERR wrong number of arguments for 'dbsize' command\r\n")
+    expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "b", "2"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["DBSIZE"]), 1000, b":2\r\n")
+    expect(mut db, rq(["FLUSHDB", "bogus"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["FLUSHDB", "SYNC", "x"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["FLUSHDB", "ASYNC"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["DBSIZE"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["FLUSHDB", "sync"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["FLUSHDB"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["DBSIZE"]), 1000, b":0\r\n")
+}
+
+test "lists push range" {
+    let db = new_db()
+    expect(mut db, rq(["LPUSH"]), 1000, b"-ERR wrong number of arguments for 'lpush' command\r\n")
+    expect(mut db, rq(["LPUSH", "l"]), 1000, b"-ERR wrong number of arguments for 'lpush' command\r\n")
+    expect(mut db, rq(["RPUSH", "l"]), 1000, b"-ERR wrong number of arguments for 'rpush' command\r\n")
+    expect(mut db, rq(["LPUSH", "l", "a", "b", "c"]), 1000, b":3\r\n")
+    expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 1000, b"*3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n")
+    expect(mut db, rq(["RPUSH", "l", "d", "e"]), 1000, b":5\r\n")
+    expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 1000, b"*5\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n$1\r\nd\r\n$1\r\ne\r\n")
+    expect(mut db, rq(["LPUSH", "b", "x", ""]), 1000, b":2\r\n")
+    expect(mut db, rq(["LRANGE", "b", "0", "-1"]), 1000, b"*2\r\n$0\r\n\r\n$1\r\nx\r\n")
+    expect(mut db, rq(["SET", "s", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["LPUSH", "s", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["RPUSH", "s", "a", "b"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["LRANGE", "s", "0", "-1"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["LRANGE", "l"]), 1000, b"-ERR wrong number of arguments for 'lrange' command\r\n")
+    expect(mut db, rq(["LRANGE", "l", "0", "1", "2"]), 1000, b"-ERR wrong number of arguments for 'lrange' command\r\n")
+    expect(mut db, rq(["LRANGE", "missing", "0", "-1"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["LRANGE", "l", "1", "3"]), 1000, b"*3\r\n$1\r\nb\r\n$1\r\na\r\n$1\r\nd\r\n")
+    expect(mut db, rq(["LRANGE", "l", "-2", "-1"]), 1000, b"*2\r\n$1\r\nd\r\n$1\r\ne\r\n")
+    expect(mut db, rq(["LRANGE", "l", "-100", "100"]), 1000, b"*5\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n$1\r\nd\r\n$1\r\ne\r\n")
+    expect(mut db, rq(["LRANGE", "l", "5", "2"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["LRANGE", "l", "3", "100"]), 1000, b"*2\r\n$1\r\nd\r\n$1\r\ne\r\n")
+    expect(mut db, rq(["LRANGE", "l", "-9223372036854775808", "9223372036854775807"]), 1000, b"*5\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n$1\r\nd\r\n$1\r\ne\r\n")
+    expect(mut db, rq(["LRANGE", "l", "-9223372036854775808", "-9223372036854775808"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["LRANGE", "l", "9223372036854775807", "9223372036854775807"]), 1000, b"*0\r\n")
+    for bad in ["x", "+1", "01", "-0", "9223372036854775808"] {
+        expect(mut db, rq(["LRANGE", "l", bad.clone(), "1"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+        expect(mut db, rq(["LRANGE", "l", "1", bad.clone()]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    }
+    expect(mut db, rq(["LRANGE", "missing", "x", "y"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["LRANGE", "s", "x", "y"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    // Binary list item.
+    expect(mut db, b"*3\r\n$5\r\nLPUSH\r\n$1\r\nz\r\n$3\r\nx\x00y\r\n", 1000, b":1\r\n")
+    expect(mut db, b"*4\r\n$6\r\nLRANGE\r\n$1\r\nz\r\n$1\r\n0\r\n$2\r\n-1\r\n", 1000, b"*1\r\n$3\r\nx\x00y\r\n")
+}
+
+test "lists pop" {
+    let db = new_db()
+    expect(mut db, rq(["LPOP"]), 1000, b"-ERR wrong number of arguments for 'lpop' command\r\n")
+    expect(mut db, rq(["LPOP", "m", "1", "2"]), 1000, b"-ERR wrong number of arguments for 'lpop' command\r\n")
+    expect(mut db, rq(["RPOP"]), 1000, b"-ERR wrong number of arguments for 'rpop' command\r\n")
+    expect(mut db, rq(["LPOP", "m"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["RPOP", "m"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["LPOP", "m", "1"]), 1000, b"*-1\r\n")
+    expect(mut db, rq(["LPOP", "m", "0"]), 1000, b"*-1\r\n")
+    expect(mut db, rq(["LPOP", "m", "9223372036854775807"]), 1000, b"*-1\r\n")
+    for bad in ["abc", "-1", "+1", "01", "-0", " 1", "9223372036854775808"] {
+        expect(mut db, rq(["LPOP", "m", bad.clone()]), 1000, b"-ERR value is out of range, must be positive\r\n")
+    }
+    expect(mut db, rq(["RPUSH", "l", "a", "b", "c", "d", "e"]), 1000, b":5\r\n")
+    expect(mut db, rq(["LPOP", "l", "0"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["LPOP", "l", "2"]), 1000, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 1000, b"*3\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\ne\r\n")
+    expect(mut db, rq(["RPOP", "l"]), 1000, b"$1\r\ne\r\n")
+    expect(mut db, rq(["RPOP", "l", "5"]), 1000, b"*2\r\n$1\r\nd\r\n$1\r\nc\r\n")
+    expect(mut db, rq(["LPOP", "l"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["LPOP", "l", "2"]), 1000, b"*-1\r\n")
+    expect(mut db, rq(["DBSIZE"]), 1000, b":0\r\n")
+    expect(mut db, rq(["RPUSH", "h", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["LPOP", "h", "9223372036854775807"]), 1000, b"*1\r\n$1\r\na\r\n")
+    expect(mut db, rq(["RPUSH", "h", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["RPOP", "h", "9223372036854775807"]), 1000, b"*1\r\n$1\r\nx\r\n")
+    expect(mut db, rq(["SET", "s", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["LPOP", "s"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["RPOP", "s", "1"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["LPOP", "s", "abc"]), 1000, b"-ERR value is out of range, must be positive\r\n")
+}
+
+test "hashes" {
+    let db = new_db()
+    expect(mut db, rq(["HSET"]), 1000, b"-ERR wrong number of arguments for 'hset' command\r\n")
+    expect(mut db, rq(["HSET", "h"]), 1000, b"-ERR wrong number of arguments for 'hset' command\r\n")
+    expect(mut db, rq(["HSET", "h", "f"]), 1000, b"-ERR wrong number of arguments for 'hset' command\r\n")
+    expect(mut db, rq(["HSET", "h", "f", "v", "g"]), 1000, b"-ERR wrong number of arguments for 'hset' command\r\n")
+    expect(mut db, rq(["HSET", "h", "f", "v"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HGETALL", "h"]), 1000, b"*2\r\n$1\r\nf\r\n$1\r\nv\r\n")
+    expect(mut db, rq(["HSET", "h", "a", "1", "b", "2", "c", "3"]), 1000, b":3\r\n")
+    expect(mut db, rq(["HSET", "h", "b", "22"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HGETALL", "h"]), 1000, b"*8\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$2\r\n22\r\n$1\r\nc\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["HGET", "h", "b"]), 1000, b"$2\r\n22\r\n")
+    expect(mut db, rq(["HGET", "h", "zz"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["HGET", "missing", "f"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["HGET", "h"]), 1000, b"-ERR wrong number of arguments for 'hget' command\r\n")
+    expect(mut db, rq(["HGET", "h", "f", "x"]), 1000, b"-ERR wrong number of arguments for 'hget' command\r\n")
+    expect(mut db, rq(["HGETALL", "missing"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["HGETALL", "h", "x"]), 1000, b"-ERR wrong number of arguments for 'hgetall' command\r\n")
+    // Duplicate field in one HSET counts once as new.
+    expect(mut db, rq(["HSET", "d", "f", "1", "f", "2"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HGET", "d", "f"]), 1000, b"$1\r\n2\r\n")
+    // Binary field and value.
+    expect(mut db, b"*4\r\n$4\r\nHSET\r\n$2\r\nhb\r\n$3\r\nf\x00f\r\n$5\r\nv\x00\r\nv\r\n", 1000, b":1\r\n")
+    expect(mut db, b"*3\r\n$4\r\nHGET\r\n$2\r\nhb\r\n$3\r\nf\x00f\r\n", 1000, b"$5\r\nv\x00\r\nv\r\n")
+    expect(mut db, b"*2\r\n$7\r\nHGETALL\r\n$2\r\nhb\r\n", 1000, b"*2\r\n$3\r\nf\x00f\r\n$5\r\nv\x00\r\nv\r\n")
+    // HDEL counts removals and drops the key when empty.
+    expect(mut db, rq(["HDEL"]), 1000, b"-ERR wrong number of arguments for 'hdel' command\r\n")
+    expect(mut db, rq(["HDEL", "h"]), 1000, b"-ERR wrong number of arguments for 'hdel' command\r\n")
+    expect(mut db, rq(["HDEL", "h", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HDEL", "h", "b", "b", "zz", "c"]), 1000, b":2\r\n")
+    expect(mut db, rq(["HDEL", "missing", "f"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HGETALL", "h"]), 1000, b"*2\r\n$1\r\nf\r\n$1\r\nv\r\n")
+    expect(mut db, rq(["HDEL", "h", "f"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "h"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "s", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["HSET", "s", "f", "v"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["HSET", "s", "f", "v", "g"]), 1000, b"-ERR wrong number of arguments for 'hset' command\r\n")
+    expect(mut db, rq(["HGET", "s", "f"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["HDEL", "s", "f"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["HGETALL", "s"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+}
+
+test "journaling off keeps journal empty" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "k", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["INCR", "n"]), 1000, b":1\r\n")
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HSET", "h", "f", "v"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXPIRE", "k", "10"]), 1000, b":1\r\n")
+    expect(mut db, rq(["FLUSHDB"]), 1000, b"+OK\r\n")
+    assert db.journal.len() == 0
+}
+
+test "journal bytes for each writing command" {
+    let db = new_db()
+    db.journaling = true
+    // SET forms.
+    expect(mut db, rq(["SET", "k", "v"]), 1000, b"+OK\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["SET", "k", "v", "EX", "5"]), 1000, b"+OK\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$4\r\n6000\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["SET", "k", "v", "PX", "500"]), 1000, b"+OK\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$4\r\n1500\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["SET", "fresh", "v", "NX", "EX", "2"]), 1000, b"+OK\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*5\r\n$3\r\nSET\r\n$5\r\nfresh\r\n$1\r\nv\r\n$4\r\nPXAT\r\n$4\r\n3000\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["SET", "fresh", "v2", "XX"]), 1000, b"+OK\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$3\r\nSET\r\n$5\r\nfresh\r\n$2\r\nv2\r\n")
+    db.journal.clear()
+    // No-ops and errors journal nothing.
+    expect(mut db, rq(["SET", "fresh", "x", "NX"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["SET", "nope", "x", "XX"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["SET", "fresh", "x", "EX", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
+    expect(mut db, rq(["SET", "fresh", "x", "KEEPTTL"]), 1000, b"-ERR syntax error\r\n")
+    assert db.journal.len() == 0
+    // Raw command forms.
+    expect(mut db, rq(["incr", "n"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*2\r\n$4\r\nincr\r\n$1\r\nn\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["DECR", "n"]), 1000, b":0\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*2\r\n$4\r\nDECR\r\n$1\r\nn\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["SET", "bad", "x"]), 1000, b"+OK\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["INCR", "bad"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    assert db.journal.len() == 0
+    expect(mut db, rq(["HSET", "h", "f", "v"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*4\r\n$4\r\nHSET\r\n$1\r\nh\r\n$1\r\nf\r\n$1\r\nv\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["LPUSH", "l", "a", "b"]), 1000, b":2\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*4\r\n$5\r\nLPUSH\r\n$1\r\nl\r\n$1\r\na\r\n$1\r\nb\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["RPUSH", "l", "c"]), 1000, b":3\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$5\r\nRPUSH\r\n$1\r\nl\r\n$1\r\nc\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["LPOP", "l", "0"]), 1000, b"*0\r\n")
+    assert db.journal.len() == 0
+    expect(mut db, rq(["LPOP", "missing"]), 1000, b"$-1\r\n")
+    assert db.journal.len() == 0
+    expect(mut db, rq(["LPOP", "l"]), 1000, b"$1\r\nb\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*2\r\n$4\r\nLPOP\r\n$1\r\nl\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["RPOP", "l", "2"]), 1000, b"*2\r\n$1\r\nc\r\n$1\r\na\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$4\r\nRPOP\r\n$1\r\nl\r\n$1\r\n2\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["HDEL", "h", "f"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$4\r\nHDEL\r\n$1\r\nh\r\n$1\r\nf\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["HDEL", "h", "f"]), 1000, b":0\r\n")
+    assert db.journal.len() == 0
+    expect(mut db, rq(["DEL", "fresh", "fresh", "missing"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*4\r\n$3\r\nDEL\r\n$5\r\nfresh\r\n$5\r\nfresh\r\n$7\r\nmissing\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["DEL", "missing"]), 1000, b":0\r\n")
+    assert db.journal.len() == 0
+    // Expiry writes.
+    expect(mut db, rq(["SET", "e", "v"]), 1000, b"+OK\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["EXPIRE", "e", "10"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$9\r\nPEXPIREAT\r\n$1\r\ne\r\n$5\r\n11000\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["EXPIRE", "e", "20", "GT"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$9\r\nPEXPIREAT\r\n$1\r\ne\r\n$5\r\n21000\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["EXPIRE", "e", "5", "GT"]), 1000, b":0\r\n")
+    assert db.journal.len() == 0
+    expect(mut db, rq(["EXPIRE", "e", "0"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*2\r\n$3\r\nDEL\r\n$1\r\ne\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["SET", "e2", "v"]), 1000, b"+OK\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["EXPIRE", "e2", "5", "NX"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$9\r\nPEXPIREAT\r\n$2\r\ne2\r\n$4\r\n6000\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["EXPIRE", "e2", "5", "NX"]), 1000, b":0\r\n")
+    assert db.journal.len() == 0
+    expect(mut db, rq(["persist", "e2"]), 1000, b":1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*2\r\n$7\r\npersist\r\n$2\r\ne2\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["PERSIST", "e2"]), 1000, b":0\r\n")
+    assert db.journal.len() == 0
+    // FLUSHDB only when there is something to remove.
+    expect(mut db, rq(["FLUSHDB"]), 1000, b"+OK\r\n")
+    let nonempty = std.bytes.eq(db.journal.view_of(), b"*1\r\n$7\r\nFLUSHDB\r\n")
+    assert nonempty
+    db.journal.clear()
+    expect(mut db, rq(["FLUSHDB"]), 1000, b"+OK\r\n")
+    assert db.journal.len() == 0
+    expect(mut db, rq(["SET", "z", "1"]), 1000, b"+OK\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["FLUSHDB", "SYNC"]), 1000, b"+OK\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*2\r\n$7\r\nFLUSHDB\r\n$4\r\nSYNC\r\n")
+}
+
+test "replay accepts journaled forms and never journals" {
+    let db = new_db()
+    db.journaling = true
+    // Every form exec writes.
+    assert replay_one_into(mut db, rq(["SET", "a", "1"]))
+    assert replay_one_into(mut db, rq(["SET", "b", "2", "PXAT", "5000"]))
+    assert replay_one_into(mut db, rq(["PEXPIREAT", "a", "9000"]))
+    assert replay_one_into(mut db, rq(["INCR", "n"]))
+    assert replay_one_into(mut db, rq(["decr", "n"]))
+    assert replay_one_into(mut db, rq(["DEL", "n"]))
+    assert replay_one_into(mut db, rq(["PERSIST", "a"]))
+    assert replay_one_into(mut db, rq(["LPUSH", "l", "a", "b"]))
+    assert replay_one_into(mut db, rq(["RPUSH", "l", "c"]))
+    assert replay_one_into(mut db, rq(["LPOP", "l"]))
+    assert replay_one_into(mut db, rq(["RPOP", "l", "1"]))
+    assert replay_one_into(mut db, rq(["HSET", "h", "f", "v"]))
+    assert replay_one_into(mut db, rq(["HDEL", "h", "f"]))
+    assert replay_one_into(mut db, rq(["FLUSHDB"]))
+    assert replay_one_into(mut db, rq(["FLUSHDB", "ASYNC"]))
+    assert db.journal.len() == 0
+    // Valid shapes for a fresh empty db too.
+    assert replay_one(rq(["DEL", "missing"]))
+    assert replay_one(rq(["LPOP", "missing"]))
+    assert replay_one(rq(["LPOP", "missing", "2"]))
+    assert replay_one(rq(["RPOP", "missing", "0"]))
+    assert replay_one(rq(["PERSIST", "missing"]))
+    assert replay_one(rq(["PEXPIREAT", "missing", "1000"]))
+}
+
+test "replay rejects other forms and failures" {
+    let db = new_db()
+    db.journaling = true
+    // Client-only commands and client-only SET/EXPIRE options.
+    assert !replay_one(rq(["PING"]))
+    assert !replay_one(rq(["ECHO", "x"]))
+    assert !replay_one(rq(["QUIT"]))
+    assert !replay_one(rq(["GET", "a"]))
+    assert !replay_one(rq(["EXISTS", "a"]))
+    assert !replay_one(rq(["TTL", "a"]))
+    assert !replay_one(rq(["DBSIZE"]))
+    assert !replay_one(rq(["EXPIRE", "a", "10"]))
+    assert !replay_one(rq(["HGET", "h", "f"]))
+    assert !replay_one(rq(["HGETALL", "h"]))
+    assert !replay_one(rq(["LRANGE", "l", "0", "-1"]))
+    assert !replay_one(rq(["FOO"]))
+    assert !replay_one(rq(["SET", "a", "1", "EX", "10"]))
+    assert !replay_one(rq(["SET", "a", "1", "PX", "10"]))
+    assert !replay_one(rq(["SET", "a", "1", "NX"]))
+    assert !replay_one(rq(["SET", "a", "1", "XX"]))
+    assert !replay_one(rq(["SET", "a", "1", "PXAT", "0"]))
+    assert !replay_one(rq(["SET", "a", "1", "PXAT", "-5"]))
+    assert !replay_one(rq(["SET", "a", "1", "PXAT", "abc"]))
+    assert !replay_one(rq(["SET"]))
+    assert !replay_one(rq(["SET", "a"]))
+    assert !replay_one(rq(["SET", "a", "1", "PXAT"]))
+    assert !replay_one(rq(["FLUSHDB", "BOGUS"]))
+    assert !replay_one(rq(["FLUSHDB", "SYNC", "extra"]))
+    assert !replay_one(rq(["PEXPIREAT", "a"]))
+    assert !replay_one(rq(["PEXPIREAT", "a", "0"]))
+    assert !replay_one(rq(["PEXPIREAT", "a", "-1"]))
+    assert !replay_one(rq(["PEXPIREAT", "a", "abc"]))
+    assert !replay_one(rq(["DEL"]))
+    assert !replay_one(rq(["INCR"]))
+    assert !replay_one(rq(["PEXPIREAT"]))
+    assert !replay_one(rq(["LPUSH", "l"]))
+    assert !replay_one(rq(["LPOP"]))
+    assert !replay_one(rq(["LPOP", "l", "-1"]))
+    assert !replay_one(rq(["LPOP", "l", "abc"]))
+    assert !replay_one(rq(["HSET"]))
+    assert !replay_one(rq(["HSET", "h", "f"]))
+    assert !replay_one(rq(["HDEL"]))
+    assert !replay_one(rq(["HDEL", "h"]))
+    // Failures while replaying are false.
+    assert replay_one_into(mut db, rq(["SET", "s", "text"]))
+    assert !replay_one_into(mut db, rq(["INCR", "s"]))
+    assert replay_one_into(mut db, rq(["SET", "max", "9223372036854775807"]))
+    assert !replay_one_into(mut db, rq(["INCR", "max"]))
+    assert replay_one_into(mut db, rq(["SET", "min", "-9223372036854775808"]))
+    assert !replay_one_into(mut db, rq(["DECR", "min"]))
+    assert replay_one_into(mut db, rq(["LPUSH", "l", "a"]))
+    assert !replay_one_into(mut db, rq(["LPUSH", "s", "a"]))
+    assert !replay_one_into(mut db, rq(["RPUSH", "s", "a"]))
+    assert !replay_one_into(mut db, rq(["LPOP", "s"]))
+    assert !replay_one_into(mut db, rq(["RPOP", "s", "1"]))
+    assert !replay_one_into(mut db, rq(["HSET", "s", "f", "v"]))
+    assert !replay_one_into(mut db, rq(["HDEL", "s", "f"]))
+    assert replays_never_journal(mut db)
+}
+
+priv fn replays_never_journal(mut db: pulse.db.Db) -> bool needs { std.test.Asserts } {
+    let before = db.journal.len()
+    let ok = replay_one_into(mut db, rq(["SET", "nj", "1"]))
+    ok && db.journal.len() == before
+}
+
+test "replaying a journal reproduces contents" {
+    let src = new_db()
+    src.journaling = true
+    let now: i64 = 10000
+    expect(mut src, rq(["SET", "s1", "v1"]), now, b"+OK\r\n")
+    expect(mut src, rq(["SET", "s2", "v2", "EX", "10"]), now, b"+OK\r\n")
+    expect(mut src, rq(["SET", "s3", "v3", "PX", "5000"]), now, b"+OK\r\n")
+    expect(mut src, rq(["INCR", "num"]), now, b":1\r\n")
+    expect(mut src, rq(["INCR", "num"]), now, b":2\r\n")
+    expect(mut src, rq(["SET", "gone", "x"]), now, b"+OK\r\n")
+    expect(mut src, rq(["DEL", "gone"]), now, b":1\r\n")
+    expect(mut src, rq(["LPUSH", "list", "a", "b"]), now, b":2\r\n")
+    expect(mut src, rq(["RPUSH", "list", "c", "d"]), now, b":4\r\n")
+    expect(mut src, rq(["LPOP", "list"]), now, b"$1\r\nb\r\n")
+    expect(mut src, rq(["RPOP", "list", "2"]), now, b"*2\r\n$1\r\nd\r\n$1\r\nc\r\n")
+    expect(mut src, rq(["HSET", "hash", "a", "1", "b", "2"]), now, b":2\r\n")
+    expect(mut src, rq(["HSET", "hash", "b", "22"]), now, b":0\r\n")
+    expect(mut src, rq(["HDEL", "hash", "a"]), now, b":1\r\n")
+    expect(mut src, rq(["EXPIRE", "s1", "30"]), now, b":1\r\n")
+    expect(mut src, rq(["SET", "e", "x", "EX", "20"]), now, b"+OK\r\n")
+    expect(mut src, rq(["PERSIST", "e"]), now, b":1\r\n")
+    expect(mut src, rq(["EXPIRE", "e", "0"]), now, b":1\r\n")
+    let journal = src.journal.view_of().to_vec()
+
+    let dst = new_db()
+    dst.journaling = true
+    assert replay_all(mut dst, journal.view_of())
+    assert dst.journal.len() == 0
+
+    // Compare through commands at the same time.
+    expect(mut dst, rq(["DBSIZE"]), now, b":6\r\n")
+    expect(mut dst, rq(["GET", "s1"]), now, b"$2\r\nv1\r\n")
+    expect(mut dst, rq(["GET", "s2"]), now, b"$2\r\nv2\r\n")
+    expect(mut dst, rq(["GET", "s3"]), now, b"$2\r\nv3\r\n")
+    expect(mut dst, rq(["GET", "num"]), now, b"$1\r\n2\r\n")
+    expect(mut dst, rq(["EXISTS", "gone"]), now, b":0\r\n")
+    expect(mut dst, rq(["EXISTS", "e"]), now, b":0\r\n")
+    expect(mut dst, rq(["LRANGE", "list", "0", "-1"]), now, b"*1\r\n$1\r\na\r\n")
+    expect(mut dst, rq(["HGETALL", "hash"]), now, b"*2\r\n$1\r\nb\r\n$2\r\n22\r\n")
+    expect(mut dst, rq(["TTL", "s1"]), now, b":30\r\n")
+    expect(mut dst, rq(["TTL", "s2"]), now, b":10\r\n")
+    expect(mut dst, rq(["TTL", "s3"]), now, b":5\r\n")
+    // Expiry is absolute and survives into a later time on both.
+    let later: i64 = 16000
+    expect(mut src, rq(["GET", "s3"]), later, b"$-1\r\n")
+    expect(mut dst, rq(["GET", "s3"]), later, b"$-1\r\n")
+    expect(mut src, rq(["GET", "s2"]), later, b"$2\r\nv2\r\n")
+    expect(mut dst, rq(["GET", "s2"]), later, b"$2\r\nv2\r\n")
+    expect(mut src, rq(["TTL", "s2"]), later, b":4\r\n")
+    expect(mut dst, rq(["TTL", "s2"]), later, b":4\r\n")
+
+    // A journal ending in FLUSHDB replays to an empty db.
+    expect(mut src, rq(["FLUSHDB"]), later, b"+OK\r\n")
+    let with_flush = src.journal.view_of().to_vec()
+    let dst2 = new_db()
+    assert replay_all(mut dst2, with_flush.view_of())
+    expect(mut dst2, rq(["DBSIZE"]), later, b":0\r\n")
+}
