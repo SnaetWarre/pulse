@@ -55,9 +55,19 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - kqueue can report a read and a write for one socket in a single batch, where epoll merges them. The model found that Pulse could then send replies before logging them. `handle_client` now leaves a client alone until the next batch once it has replies queued.
 - `blood lint` also prints advice about the `verify` package's own source. Ignore findings that name `.blood/pkgs` or `verify.`.
 
+## Performance
+
+- **Measure CPU time, not only instructions.** Cutting 40% of the instructions saved about 10% of the time with 100,000 keys. The rest was waiting for memory.
+- `[u8].to_vec()` copies byte by byte. Use `Vec.with_capacity(n)` and `push_bytes`.
+- Blood has no prefetch call. `Db.warm` gets the same effect: short loops of reads that don't depend on each other, so the CPU can wait for 16 keys at once. End with `black_box()`, or the compiler may drop the reads.
+- Keep `Limits` and offsets in local `u64`s that are compared with the buffer length first. The compiler then drops most bounds checks. `@overflow(wrap)` made the parser slower, because it hid those facts.
+- A `match` pattern can be a `const` only if it is a literal, so `cmd.blood` writes out its command keys and a test checks them.
+- `--opt 3` and `--lto full` changed CPU time by 0 to 8%. `--pgo generate` did not link here.
+- `std.sys.Uring.open` returns `.None` on Linux 6.8 with Blood 0.0.20. Blood 0.0.21 fixes it.
+
 ## Compiler limits and workarounds
 
-- **No in-place change of an enum payload.** `match v { .Str(s) => s.push_byte(x) }` is refused with `cannot_mutate_immutable_borrow: pattern binding in match holds a copy of the scrutinee`. Workaround: `pulse.db.Entry` is a struct with a `kind` and one field per kind, where lists and hashes are 0- or 1-element `Vec`s.
+- **No in-place change of an enum payload.** `match v { .Str(s) => s.push_byte(x) }` is refused with `cannot_mutate_immutable_borrow: pattern binding in match holds a copy of the scrutinee`. Workaround: `pulse.db.Entry` is a struct with a `kind`, a `blob` for the key and a string value, and a 0- or 1-element `Vec` for a list or hash.
 
   ```blood
   enum V { Str(Vec<u8>) }

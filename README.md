@@ -81,7 +81,56 @@ With `--aof`, Pulse appends each batch of changes to the file before it sends th
 
 ## Benchmarks
 
-Not measured yet. This section will hold `redis-benchmark` results for Pulse and for real Redis on the same machine with the same settings, whichever one wins.
+Pulse against Redis 7.0.15 with `redis-benchmark`, both limited to one CPU core of the same machine.
+
+**With 16 commands per round trip, Pulse is faster on every command**, by 1.13 to 2.37 times:
+
+| Command | Log | Pulse req/s | Redis req/s | Pulse / Redis | Pulse p99 | Redis p99 |
+|---|---|---:|---:|---:|---:|---:|
+| `SET` | off | 763k | 442k | 1.72 | 1.12 ms | 3.01 ms |
+| `GET` | off | 752k | 513k | 1.47 | 1.09 ms | 2.18 ms |
+| `INCR` | off | 759k | 585k | 1.30 | 1.12 ms | 2.15 ms |
+| `LPUSH` | off | 713k | 629k | 1.13 | 1.01 ms | 1.87 ms |
+| `RPUSH` | off | 821k | 708k | 1.16 | 0.94 ms | 1.70 ms |
+| `LPOP` | off | 831k | 640k | 1.30 | 0.78 ms | 1.90 ms |
+| `RPOP` | off | 779k | 640k | 1.22 | 0.93 ms | 1.91 ms |
+| `HSET` | off | 702k | 454k | 1.55 | 1.47 ms | 2.55 ms |
+| `SET` | on | 697k | 294k | 2.37 | 1.25 ms | 6.78 ms |
+| `GET` | on | 703k | 535k | 1.31 | 1.00 ms | 2.04 ms |
+| `INCR` | on | 787k | 438k | 1.80 | 1.11 ms | 2.87 ms |
+| `LPUSH` | on | 778k | 409k | 1.90 | 1.16 ms | 5.08 ms |
+| `RPUSH` | on | 786k | 420k | 1.87 | 1.10 ms | 5.17 ms |
+| `LPOP` | on | 746k | 440k | 1.70 | 0.99 ms | 2.78 ms |
+| `RPOP` | on | 756k | 471k | 1.61 | 1.11 ms | 2.56 ms |
+| `HSET` | on | 651k | 301k | 2.16 | 1.46 ms | 6.43 ms |
+
+**With one command per round trip, it is a tie.** Redis is slightly ahead in 11 of the 16 rows. Nearly all the time goes to the kernel's network code and to `redis-benchmark` itself, which uses one thread. Pulse has the lower 99th percentile latency in every row.
+
+<details>
+<summary>Results with one command per round trip</summary>
+
+| Command | Log | Pulse req/s | Redis req/s | Pulse / Redis | Pulse p99 | Redis p99 |
+|---|---|---:|---:|---:|---:|---:|
+| `SET` | off | 56k | 55k | 1.01 | 0.75 ms | 1.05 ms |
+| `GET` | off | 57k | 58k | 0.99 | 0.71 ms | 1.01 ms |
+| `INCR` | off | 56k | 57k | 0.99 | 0.76 ms | 0.91 ms |
+| `LPUSH` | off | 57k | 55k | 1.04 | 0.75 ms | 0.79 ms |
+| `RPUSH` | off | 55k | 55k | 1.00 | 0.77 ms | 0.94 ms |
+| `LPOP` | off | 52k | 54k | 0.96 | 0.77 ms | 0.85 ms |
+| `RPOP` | off | 54k | 56k | 0.96 | 0.78 ms | 1.02 ms |
+| `HSET` | off | 56k | 55k | 1.01 | 0.84 ms | 1.12 ms |
+| `SET` | on | 54k | 51k | 1.06 | 0.99 ms | 1.20 ms |
+| `GET` | on | 53k | 55k | 0.97 | 0.77 ms | 0.84 ms |
+| `INCR` | on | 52k | 55k | 0.93 | 0.80 ms | 0.97 ms |
+| `LPUSH` | on | 57k | 55k | 1.04 | 0.86 ms | 1.03 ms |
+| `RPUSH` | on | 55k | 57k | 0.98 | 0.77 ms | 0.87 ms |
+| `LPOP` | on | 54k | 57k | 0.95 | 0.75 ms | 0.90 ms |
+| `RPOP` | on | 53k | 55k | 0.96 | 0.85 ms | 0.92 ms |
+| `HSET` | on | 55k | 57k | 0.97 | 1.03 ms | 1.22 ms |
+
+</details>
+
+These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at 2.10 GHz and Linux 6.8, with 50 clients, 64-byte values and 100,000 possible keys. "Log on" means `--aof` for Pulse and `appendfsync everysec` for Redis. The machine also ran a few idle background services. Run it yourself with `N=1000000 RUNS=3 tests/bench.sh`.
 
 ## Known limitations
 
@@ -94,6 +143,7 @@ Not measured yet. This section will hold `redis-benchmark` results for Pulse and
 - A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
+- When the number of keys outgrows the key table, Pulse rebuilds it in one go. At about 1.5 million keys that stopped every client for about 0.13 seconds in our test. Redis spreads this work out.
 - Inline requests, the kind you type into `nc`, can't contain quotes.
 - Pulse reads only its own append-only files, not Redis's.
 - A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 7.0.15 did the same in our test.
