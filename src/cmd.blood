@@ -420,7 +420,8 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
         return .None
     }
-    if ctx.db.over() && !ctx.make_room() && (flags & pulse.table.FLAG_DENYOOM != 0 || id == pulse.table.C_EXEC && ses.multi_grows) {
+    // Nothing seems to change during a pause.
+    if ctx.pause_until_ms == 0 && ctx.db.over() && !ctx.make_room(ses.id) && (flags & pulse.table.FLAG_DENYOOM != 0 || id == pulse.table.C_EXEC && ses.multi_grows) {
         return refuse(mut ctx, mut ses, mut out, id, "OOM command not allowed when used memory > 'maxmemory'.")
     }
     if ses.monitor && (flags & pulse.table.FLAG_READONLY != 0 || writes(id)) {
@@ -496,6 +497,12 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         }
         ses.silent_wait = ses.blocked
         if skipped { ses.skip_replies = 0 }
+    }
+    if ctx.track.early.len() > 0 {
+        let reply = std.mem.replace(mut ctx.track.early, std.bytes.Bytes.new())
+        reply.push_bytes(out.view_of()[before..out.len()])
+        out.truncate(before)
+        out.push_bytes(reply.view_of())
     }
     act
 }

@@ -47,6 +47,8 @@ const LOOKS: u64 = 32
 /// One in so many of a group goes, and at most `BATCH`.
 const SHARE: u64 = 10
 const BATCH: u64 = 16
+/// How many keys one search looks at when only few may go. The next one goes on from there.
+const STEPS: u64 = 20_000
 
 fn same_pool(a: Kind, b: Kind) -> bool {
     a == b || (a == .Hash || a == .Set) && (b == .Hash || b == .Set)
@@ -179,7 +181,15 @@ fn Db.weigh(db: Db, n: u64, i: u64, order: Order, volatile: bool, dice: u64) -> 
     .Some((rank ?? return .None, n, i))
 }
 
-/// Picks the next keys to go.
+/// Whether the policy lets any key go.
+pub fn Db.may_evict(db: Db) -> bool {
+    let .Evict { volatile, .. } = db.policy else { return false }
+    let all: u64 = 0
+    for n in 0..pulse.cmd.most(db.saved.len(), db.active + 1) { all += if volatile { db.db_volatile(n) } else { db.db_len(n) } }
+    all > (if volatile { db.blessed_volatile } else { db.blessed })
+}
+
+/// Picks the next keys to go. It may find none and have to go on another time.
 fn choose(mut db: Db, order: Order, volatile: bool, samples: u64, mut seed: u64) {
     // Where the keys of each database begin when all are counted in a row.
     let starts: Vec<(u64, u64)> = []
@@ -189,7 +199,7 @@ fn choose(mut db: Db, order: Order, volatile: bool, samples: u64, mut seed: u64)
         starts.push((total, n))
         total += db.db_len(n)
     }
-    if total == 0 { return }
+    if total == 0 || !db.may_evict() { return }
     let want = samples * LOOKS
     let found: Vec<(u64, u64, u64)> = Vec.with_capacity(pulse.cmd.least(want, total))
     if total > want {
@@ -205,8 +215,9 @@ fn choose(mut db: Db, order: Order, volatile: bool, samples: u64, mut seed: u64)
     // Few keys, or few that may go: look at one after the other.
     if found.len() < want / 8 || total <= want {
         found.clear()
-        let from = pulse.ctx.mix(mut seed) % total
-        for step in 0..total {
+        let from = if total > STEPS { db.search_from } else { pulse.ctx.mix(mut seed) % total }
+        for step in 0..pulse.cmd.least(total, STEPS) {
+            db.search_from = (from + step + 1) % total
             let (n, i) = place(starts, (from + step) % total)
             if db.weigh(n, i, order, volatile, pulse.ctx.mix(mut seed)) is .Some(one) {
                 found.push(one)
@@ -235,7 +246,8 @@ fn place(starts: Vec<(u64, u64)>, at: u64) -> (u64, u64) {
     (starts[j].1, at - starts[j].0)
 }
 
-/// Removes the key that the policy gives up first, and tells which one it was. `.None` when no key may go.
+/// Removes the key that the policy gives up first, and tells which one it was. `.None` when none was
+/// found: `may_evict` tells whether there is one.
 pub fn Db.evict(mut db: Db, samples: u64, mut seed: u64) -> Option<(u64, Vec<u8>)> {
     let .Evict { order, volatile } = db.policy else { return .None }
     for _ in 0..4 {

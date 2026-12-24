@@ -124,6 +124,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let db = pulse.db.Db.new(key)
     db.databases = cfg.databases
 
+    // The counter only goes up, so what loading the log adds to it must be taken off again.
+    let unloaded = std.perf.heap_bytes()
     let aof: Option<pulse.aof.Aof> = .None
     defer close_aof(move aof)
     if cfg.aof is .Some(path) {
@@ -136,6 +138,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut aof, .Some(move opened))
         close_aof(move evicted)
     }
+
+    let loading = std.perf.heap_bytes() - unloaded
 
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.v4(cfg.host, cfg.port), std.sys.ListenOptions {})?
@@ -154,7 +158,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
     ctx.process = pulse.process.Facts.read()
     ctx.process.memory = system_memory()
-    ctx.startup_bytes = std.perf.heap_bytes()
+    ctx.startup_bytes = std.perf.heap_bytes() - loading
     ctx.db.other += ctx.startup_bytes
     ctx.run_id = ctx.new_run_id()
     ctx.replid = ctx.new_run_id()

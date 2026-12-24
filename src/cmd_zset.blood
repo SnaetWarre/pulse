@@ -1252,7 +1252,10 @@ struct Move {
 fn read_move(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], now: i64) -> Option<Move> fails { pulse.db.WrongType } {
     let .Some(f) = ctx.db.look(src, .ZSet, now)? else { return .None }
     if src.eq(dst) { return .None }
-    if ctx.db.look(dst, .ZSet, now)? is .Some(d) { return .Some(Move { from: f.id, to: .Some(d.id) }) }
+    if ctx.db.look(dst, .ZSet, now)? is .Some(d) {
+        ctx.db.watch_size(.ZSet, f.id)
+        return .Some(Move { from: f.id, to: .Some(d.id) })
+    }
     .Some(Move { from: f.id })
 }
 
@@ -1271,6 +1274,7 @@ fn finish_move(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, src: [u8], dst: [
         ctx.db.zsets.at[new].big = gone.len() > max_e
         new
     }
+    ctx.db.watch_size(.ZSet, id)
     let max_v = ctx.zset_max_value
     let dirty = false
     pulse.resp.array(mut out, gone.len())

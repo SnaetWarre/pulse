@@ -264,6 +264,7 @@ fn cmd_smove(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, 
     pulse.resp.integer(mut out, if expiry is .Some(_) { 1 } else { 0 })
     let .Some(at) = expiry else { return .Continue }
     if src.eq(dst) { return .Continue }
+    ctx.db.watch_size(.Set, s.id)
     let _ = ctx.db.hashes.at[s.id].map.remove(m)
     ctx.db.hash_touch(s.id)
     let emptied = drop_empty(mut ctx, src, s.id, now)

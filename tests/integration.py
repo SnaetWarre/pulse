@@ -1943,6 +1943,28 @@ def memory(ctx):
             ctx.check("evicted", info(conns[0], field) == info(conns[1], field) == 1, field)
         both("evicted", "SET", "a", "1")
         both("evicted", "CONFIG", "SET", "maxmemory", "0")
+        # A client that tracks the key it reads hears that it went before it gets the reply.
+        for mode in ("", "BCAST", "NOLOOP"):
+            both("evicted", "SET", "t", "1")
+            for c in others:
+                c.command("HELLO", "3")
+                c.command("CLIENT", "TRACKING", "ON", *mode.split())
+            both("evicted", "GET", "t", who=others)
+            both("evicted", "CONFIG", "SET", "maxmemory", "1")
+            for c in others:
+                c.send(resp("GET", "t"))
+            for _ in range(2):
+                ours, theirs = (c.read_reply_raw()[0] for c in others)
+                ctx.check("evicted", ours == theirs, f"tracking {mode}: {ours} {theirs}")
+            both("evicted", "CLIENT", "TRACKING", "OFF", who=others)
+            both("evicted", "CONFIG", "SET", "maxmemory", "")
+        # Nothing goes during a pause.
+        both("evicted", "SET", "p", "1")
+        both("evicted", "CLIENT", "PAUSE", "60000", "WRITE")
+        both("evicted", "CONFIG", "SET", "maxmemory", "1")
+        both("evicted", "GET", "p")
+        both("evicted", "CONFIG", "SET", "maxmemory", "0")
+        both("evicted", "CLIENT", "UNPAUSE")
         for command in ("MEMORY", "MEMORY X", "MEMORY HELP", "MEMORY PURGE", "MEMORY USAGE", "MEMORY USAGE nokey", "MEMORY USAGE stays SAMPLES", "MEMORY USAGE stays SAMPLES -1",
                         "MEMORY USAGE stays SAMPLES x", "MEMORY USAGE stays X 1", "MEMORY USAGE stays SAMPLES 0 X", "MEMORY STATS x", "MEMORY DOCTOR"):
             both("replies", *command.split(" "))
@@ -1968,6 +1990,9 @@ def memory(ctx):
             keys = sorted(conns[0].command("KEYS", "*")[0].split(b"\r\n"))
             servers[0].stop()
             again = ctx.conn(ctx.start_target(["--aof", aof]))
+            # Loading allocates more than the keys take, as the log has those that went.
+            after = info(again, "used_memory")
+            ctx.check("aof", after < used + 500_000, f"used {after} after a restart, {used} before")
             again.command("SELECT", "3")
             ctx.check("aof", sorted(again.command("KEYS", "*")[0].split(b"\r\n")) == keys, "the same keys after a restart")
             again.close()

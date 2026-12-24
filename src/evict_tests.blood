@@ -18,10 +18,13 @@ fn tally(db: Db, entries: Vec<Entry>, mut blessed: u64) -> u64 needs { std.test.
     let sum: u64 = 0
     for e in entries {
         sum += pulse.dict.block_size(e.blob.cap()) + counted(db, e.kind, e.id)
-        if e.flags & KEY_NO_EVICT != 0 { blessed += 1 }
+        // Also those that were not looked at last.
+        assert counted(db, e.kind, e.id) == value_size(db, e.kind, e.id)
+        if e.flags & KEY_NO_EVICT != 0 { blessed += if e.expire_ms != 0 { 1_000_001 } else { 1 } }
         match e.kind {
             .Hash | .Set => assert db.hashes.at[e.id].map.heap_ok(),
             .ZSet => assert db.zsets.at[e.id].scores.heap_ok() && db.zsets.at[e.id].order.bytes_ok(),
+            .Stream => assert db.streams.at[e.id].groups_ok(),
             _ => {},
         }
     }
@@ -38,10 +41,10 @@ fn audit(mut db: Db) needs { std.test.Asserts } {
     for s in db.saved { sum += tally(db, s.entries, mut blessed) }
     assert db.tables == tables
     assert db.held == sum
-    assert db.blessed == blessed
+    assert db.blessed + db.blessed_volatile * 1_000_000 == blessed
 }
 
-const CHANGES: [str; 58] = [
+const CHANGES: [str; 67] = [
     "SET K V", "SET K V", "SET K V PX 30", "APPEND K V", "SETRANGE K 90 V", "SETBIT K 999 1", "INCR N", "DEL K", "DEL N", "GETSET K V", "MSET K V L V",
     "RPUSH K V V V", "LPUSH K V", "LPOP K 2", "RPOP K", "LSET K 0 V", "LINSERT K BEFORE V V", "LREM K 0 V", "LTRIM K 1 5", "LMOVE K L LEFT RIGHT",
     "HSET K F V G V", "HSET K F V", "HDEL K F G", "HINCRBY K N 5", "HPEXPIRE K 20 FIELDS 1 F", "HGETDEL K FIELDS 1 F",
@@ -50,6 +53,8 @@ const CHANGES: [str; 58] = [
     "XADD K * F V", "XADD K MAXLEN 3 * F V", "XTRIM K MAXLEN 0", "XGROUP CREATE K g 0 MKSTREAM", "XREADGROUP GROUP g c STREAMS K >",
     "RENAME K L", "COPY K L REPLACE", "COPY K L DB 2 REPLACE", "MOVE K 1", "SORT K ALPHA STORE L", "SWAPDB 0 1", "SELECT 0", "SELECT 1", "SELECT 2",
     "PEXPIRE K 25", "BLESS SET K NO-EVICT", "BLESS CLEAR K NO-EVICT", "PERSIST K", "FLUSHDB",
+    "LMOVEM K L LEFT RIGHT COUNT 5 BULK", "ZMOVE K L MIN COUNT 4", "XREADGROUP GROUP g d STREAMS K >", "XGROUP CREATECONSUMER K g e", "XGROUP DELCONSUMER K g c",
+    "XGROUP DESTROY K g", "XCLAIM K g d 0 1000-0", "XAUTOCLAIM K g d 0 0", "XTRIM K MAXLEN 1 ACKED",
 ]
 
 test "the memory total follows every change" (seed: u64) {
@@ -141,4 +146,22 @@ test "the average time to live follows the clock and survives times far away" {
     for i in 0..5 { let _ = send(mut far, mut ses, "SET k$i v PXAT 9223372036854775807", 1000) }
     assert far.db.average_ttl(0, 1000) == 9223372036854775807 - 1000
     assert far.db.average_ttl(1, 1000) == 0
+}
+
+test "FLUSHDB of the last keys leaves the tables of other databases counted" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    let ses = pulse.ctx.Session.new()
+    for line in ["SET a v", "DEL a", "SELECT 1", "SET y 1", "FLUSHDB", "SET y 1", "SELECT 0", "FLUSHDB", "SELECT 1", "FLUSHDB"] {
+        assert send(mut ctx, mut ses, line, 1000)[0] != '-'
+        audit(mut ctx.db)
+    }
+    assert ctx.db.held == 0
+}
+
+test "a changed value is counted before it is copied" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    let ses = pulse.ctx.Session.new()
+    for i in 0..100 { let _ = send(mut ctx, mut ses, "RPUSH l item$i", 1000) }
+    let _ = send(mut ctx, mut ses, "COPY l m", 1000)
+    audit(mut ctx.db)
 }

@@ -639,7 +639,8 @@ pub fn Ctx.note_peak(mut ctx: Ctx) {
 
 /// Evicts keys until Pulse uses no more than `maxmemory`. False when that takes keys that must stay.
 /// It stops for now when it takes long, as `maxmemory-eviction-tenacity` says, and tells true.
-pub fn Ctx.make_room(mut ctx: Ctx) -> bool {
+/// `sid` is the client whose command needs the room, 0 for none.
+pub fn Ctx.make_room(mut ctx: Ctx, sid: u64) -> bool {
     if ctx.over_since == 0 { ctx.over_since = ctx.now_ms }
     if ctx.db.policy is .None { return false }
     let samples = ctx.config_u64(b"maxmemory-samples")
@@ -652,10 +653,11 @@ pub fn Ctx.make_room(mut ctx: Ctx) -> bool {
     // Everyone who tracks the key wants to know, also the client whose command needs the room.
     let actor = ctx.actor
     ctx.actor = 0
+    ctx.track.first = sid
     let n: u64 = 0
     let r = true
     while ctx.db.over() {
-        let .Some((db, key)) = ctx.db.evict(samples, mut ctx.rng) else { r = false; break }
+        let .Some((db, key)) = ctx.db.evict(samples, mut ctx.rng) else { r = ctx.db.may_evict(); break }
         if ctx.db.hooked {
             ctx.wake(db, key.view_of())
             ctx.event_in(db, EV_EVICTED, "evicted", key.view_of())
@@ -663,7 +665,9 @@ pub fn Ctx.make_room(mut ctx: Ctx) -> bool {
         n += 1
         if n % 16 == 0 && std.perf.now_ns() > end { break }
     }
+    if n > 0 && ctx.track.news { pulse.track.broadcast(mut ctx) }
     ctx.actor = actor
+    ctx.track.first = 0
     if !ctx.db.over() { ctx.over_ms += ctx.now_ms - ctx.over_since; ctx.over_since = 0 }
     r
 }
@@ -671,7 +675,7 @@ pub fn Ctx.make_room(mut ctx: Ctx) -> bool {
 /// What to do about memory ten times a second.
 pub fn Ctx.tend_memory(mut ctx: Ctx) {
     ctx.note_peak()
-    if ctx.db.over() { let _ = ctx.make_room() } else if ctx.over_since != 0 { ctx.over_ms += ctx.now_ms - ctx.over_since; ctx.over_since = 0 }
+    if ctx.db.over() { let _ = ctx.make_room(0) } else if ctx.over_since != 0 { ctx.over_ms += ctx.now_ms - ctx.over_since; ctx.over_since = 0 }
 }
 
 /// Counts a turn of the event loop.

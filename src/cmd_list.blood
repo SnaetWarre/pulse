@@ -600,6 +600,7 @@ priv fn do_lmove(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool, 
             dst_id = df.id
         }
     }
+    ctx.db.watch_size(.List, sf.id)
     let block = extract_source_order(mut ctx, sf.id, from_left, 1)
     if block.len() == 0u64 { return false }
     pulse.resp.bulk(mut out, block[0].view_of())
@@ -621,6 +622,7 @@ priv fn do_lmove(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool, 
     } else {
         if left == 0u64 { drop_empty_list(mut ctx, src, now)? }
         let did: u32 = if have_dst { dst_id } else { ctx.db.make(dst, .List, now)?.id }
+        ctx.db.watch_size(.List, did)
         insert_block(mut ctx, did, move block, to_left, cfg)
         note_push(mut ctx, dst, to_left)
         note_pop(mut ctx, src, from_left, left)
@@ -697,6 +699,7 @@ priv fn do_lmovem(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool,
             dst_id = df.id
         }
     }
+    ctx.db.watch_size(.List, sf.id)
     let raw = extract_source_order(mut ctx, sf.id, from_left, take)
     if raw.len() == 0u64 { return false }
     let mut_block = raw
@@ -715,6 +718,7 @@ priv fn do_lmovem(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool,
     } else {
         if left == 0u64 { drop_empty_list(mut ctx, src, now)? }
         let did: u32 = if have_dst { dst_id } else { ctx.db.make(dst, .List, now)?.id }
+        ctx.db.watch_size(.List, did)
         insert_block(mut ctx, did, move block, to_left, cfg)
         note_push(mut ctx, dst, to_left)
         note_pop(mut ctx, src, from_left, left)

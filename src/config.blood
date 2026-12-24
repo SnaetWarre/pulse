@@ -2,7 +2,8 @@
 namespace pulse.config
 
 pub fn parse_memory_bytes(s: [u8]) -> Option<u64> {
-    if s.len() == 0u64 { return .None }
+    // Redis takes nothing for 0.
+    if s.len() == 0u64 { return .Some(0) }
     let n: u64 = 0
     let i: u64 = 0
     while i < s.len() {
