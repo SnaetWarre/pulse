@@ -1,6 +1,930 @@
-/// Bitmap commands. None exists yet.
+/// Bitmap commands.
 namespace pulse.cmd_bitmap
 
+priv const MSG_TOO_LONG: str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)"
+priv const MSG_BIT_OFFSET: str = "ERR bit offset is not an integer or out of range"
+priv const MSG_BIT_VALUE: str = "ERR bit is not an integer or out of range"
+priv const MSG_BF_TYPE: str = "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is."
+priv const MSG_BF_OVERFLOW: str = "ERR Invalid OVERFLOW type specified"
+
+fn max_bulk(ctx: pulse.ctx.Ctx) -> u64 { ctx.max_bulk_len }
+
+fn max_bits_kv(ctx: pulse.ctx.Ctx) -> (u64, u64) {
+    let m = max_bulk(ctx)
+    let bits = try { m.checked_mul(8u64)? } catch { std.Overflow { .. } => std.u64.MAX }
+    (m, bits)
+}
+
+@inline(always)
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_GETBIT => getbit(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_SETBIT => setbit(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_BITCOUNT => bitcount(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_BITPOS => bitpos(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_BITOP => bitop(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_BITFIELD => bitfield(mut ctx, mut ses, p, buf, now, mut out, false)?,
+        pulse.table.C_BITFIELD_RO => bitfield(mut ctx, mut ses, p, buf, now, mut out, true)?,
+        pulse.table.C_BITRANGEINTARRAY => bitrange(mut ctx, mut ses, p, buf, now, mut out)?,
+        _ => return .None,
+    })
+}
+
+fn range_mask(lo: u64, hi: u64) -> u8 {
+    let width = (hi - lo + 1u64).to_u16()
+    let bits = ((1u16 << width) - 1u16) << (7u64 - hi).to_u16()
+    bits.to_u8()
+}
+
+/// Number of set bits in `v` at absolute bit positions [from, to).
+fn count_bits(v: [u8], from: u64, to: u64) -> u64 {
+    if from >= to { return 0u64 }
+    let first = from / 8u64
+    let last = (to - 1u64) / 8u64
+    let sum: u64 = 0u64
+    if first == last {
+        let m = range_mask(from % 8u64, (to - 1u64) % 8u64)
+        return (v[first] & m).popcount().to_u64()
+    }
+    let lo = from % 8u64
+    let fm: u8 = if lo == 0u64 { 255u8 } else { 255u8 >> lo.to_u8() }
+    sum += (v[first] & fm).popcount().to_u64()
+    let hi = (to - 1u64) % 8u64
+    let lm: u8 = 255u8 << (7u64 - hi).to_u8()
+    sum += (v[last] & lm).popcount().to_u64()
+    let idx = first + 1u64
+    let total = sum
+    while idx + 64u64 <= last {
+        let w0 = std.bytes.load_u64_le(v, idx).popcount()
+        let w1 = std.bytes.load_u64_le(v, idx + 8u64).popcount()
+        let w2 = std.bytes.load_u64_le(v, idx + 16u64).popcount()
+        let w3 = std.bytes.load_u64_le(v, idx + 24u64).popcount()
+        let w4 = std.bytes.load_u64_le(v, idx + 32u64).popcount()
+        let w5 = std.bytes.load_u64_le(v, idx + 40u64).popcount()
+        let w6 = std.bytes.load_u64_le(v, idx + 48u64).popcount()
+        let w7 = std.bytes.load_u64_le(v, idx + 56u64).popcount()
+        total += w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7
+        idx += 64u64
+    }
+    while idx + 8u64 <= last {
+        total += std.bytes.load_u64_le(v, idx).popcount()
+        idx += 8u64
+    }
+    while idx < last {
+        total += v[idx].popcount().to_u64()
+        idx += 1u64
+    }
+    total
+}
+
+/// First bit equal to `target` in [from, to), or None. Works eight bytes at a time.
+fn find_bit(v: [u8], from: u64, to: u64, target: u8) -> Option<u64> {
+    if from >= to { return .None }
+    let first = from / 8u64
+    let last = (to - 1u64) / 8u64
+    if first == last {
+        let m = range_mask(from % 8u64, (to - 1u64) % 8u64)
+        let x: u8 = if target == 1u8 { v[first] & m } else { (~v[first]) & m }
+        if x != 0u8 {
+            return .Some(first * 8u64 + x.leading_zeros().to_u64())
+        }
+        return .None
+    }
+    let lo = from % 8u64
+    let fm: u8 = if lo == 0u64 { 255u8 } else { 255u8 >> lo.to_u8() }
+    let xf: u8 = if target == 1u8 { v[first] & fm } else { (~v[first]) & fm }
+    if xf != 0u8 {
+        return .Some(first * 8u64 + xf.leading_zeros().to_u64())
+    }
+    let idx = first + 1u64
+    while idx + 8u64 <= last {
+        let w = std.bytes.load_u64_be(v, idx)
+        let x: u64 = if target == 1u8 { w } else { ~w }
+        if x != 0u64 {
+            return .Some(idx * 8u64 + x.leading_zeros())
+        }
+        idx += 8u64
+    }
+    while idx < last {
+        let b = v[idx]
+        let x: u8 = if target == 1u8 { b } else { ~b }
+        if x != 0u8 {
+            return .Some(idx * 8u64 + x.leading_zeros().to_u64())
+        }
+        idx += 1u64
+    }
+    let hi = (to - 1u64) % 8u64
+    let lm: u8 = 255u8 << (7u64 - hi).to_u8()
+    let xl: u8 = if target == 1u8 { v[last] & lm } else { (~v[last]) & lm }
+    if xl != 0u8 {
+        return .Some(last * 8u64 + xl.leading_zeros().to_u64())
+    }
     .None
+}
+
+fn getbit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let (_, max_bits) = max_bits_kv(ctx)
+    let .Some(off0) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
+        return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET)
+    }
+    if off0 < 0i64 || off0.to_u64() >= max_bits {
+        return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET)
+    }
+    let off = off0.to_u64()
+    let bit: u8 = if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) {
+        let byte = off / 8u64
+        if byte >= v.len() { 0u8 } else { (v[byte] >> (7u64 - off % 8u64).to_u8()) & 1u8 }
+    } else { 0u8 }
+    pulse.resp.integer(mut out, bit.to_i64())
+    .Continue
+}
+
+fn setbit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let (max_len, max_bits) = max_bits_kv(ctx)
+    let .Some(off0) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
+        return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET)
+    }
+    if off0 < 0i64 || off0.to_u64() >= max_bits {
+        return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET)
+    }
+    let .Some(bv) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
+        return pulse.cmd.fail_with(mut out, MSG_BIT_VALUE)
+    }
+    if bv != 0i64 && bv != 1i64 {
+        return pulse.cmd.fail_with(mut out, MSG_BIT_VALUE)
+    }
+    let k = p.arg(buf, 1)
+    let res: pulse.db.BitResult = try {
+        ctx.db.str_setbit(k, off0.to_u64(), bv.to_u8(), now, max_len)?
+    } catch {
+        pulse.db.TooLong { .. } => return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET),
+        pulse.db.WrongType { .. } => fail pulse.db.WrongType {},
+    }
+    if res.created || res.old != bv.to_u8() {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_STRING, "setbit", k)
+    }
+    pulse.resp.integer(mut out, res.old.to_i64())
+    .Continue
+}
+
+fn count_all_bits(v: [u8]) -> u64 {
+    let n = v.len()
+    let idx: u64 = 0u64
+    let sum: u64 = 0u64
+    while idx + 64u64 <= n {
+        let w0 = std.bytes.load_u64_le(v, idx).popcount()
+        let w1 = std.bytes.load_u64_le(v, idx + 8u64).popcount()
+        let w2 = std.bytes.load_u64_le(v, idx + 16u64).popcount()
+        let w3 = std.bytes.load_u64_le(v, idx + 24u64).popcount()
+        let w4 = std.bytes.load_u64_le(v, idx + 32u64).popcount()
+        let w5 = std.bytes.load_u64_le(v, idx + 40u64).popcount()
+        let w6 = std.bytes.load_u64_le(v, idx + 48u64).popcount()
+        let w7 = std.bytes.load_u64_le(v, idx + 56u64).popcount()
+        sum += w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7
+        idx += 64u64
+    }
+    while idx + 8u64 <= n {
+        sum += std.bytes.load_u64_le(v, idx).popcount()
+        idx += 8u64
+    }
+    while idx < n {
+        sum += v[idx].popcount().to_u64()
+        idx += 1u64
+    }
+    sum
+}
+
+fn bitcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    if argc != 2u64 && argc != 4u64 && argc != 5u64 { return pulse.cmd.reply_syntax(mut out) }
+    let bit_unit = false
+    let start: i64 = 0i64
+    let stop: i64 = 0i64
+    if argc >= 4u64 {
+        let .Some(s) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
+            return pulse.cmd.reply_not_integer(mut out)
+        }
+        let .Some(e) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
+            return pulse.cmd.reply_not_integer(mut out)
+        }
+        start = s
+        stop = e
+    }
+    if argc == 5u64 {
+        let u = p.arg(buf, 4)
+        if pulse.cmd.name_is(u, "BIT") { bit_unit = true }
+        else if !pulse.cmd.name_is(u, "BYTE") { return pulse.cmd.reply_syntax(mut out) }
+    }
+    let maybe = ctx.db.get(p.arg(buf, 1), now)?
+    if maybe is .None {
+        pulse.resp.integer(mut out, 0)
+        return .Continue
+    }
+    let v = maybe ?? []
+    let len = v.len()
+    if argc == 2u64 {
+        let total: u64 = count_all_bits(v)
+        pulse.resp.integer(mut out, total.to_i64())
+        return .Continue
+    }
+    if start < 0i64 && stop < 0i64 && start > stop { pulse.resp.integer(mut out, 0); return .Continue }
+    // Resolve the inclusive range.
+    let mut_lo = start
+    let mut_hi = stop
+    let mut_from: u64 = 0u64
+    let mut_to: u64 = 0u64
+    if bit_unit {
+        let total_bits = len * 8u64
+        let n = total_bits.to_i64()
+        if mut_lo < 0i64 { mut_lo = mut_lo + n }
+        if mut_hi < 0i64 { mut_hi = mut_hi + n }
+        if mut_lo < 0i64 { mut_lo = 0i64 }
+        if mut_hi < 0i64 { mut_hi = 0i64 }
+        if mut_lo >= n || mut_lo > mut_hi { pulse.resp.integer(mut out, 0); return .Continue }
+        if mut_hi >= n { mut_hi = n - 1i64 }
+        mut_from = mut_lo.to_u64()
+        mut_to = (mut_hi + 1i64).to_u64()
+    } else {
+        let n = len.to_i64()
+        if mut_lo < 0i64 { mut_lo = mut_lo + n }
+        if mut_hi < 0i64 { mut_hi = mut_hi + n }
+        if mut_lo < 0i64 { mut_lo = 0i64 }
+        if mut_hi < 0i64 { mut_hi = 0i64 }
+        if mut_lo >= n || mut_lo > mut_hi { pulse.resp.integer(mut out, 0); return .Continue }
+        if mut_hi >= n { mut_hi = n - 1i64 }
+        mut_from = mut_lo.to_u64() * 8u64
+        mut_to = (mut_hi + 1i64).to_u64() * 8u64
+    }
+    let total = count_bits(v, mut_from, mut_to)
+    pulse.resp.integer(mut out, total.to_i64())
+    .Continue
+}
+
+fn bitpos(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    if argc > 6u64 { return pulse.cmd.reply_syntax(mut out) }
+    let bit_unit = false
+    let .Some(bv) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
+        return pulse.cmd.reply_not_integer(mut out)
+    }
+    if bv != 0i64 && bv != 1i64 {
+        return pulse.cmd.fail_with(mut out, "ERR The bit argument must be 1 or 0.")
+    }
+    let bit = bv.to_u8()
+    let has_start = argc >= 4u64
+    let has_end = argc >= 5u64
+    let mut_start: i64 = 0i64
+    let mut_end: i64 = 0i64
+    if has_start {
+        let .Some(s) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
+            return pulse.cmd.reply_not_integer(mut out)
+        }
+        mut_start = s
+    }
+    if argc == 6u64 {
+        let u = p.arg(buf, 5)
+        if pulse.cmd.name_is(u, "BIT") { bit_unit = true }
+        else if !pulse.cmd.name_is(u, "BYTE") { return pulse.cmd.reply_syntax(mut out) }
+    }
+    if has_end {
+        let .Some(e) = pulse.cmd.parse_int(p.arg(buf, 4)) else {
+            return pulse.cmd.reply_not_integer(mut out)
+        }
+        mut_end = e
+    }
+    let maybe = ctx.db.get(p.arg(buf, 1), now)?
+    if maybe is .None {
+        pulse.resp.integer(mut out, if bit == 0u8 { 0i64 } else { -1i64 })
+        return .Continue
+    }
+    let v = maybe ?? []
+    let len = v.len()
+    if len == 0u64 {
+        pulse.resp.integer(mut out, -1i64)
+        return .Continue
+    }
+    let total_bits = len * 8u64
+    let unit_bits: u64 = if bit_unit { 1u64 } else { 8u64 }
+    let total_units = if bit_unit { total_bits } else { len }
+    let from: u64 = 0u64
+    let to: u64 = total_bits
+    if has_start {
+        let n = total_units.to_i64()
+        if mut_start < 0i64 { mut_start = mut_start + n }
+        if mut_start < 0i64 { mut_start = 0i64 }
+        if mut_start >= n {
+            pulse.resp.integer(mut out, -1i64)
+            return .Continue
+        }
+        if has_end {
+            if mut_end < 0i64 { mut_end = mut_end + n }
+            if mut_end < 0i64 { mut_end = 0i64 }
+            if mut_start > mut_end {
+                pulse.resp.integer(mut out, -1i64)
+                return .Continue
+            }
+            if mut_end >= n { mut_end = n - 1i64 }
+        } else {
+            mut_end = n - 1i64
+        }
+        from = mut_start.to_u64() * unit_bits
+        to = (mut_end + 1i64).to_u64() * unit_bits
+    }
+    if find_bit(v, from, to, bit) is .Some(pos) {
+        pulse.resp.integer(mut out, pos.to_i64())
+        return .Continue
+    }
+    if bit == 0u8 && !has_end && to == total_bits {
+        pulse.resp.integer(mut out, total_bits.to_i64())
+    } else {
+        pulse.resp.integer(mut out, -1i64)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// BITOP
+
+fn apply_and(mut res: Vec<u8>, v: [u8], max: u64) {
+    let i: u64 = 0u64
+    let idx = 0u64
+    while idx + 8u64 <= v.len() && idx + 8u64 <= max {
+        let w = std.bytes.load_u64_le(res, idx) & std.bytes.load_u64_le(v, idx)
+        res.put_u64_le(idx, w)
+        idx += 8u64
+    }
+    while idx < v.len() && idx < max {
+        res[idx] = res[idx] & v[idx]
+        idx += 1u64
+    }
+    while idx < max {
+        res[idx] = 0u8
+        idx += 1u64
+    }
+    let _ = i
+}
+
+fn apply_or(mut res: Vec<u8>, v: [u8], max: u64) {
+    let idx: u64 = 0u64
+    let at = 0u64
+    while at + 8u64 <= v.len() && at + 8u64 <= max {
+        let w = std.bytes.load_u64_le(res, at) | std.bytes.load_u64_le(v, at)
+        res.put_u64_le(at, w)
+        at += 8u64
+    }
+    while at < v.len() && at < max {
+        res[at] = res[at] | v[at]
+        at += 1u64
+    }
+    let _ = (idx, max)
+}
+
+fn apply_xor(mut res: Vec<u8>, v: [u8], max: u64) {
+    let at = 0u64
+    while at + 8u64 <= v.len() && at + 8u64 <= max {
+        let w = std.bytes.load_u64_le(res, at) ^ std.bytes.load_u64_le(v, at)
+        res.put_u64_le(at, w)
+        at += 8u64
+    }
+    while at < v.len() && at < max {
+        res[at] = res[at] ^ v[at]
+        at += 1u64
+    }
+}
+
+fn apply_not(mut res: Vec<u8>, v: [u8]) {
+    let at = 0u64
+    while at + 8u64 <= v.len() {
+        let w = ~std.bytes.load_u64_le(v, at)
+        res.put_u64_le(at, w)
+        at += 8u64
+    }
+    while at < v.len() {
+        res[at] = ~v[at]
+        at += 1u64
+    }
+}
+
+fn bitop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let opn = p.arg(buf, 1)
+    let op: u8 = if pulse.cmd.name_is(opn, "AND") { 1u8 }
+        else if pulse.cmd.name_is(opn, "OR") { 2u8 }
+        else if pulse.cmd.name_is(opn, "XOR") { 3u8 }
+        else if pulse.cmd.name_is(opn, "NOT") { 4u8 }
+        else if pulse.cmd.name_is(opn, "DIFF") { 5u8 }
+        else if pulse.cmd.name_is(opn, "DIFF1") { 6u8 }
+        else if pulse.cmd.name_is(opn, "ANDOR") { 7u8 }
+        else if pulse.cmd.name_is(opn, "ONE") { 8u8 }
+        else { return pulse.cmd.reply_syntax(mut out) }
+    let argc = p.argc()
+    let nsrc = argc - 3u64
+    if op == 4u8 && nsrc != 1u64 {
+        return pulse.cmd.fail_with(mut out, "ERR BITOP NOT must be called with a single source key.")
+    }
+    if (op == 5u8 || op == 6u8 || op == 7u8) && nsrc < 2u64 {
+        if op == 5u8 { return pulse.cmd.fail_with(mut out, "ERR BITOP DIFF must be called with at least two source keys.") }
+        if op == 6u8 { return pulse.cmd.fail_with(mut out, "ERR BITOP DIFF1 must be called with at least two source keys.") }
+        return pulse.cmd.fail_with(mut out, "ERR BITOP ANDOR must be called with at least two source keys.")
+    }
+    let dst = p.arg(buf, 2)
+    let max: u64 = 0u64
+    let i: u64 = 0u64
+    while i < nsrc {
+        if ctx.db.get(p.arg(buf, 3u64 + i), now)? is .Some(v) {
+            if v.len() > max { max = v.len() }
+        }
+        i += 1u64
+    }
+    if max == 0u64 {
+        if ctx.db.remove(dst, now) {
+            ctx.changed(dst)
+            ctx.event(pulse.ctx.EV_GENERIC, "del", dst)
+        }
+        pulse.resp.integer(mut out, 0)
+        return .Continue
+    }
+    let res: Vec<u8> = if op == 1u8 { Vec.filled(max, 255u8) } else { Vec.filled(max, 0u8) }
+    if op == 8u8 {
+        let more: Vec<u8> = Vec.filled(max, 0u8)
+        let s: u64 = 0u64
+        while s < nsrc {
+            if ctx.db.get(p.arg(buf, 3u64 + s), now)? is .Some(v) {
+                let at: u64 = 0u64
+                let p1 = 0u64
+                while p1 + 8u64 <= v.len() {
+                    let ow = std.bytes.load_u64_le(res, p1)
+                    let mw = std.bytes.load_u64_le(more, p1)
+                    let w = std.bytes.load_u64_le(v, p1)
+                    more.put_u64_le(p1, mw | (ow & w))
+                    res.put_u64_le(p1, ow ^ w)
+                    p1 += 8u64
+                }
+                while p1 < v.len() {
+                    let b = v[p1]
+                    more[p1] = more[p1] | (res[p1] & b)
+                    res[p1] = res[p1] ^ b
+                    p1 += 1u64
+                }
+                let _ = at
+            }
+            s += 1u64
+        }
+        let j: u64 = 0u64
+        while j < max {
+            res[j] = res[j] & (~more[j])
+            j += 1u64
+        }
+    } else if op == 1u8 || op == 2u8 || op == 3u8 {
+        let s: u64 = 0u64
+        while s < nsrc {
+            if ctx.db.get(p.arg(buf, 3u64 + s), now)? is .Some(v) {
+                if op == 1u8 { apply_and(mut res, v, max) }
+                else if op == 2u8 { apply_or(mut res, v, max) }
+                else { apply_xor(mut res, v, max) }
+            } else if op == 1u8 {
+                apply_and(mut res, [], max)
+            }
+            s += 1u64
+        }
+    } else if op == 4u8 {
+        let v = ctx.db.get(p.arg(buf, 3), now)? ?? []
+        apply_not(mut res, v)
+    } else if op == 5u8 {
+        // DIFF: first & ~(OR of the rest)
+        if ctx.db.get(p.arg(buf, 3), now)? is .Some(v) {
+            res.copy_from_slice(0u64, v, 0u64, v.len())
+        }
+        let s: u64 = 1u64
+        while s < nsrc {
+            if ctx.db.get(p.arg(buf, 3u64 + s), now)? is .Some(v) {
+                let at: u64 = 0u64
+                let p1 = 0u64
+                while p1 + 8u64 <= v.len() {
+                    let rw = std.bytes.load_u64_le(res, p1) & (~std.bytes.load_u64_le(v, p1))
+                    res.put_u64_le(p1, rw)
+                    p1 += 8u64
+                }
+                while p1 < v.len() {
+                    res[p1] = res[p1] & (~v[p1])
+                    p1 += 1u64
+                }
+                let _ = at
+            }
+            s += 1u64
+        }
+    } else if op == 6u8 {
+        // DIFF1: (~first) & OR(rest)
+        let s: u64 = 1u64
+        while s < nsrc {
+            if ctx.db.get(p.arg(buf, 3u64 + s), now)? is .Some(v) {
+                apply_or(mut res, v, max)
+            }
+            s += 1u64
+        }
+        if ctx.db.get(p.arg(buf, 3), now)? is .Some(v) {
+            let p1 = 0u64
+            while p1 + 8u64 <= v.len() {
+                let rw = std.bytes.load_u64_le(res, p1) & (~std.bytes.load_u64_le(v, p1))
+                res.put_u64_le(p1, rw)
+                p1 += 8u64
+            }
+            while p1 < v.len() {
+                res[p1] = res[p1] & (~v[p1])
+                p1 += 1u64
+            }
+        }
+    } else if op == 7u8 {
+        // ANDOR: first & OR(rest)
+        let s: u64 = 1u64
+        while s < nsrc {
+            if ctx.db.get(p.arg(buf, 3u64 + s), now)? is .Some(v) {
+                apply_or(mut res, v, max)
+            }
+            s += 1u64
+        }
+        let first: [u8] = if ctx.db.get(p.arg(buf, 3), now)? is .Some(v) { v } else { [] }
+        let p1 = 0u64
+        while p1 + 8u64 <= first.len() {
+            let rw = std.bytes.load_u64_le(res, p1) & std.bytes.load_u64_le(first, p1)
+            res.put_u64_le(p1, rw)
+            p1 += 8u64
+        }
+        while p1 < first.len() {
+            res[p1] = res[p1] & first[p1]
+            p1 += 1u64
+        }
+        while p1 < max {
+            res[p1] = 0u8
+            p1 += 1u64
+        }
+    }
+    ctx.db.set(dst, res.view_of(), 0)
+    ctx.changed(dst)
+    ctx.event(pulse.ctx.EV_STRING, "set", dst)
+    pulse.resp.integer(mut out, max.to_i64())
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// BITFIELD / BITFIELD_RO
+
+@derive(Copy)
+struct BfOp {
+    kind: u8
+    signed: bool
+    bits: u8
+    offset: u64
+    val: i64
+    overflow: u8
+}
+
+@derive(Copy)
+struct Enc {
+    bits: u8
+    signed: bool
+}
+
+fn parse_encoding(s: [u8]) -> Option<Enc> {
+    let n = s.len()
+    if n < 2u64 || n > 3u64 { return .None }
+    let signed = if s[0] == 'i' { true } else if s[0] == 'u' { false } else { return .None }
+    let w: u32 = 0u32
+    let i: u64 = 1u64
+    while i < n {
+        let c = s[i]
+        if c < '0' || c > '9' { return .None }
+        w = w * 10u32 + (c - '0').to_u32()
+        i += 1u64
+    }
+    if w == 0u32 { return .None }
+    if signed {
+        if w > 64u32 { return .None }
+    } else {
+        if w > 63u32 { return .None }
+    }
+    .Some(Enc { bits: w.to_u8(), signed: signed })
+}
+
+fn parse_bitoffset(s: [u8], width: u8, max_bits: u64) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let mult = s[0] == '#'
+    let start: u64 = if mult { 1u64 } else { 0u64 }
+    if start >= n { return .None }
+    let .Some(v) = pulse.cmd.parse_int(s[start..]) else { return .None }
+    if v < 0i64 { return .None }
+    let off: u64 = if mult {
+        let p = try { v.to_u64().checked_mul(width.to_u64())? } catch { std.Overflow { .. } => return .None }
+        p
+    } else { v.to_u64() }
+    if off >= max_bits { return .None }
+    .Some(off)
+}
+
+/// Reads `bits` bits from bit `offset`, most significant first. Bytes past the end are zero.
+fn read_field(data: [u8], offset: u64, bits: u8, signed: bool) -> i64 {
+    let w = bits.to_u64()
+    let acc: u64 = 0u64
+    let at = offset
+    let left = w
+    while left > 0u64 {
+        let skip = at % 8u64
+        let take = pulse.cmd.least(8u64 - skip, left)
+        let b: u64 = if at / 8u64 < data.len() { data[at / 8u64].to_u64() } else { 0u64 }
+        acc = (acc << take) | ((b >> (8u64 - skip - take)) & ((1u64 << take) - 1u64))
+        at += take
+        left -= take
+    }
+    if signed && bits < 64u8 && (acc & (1u64 << (w - 1u64))) != 0u64 {
+        acc = acc | ~((1u64 << w) - 1u64)
+    }
+    acc.to_i64()
+}
+
+fn write_field(mut data: Vec<u8>, offset: u64, bits: u8, pattern: u64) {
+    let at = offset
+    let left = bits.to_u64()
+    while left > 0u64 {
+        let skip = at % 8u64
+        let take = pulse.cmd.least(8u64 - skip, left)
+        let ones = (1u64 << take) - 1u64
+        let shift = 8u64 - skip - take
+        let b = data[at / 8u64].to_u64()
+        let part = (pattern >> (left - take)) & ones
+        data[at / 8u64] = ((b & ~(ones << shift)) | (part << shift)).to_u8()
+        at += take
+        left -= take
+    }
+}
+
+fn field_interpret(pattern: u64, bits: u8, signed: bool, mask: u64) -> i64 {
+    let w = bits.to_u64()
+    if signed && bits < 64u8 && (pattern & (1u64 << (w - 1u64))) != 0u64 {
+        return (pattern | ~mask).to_i64()
+    }
+    pattern.to_i64()
+}
+
+fn enc_range(bits: u8, signed: bool) -> (i64, i64, u64) {
+    let w = bits.to_u64()
+    let mask: u64 = if w == 64u64 { std.u64.MAX } else { (1u64 << w) - 1u64 }
+    if signed {
+        if w == 64u64 { return (std.i64.MIN, std.i64.MAX, mask) }
+        let half = (1u64 << (w - 1u64)).to_i64()
+        (-half, half - 1i64, mask)
+    } else {
+        (0i64, mask.to_i64(), mask)
+    }
+}
+
+fn bitfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, ro: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let (_, max_bits) = max_bits_kv(ctx)
+    let ops: Vec<BfOp> = []
+    let overflow: u8 = 0u8
+    let i: u64 = 2u64
+    while i < argc {
+        let tok = p.arg(buf, i)
+        if pulse.cmd.name_is(tok, "OVERFLOW") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let m = p.arg(buf, i + 1u64)
+            if pulse.cmd.name_is(m, "WRAP") { overflow = 0u8 }
+            else if pulse.cmd.name_is(m, "SAT") { overflow = 1u8 }
+            else if pulse.cmd.name_is(m, "FAIL") { overflow = 2u8 }
+            else { return pulse.cmd.fail_with(mut out, MSG_BF_OVERFLOW) }
+            i += 2u64
+        } else if pulse.cmd.name_is(tok, "GET") {
+            if i + 2u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(enc) = parse_encoding(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, MSG_BF_TYPE)
+            }
+            let .Some(off) = parse_bitoffset(p.arg(buf, i + 2u64), enc.bits, max_bits) else {
+                return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET)
+            }
+            ops.push(BfOp { kind: 1u8, signed: enc.signed, bits: enc.bits, offset: off, val: 0i64, overflow: overflow })
+            i += 3u64
+        } else if pulse.cmd.name_is(tok, "SET") || pulse.cmd.name_is(tok, "INCRBY") {
+            if i + 3u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(enc) = parse_encoding(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, MSG_BF_TYPE)
+            }
+            let .Some(off) = parse_bitoffset(p.arg(buf, i + 2u64), enc.bits, max_bits) else {
+                return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET)
+            }
+            let .Some(val) = pulse.cmd.parse_int(p.arg(buf, i + 3u64)) else {
+                return pulse.cmd.reply_not_integer(mut out)
+            }
+            if ro { return pulse.cmd.fail_with(mut out, "ERR BITFIELD_RO only supports the GET subcommand") }
+            ops.push(BfOp {
+                kind: if pulse.cmd.name_is(tok, "SET") { 2u8 } else { 3u8 },
+                signed: enc.signed, bits: enc.bits, offset: off, val: val, overflow: overflow,
+            })
+            i += 4u64
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+    }
+    let k = p.arg(buf, 1)
+    let reads_only = true
+    for op in ops { if op.kind != 1u8 { reads_only = false } }
+    if reads_only {
+        let view: [u8] = ctx.db.get(k, now)? ?? []
+        pulse.resp.array(mut out, ops.len())
+        for op in ops { pulse.resp.integer(mut out, read_field(view, op.offset, op.bits, op.signed)) }
+        return .Continue
+    }
+    // Each operation edits a copy of the at most nine bytes it touches, so the
+    // cost does not depend on the length of the string.
+    let win: Vec<u8> = Vec.with_capacity(9u64)
+    let wrote = false
+    pulse.resp.array(mut out, ops.len())
+    for op in ops {
+        let first = op.offset / 8u64
+        let end = (op.offset + op.bits.to_u64() + 7u64) / 8u64
+        let bit = op.offset % 8u64
+        win.clear()
+        let data: [u8] = ctx.db.get(k, now)? ?? []
+        let have = data.len()
+        if first < have { win.push_bytes(data[first .. pulse.cmd.least(end, have)]) }
+        win.resize_u8(end - first, 0u8)
+        if op.kind == 1u8 {
+            pulse.resp.integer(mut out, read_field(win.view_of(), bit, op.bits, op.signed))
+            continue
+        }
+        let (lo, hi, mask) = enc_range(op.bits, op.signed)
+        let old = read_field(win.view_of(), bit, op.bits, op.signed)
+        // None: OVERFLOW FAIL refused it.
+        let next: Option<i64> = Option.None
+        if op.kind == 2u8 {
+            if op.val >= lo && op.val <= hi { next = .Some(op.val) }
+            else if op.overflow == 0u8 { next = .Some(field_interpret(op.val.to_u64() & mask, op.bits, op.signed, mask)) }
+            else if op.overflow == 1u8 {
+                // An unsigned field reads a negative value as a huge one. A signed
+                // one so low that hi - value passes 2^63 - 1 gets hi as well.
+                let flips = op.val <= hi - 9223372036854775807i64 - 1i64
+                next = .Some(if op.signed && op.val < lo && !flips { lo } else { hi })
+            }
+        } else {
+            let sum: Option<i64> = try { Option.Some(old.checked_add(op.val)?) } catch { std.Overflow { .. } => Option.None }
+            let fits = if sum is .Some(v) { v >= lo && v <= hi } else { false }
+            if fits { next = sum }
+            else if op.overflow == 0u8 {
+                next = .Some(field_interpret(old.to_u64().wrapping_add(op.val.to_u64()) & mask, op.bits, op.signed, mask))
+            }
+            else if op.overflow == 1u8 { next = .Some(if op.val > 0i64 { hi } else { lo }) }
+        }
+        let edits = end > have
+        if next is .Some(v) {
+            if v != old { edits = true }
+            write_field(mut win, bit, op.bits, v.to_u64() & mask)
+            pulse.resp.integer(mut out, if op.kind == 2u8 { old } else { v })
+        } else {
+            pulse.resp.null_bulk_resp(mut out, ses.resp)
+        }
+        if edits {
+            wrote = true
+            // Parsing checked the offset, so with no limit here TooLong cannot happen.
+            try { let _ = ctx.db.str_setrange(k, first, win.view_of(), now, 18446744073709551615u64)? } catch {
+                pulse.db.TooLong { .. } => return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET),
+                pulse.db.WrongType { .. } => fail pulse.db.WrongType {},
+            }
+        }
+    }
+    if wrote {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_STRING, "setbit", k)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// BITRANGEINTARRAY
+
+fn byte_limit_count(v: [u8], from_bit: u64, to_bit: u64, zeros: bool, lim: u64) -> u64 {
+    let acc: u64 = 0u64
+    let start = from_bit / 8u64
+    let end = to_bit / 8u64
+    let i = start
+    while i < end {
+        let b = v[i]
+        let cnt: u64 = if zeros { 8u64 - b.popcount().to_u64() } else { b.popcount().to_u64() }
+        if acc + cnt >= lim { return acc + cnt }
+        acc += cnt
+        i += 1u64
+    }
+    acc
+}
+
+fn emit_offsets(v: [u8], from_bit: u64, to_bit: u64, zeros: bool, count: u64, mut out: std.bytes.Bytes) {
+    if count == 0u64 { return }
+    let emitted: u64 = 0u64
+    let first = from_bit / 8u64
+    let last = (to_bit - 1u64) / 8u64
+    let byte = first
+    while byte <= last {
+        let b = v[byte]
+        let skip = if zeros { b == 255u8 } else { b == 0u8 }
+        if !skip {
+            let lo: u64 = if byte == first { from_bit % 8u64 } else { 0u64 }
+            let hi: u64 = if byte == last { (to_bit - 1u64) % 8u64 } else { 7u64 }
+            let bo = lo
+            while bo <= hi && emitted < count {
+                let bit = (b >> (7u64 - bo).to_u8()) & 1u8
+                let hit = if zeros { bit == 0u8 } else { bit == 1u8 }
+                if hit {
+                    pulse.resp.integer(mut out, (byte * 8u64 + bo).to_i64())
+                    emitted += 1u64
+                }
+                bo += 1u64
+            }
+            if emitted >= count { return }
+        }
+        if byte == last { break }
+        byte += 1u64
+    }
+}
+
+fn bitrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let .Some(start0) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
+        return pulse.cmd.reply_not_integer(mut out)
+    }
+    let .Some(end0) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
+        return pulse.cmd.reply_not_integer(mut out)
+    }
+    let bit_unit = false
+    let zeros = false
+    let has_limit = false
+    let limit: i64 = 0i64
+    let i: u64 = 4u64
+    while i < argc {
+        let tok = p.arg(buf, i)
+        if pulse.cmd.name_is(tok, "BYTE") {
+            bit_unit = false
+            i += 1u64
+        } else if pulse.cmd.name_is(tok, "BIT") {
+            bit_unit = true
+            i += 1u64
+        } else if pulse.cmd.name_is(tok, "ZEROS") {
+            zeros = true
+            i += 1u64
+        } else if pulse.cmd.name_is(tok, "LIMIT") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.reply_not_integer(mut out)
+            }
+            if v < 0i64 { return pulse.cmd.fail_with(mut out, "ERR LIMIT can't be negative") }
+            has_limit = true
+            limit = v
+            i += 2u64
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+    }
+    let maybe = ctx.db.get(p.arg(buf, 1), now)?
+    if maybe is .None {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    let v = maybe ?? []
+    let len = v.len()
+    if len == 0u64 {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    let bits_total = len * 8u64
+    let total_units = if bit_unit { bits_total } else { len }
+    let n = total_units.to_i64()
+    let lo = start0
+    let hi = end0
+    if lo < 0i64 && hi < 0i64 && lo > hi {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    if lo < 0i64 { lo = lo + n }
+    if hi < 0i64 { hi = hi + n }
+    if lo < 0i64 { lo = 0i64 }
+    if hi < 0i64 { hi = 0i64 }
+    if lo >= n || lo > hi {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    if hi >= n { hi = n - 1i64 }
+    let from_bit = if bit_unit { lo.to_u64() } else { lo.to_u64() * 8u64 }
+    let to_bit = if bit_unit { (hi + 1i64).to_u64() } else { (hi + 1i64).to_u64() * 8u64 }
+    let ones = count_bits(v, from_bit, to_bit)
+    let total: u64 = if zeros { (to_bit - from_bit) - ones } else { ones }
+    let count: u64 = if has_limit {
+        let lim = limit.to_u64()
+        if lim == 0u64 { 0u64 }
+        else if bit_unit {
+            if total < lim { total } else { lim }
+        } else {
+            byte_limit_count(v, from_bit, to_bit, zeros, lim)
+        }
+    } else { total }
+    pulse.resp.array(mut out, count)
+    emit_offsets(v, from_bit, to_bit, zeros, count, mut out)
+    .Continue
 }

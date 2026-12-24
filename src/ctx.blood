@@ -130,6 +130,8 @@ pub struct Ctx {
     pub dirty: u64 = 0
     pub keyspace_hits: u64 = 0
     pub keyspace_misses: u64 = 0
+    /// Cached proto-max-bulk-len, refreshed by CONFIG SET.
+    pub max_bulk_len: u64 = 536870912
     pub db: pulse.db.Db
     pub config: Vec<ConfigEntry> = []
     pub watches: Vec<WatchKey> = []
@@ -230,6 +232,7 @@ pub fn Ctx.config_set(mut ctx: Ctx, name: [u8], value: str) -> bool {
         if ctx.config[i].name.len == name.len() && eq_ci(name, ctx.config[i].name) {
             ctx.config[i].value = value.clone()
             if eq_ci(name, "notify-keyspace-events") { ctx.refresh_notify() }
+            if eq_ci(name, "proto-max-bulk-len") { ctx.max_bulk_len = ctx.config_u64(name) }
             if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
             if ctx.notify_flags != 0u32 { ctx.has_hooks = true }
             return true
@@ -239,6 +242,7 @@ pub fn Ctx.config_set(mut ctx: Ctx, name: [u8], value: str) -> bool {
         if d.name.len == name.len() && eq_ci(name, d.name) {
             ctx.config.push(ConfigEntry { name: d.name.clone(), value: value.clone() })
             if eq_ci(name, "notify-keyspace-events") { ctx.refresh_notify() }
+            if eq_ci(name, "proto-max-bulk-len") { ctx.max_bulk_len = ctx.config_u64(name) }
             if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
             if ctx.notify_flags != 0u32 { ctx.has_hooks = true }
             return true

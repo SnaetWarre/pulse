@@ -1,0 +1,410 @@
+namespace pulse.cmd_bitmap
+
+priv fn new_db() -> pulse.db.Db {
+    pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+}
+
+priv fn rq(args: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_str(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a.view_of())
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> (Vec<u8>, pulse.cmd.Action) needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let out = std.bytes.Bytes.new()
+    let act = pulse.cmd.exec(mut db, p, req, now, mut out)
+    p.finish()
+    (out.into_vec(), act)
+}
+
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let pair = feed(mut db, req, now)
+    pair.0
+}
+
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
+    let got = run(mut db, req, now)
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+priv fn expect_bulk(mut db: pulse.db.Db, req: [u8], now: i64, data: [u8]) needs { std.test.Asserts } {
+    let want = std.bytes.Bytes.new()
+    want.push_str("$")
+    want.push_u64(data.len())
+    want.push_str("\r\n")
+    want.push_bytes(data)
+    want.push_str("\r\n")
+    expect(mut db, req, now, want.view_of())
+}
+
+priv fn run_cfg(mut db: pulse.db.Db, req: [u8], now: i64, max_len: str) -> Vec<u8> needs { std.test.Asserts } {
+    let ctx = pulse.cmd.lend(mut db, now)
+    let _ = ctx.config_set(b"proto-max-bulk-len", max_len)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, now, mut out)
+    p.finish()
+    pulse.cmd.give_back(mut ctx, mut db)
+    out.into_vec()
+}
+
+test "getbit and setbit" {
+    let db = new_db()
+    expect(mut db, rq(["GETBIT", "missing", "0"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SETBIT", "b", "0", "1"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SETBIT", "b", "7", "1"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SETBIT", "b", "100", "1"]), 1000, b":0\r\n")
+    expect_bulk(mut db, rq(["GET", "b"]), 1000, b"\x81\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08")
+    expect(mut db, rq(["GETBIT", "b", "0"]), 1000, b":1\r\n")
+    expect(mut db, rq(["GETBIT", "b", "1"]), 1000, b":0\r\n")
+    expect(mut db, rq(["GETBIT", "b", "100"]), 1000, b":1\r\n")
+    expect(mut db, rq(["GETBIT", "b", "1000"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SETBIT", "b", "0", "0"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SETBIT", "b", "0", "1"]), 1000, b":0\r\n")
+    expect(mut db, rq(["STRLEN", "b"]), 1000, b":13\r\n")
+    expect(mut db, rq(["SETBIT", "empty", "0", "0"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "empty"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STRLEN", "empty"]), 1000, b":1\r\n")
+    // Invalid offsets and bits.
+    for bad in ["abc", "-1", "4294967296", "9223372036854775807"] {
+        let req = rq(["GETBIT", "b", bad.clone()])
+        expect(mut db, req, 1000, b"-ERR bit offset is not an integer or out of range\r\n")
+        let req2 = rq(["SETBIT", "b", bad.clone(), "1"])
+        expect(mut db, req2, 1000, b"-ERR bit offset is not an integer or out of range\r\n")
+    }
+    for bad in ["abc", "-1", "2", "01"] {
+        let req = rq(["SETBIT", "b", "0", bad.clone()])
+        expect(mut db, req, 1000, b"-ERR bit is not an integer or out of range\r\n")
+    }
+    // Max offset follows proto-max-bulk-len.
+    assert std.bytes.eq(run_cfg(mut db, rq(["GETBIT", "b", "8"]), 1000, "1").view_of(), b"-ERR bit offset is not an integer or out of range\r\n")
+    assert std.bytes.eq(run_cfg(mut db, rq(["SETBIT", "b", "8", "1"]), 1000, "1").view_of(), b"-ERR bit offset is not an integer or out of range\r\n")
+    assert std.bytes.eq(run_cfg(mut db, rq(["SETBIT", "b", "7", "1"]), 1000, "1").view_of(), b":1\r\n")
+    // Wrong types and arity.
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["GETBIT", "l", "0"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SETBIT", "l", "0", "1"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["GETBIT", "b"]), 1000, b"-ERR wrong number of arguments for 'getbit' command\r\n")
+    expect(mut db, rq(["SETBIT", "b", "0"]), 1000, b"-ERR wrong number of arguments for 'setbit' command\r\n")
+}
+
+test "bitcount byte bit ranges and word widths" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "k", "foobar"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITCOUNT", "k"]), 1000, b":26\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "0", "0"]), 1000, b":4\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "1", "1"]), 1000, b":6\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "0", "-1"]), 1000, b":26\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "0", "0", "BYTE"]), 1000, b":4\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "0", "0", "BIT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "5", "30", "BIT"]), 1000, b":17\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "-1", "-1"]), 1000, b":4\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "-100", "100"]), 1000, b":26\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "100", "200"]), 1000, b":0\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "5", "2"]), 1000, b":0\r\n")
+    expect(mut db, rq(["BITCOUNT", "missing"]), 1000, b":0\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "0", "1", "bit"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "abc", "1"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "0", "1", "BOGUS"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "0"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BITCOUNT", "k", "0", "1", "BYTE", "X"]), 1000, b"-ERR syntax error\r\n")
+    // Multi-word popcount crossing the 8-byte chunk boundary.
+    let v: Vec<u8> = [255u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 1u8]
+    let req = rqb([b"SET".to_vec(), b"w".to_vec(), v])
+    expect(mut db, req.view_of(), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITCOUNT", "w"]), 1000, b":65\r\n")
+    expect(mut db, rq(["BITCOUNT", "w", "1", "8"]), 1000, b":56\r\n")
+    expect(mut db, rq(["BITCOUNT", "w", "1", "8", "BYTE"]), 1000, b":56\r\n")
+    expect(mut db, rq(["BITCOUNT", "w", "8", "79", "BIT"]), 1000, b":57\r\n")
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITCOUNT", "l"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["BITCOUNT", "l", "abc", "1"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+}
+
+test "bitpos ranges and virtual zero" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "k", "foobar"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITPOS", "k", "0"]), 1000, b":0\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "0"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "2"]), 1000, b":17\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "0", "-1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "0", "0", "BYTE"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "0", "7", "BIT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "5", "30", "BIT"]), 1000, b":5\r\n")
+    expect(mut db, rq(["BITPOS", "k", "0", "5", "30", "BIT"]), 1000, b":7\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "0", "0", "BIT"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["BITPOS", "k", "0", "0", "0", "BIT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["BITPOS", "missing", "1"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["BITPOS", "missing", "0"]), 1000, b":0\r\n")
+    expect(mut db, rq(["BITPOS", "missing", "0", "5"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "e", ""]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITPOS", "e", "0"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["BITPOS", "e", "1"]), 1000, b":-1\r\n")
+    let ones: Vec<u8> = [255u8, 255u8]
+    let req = rqb([b"SET".to_vec(), b"ones".to_vec(), ones])
+    expect(mut db, req.view_of(), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITPOS", "ones", "0"]), 1000, b":16\r\n")
+    expect(mut db, rq(["BITPOS", "ones", "0", "0"]), 1000, b":16\r\n")
+    expect(mut db, rq(["BITPOS", "ones", "0", "1"]), 1000, b":16\r\n")
+    expect(mut db, rq(["BITPOS", "ones", "0", "2"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["BITPOS", "ones", "0", "0", "-1"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["BITPOS", "ones", "0", "0", "1"]), 1000, b":-1\r\n")
+    let zero: Vec<u8> = [0u8, 0u8]
+    let req2 = rqb([b"SET".to_vec(), b"zero".to_vec(), zero])
+    expect(mut db, req2.view_of(), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITPOS", "zero", "1"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["BITPOS", "zero", "0", "0"]), 1000, b":0\r\n")
+    // Errors.
+    expect(mut db, rq(["BITPOS", "k", "2"]), 1000, b"-ERR The bit argument must be 1 or 0.\r\n")
+    expect(mut db, rq(["BITPOS", "k", "-1"]), 1000, b"-ERR The bit argument must be 1 or 0.\r\n")
+    expect(mut db, rq(["BITPOS", "k", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITPOS", "k", "1", "0", "-1", "BOGUS"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BITPOS", "k"]), 1000, b"-ERR wrong number of arguments for 'bitpos' command\r\n")
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITPOS", "l", "1"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+}
+
+test "bitop operators and destination rules" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "a", "abc"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "b", "abd"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "short", "xy"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITOP", "AND", "d", "a", "b"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"ab`")
+    expect(mut db, rq(["BITOP", "OR", "d", "a", "b"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"abg")
+    expect(mut db, rq(["BITOP", "XOR", "d", "a", "b"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x00\x00\x07")
+    expect(mut db, rq(["BITOP", "NOT", "d", "a"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x9e\x9d\x9c")
+    // Shorter sources are zero padded to the longest source.
+    expect(mut db, rq(["BITOP", "AND", "d", "a", "short"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"``\x00")
+    expect(mut db, rq(["BITOP", "OR", "d", "a", "short"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"y{c")
+    expect(mut db, rq(["BITOP", "XOR", "d", "a", "short"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x19\x1bc")
+    // Missing sources are zero; a zero-length result deletes the destination.
+    expect(mut db, rq(["BITOP", "AND", "d", "a", "missing"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x00\x00\x00")
+    expect(mut db, rq(["BITOP", "AND", "d", "missing"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "d"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "d", "old"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITOP", "NOT", "d", "missing"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "d"]), 1000, b":0\r\n")
+    // DIFF, DIFF1, ANDOR, ONE.
+    expect(mut db, rq(["BITOP", "DIFF", "d", "a", "b"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x00\x00\x03")
+    expect(mut db, rq(["BITOP", "DIFF1", "d", "a", "b"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x00\x00\x04")
+    expect(mut db, rq(["BITOP", "ANDOR", "d", "a", "b"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"ab`")
+    expect(mut db, rq(["BITOP", "ONE", "d", "a", "b"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x00\x00\x07")
+    expect(mut db, rq(["BITOP", "ONE", "d", "a"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"abc")
+    // Multi-key truth combinations across 8-byte words.
+    expect(mut db, rqb([b"SET".to_vec(), b"x".to_vec(), b"\x0f".to_vec()]), 1000, b"+OK\r\n")
+    expect(mut db, rqb([b"SET".to_vec(), b"y".to_vec(), b"\x33".to_vec()]), 1000, b"+OK\r\n")
+    expect(mut db, rqb([b"SET".to_vec(), b"z".to_vec(), b"\x55".to_vec()]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITOP", "DIFF", "d", "x", "y", "z"]), 1000, b":1\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x08")
+    expect(mut db, rq(["BITOP", "DIFF1", "d", "x", "y", "z"]), 1000, b":1\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x70")
+    expect(mut db, rq(["BITOP", "ANDOR", "d", "x", "y", "z"]), 1000, b":1\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x07")
+    expect(mut db, rq(["BITOP", "ONE", "d", "x", "y", "z"]), 1000, b":1\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"\x68")
+    // Destination as a source is read before it is replaced.
+    expect(mut db, rq(["SET", "self", "abc"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITOP", "NOT", "self", "self"]), 1000, b":3\r\n")
+    expect_bulk(mut db, rq(["GET", "self"]), 1000, b"\x9e\x9d\x9c")
+    // Errors and wrong types leave the destination alone.
+    expect(mut db, rq(["SET", "d", "old"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITOP", "DIFF", "d", "a"]), 1000, b"-ERR BITOP DIFF must be called with at least two source keys.\r\n")
+    expect(mut db, rq(["BITOP", "DIFF1", "d", "a"]), 1000, b"-ERR BITOP DIFF1 must be called with at least two source keys.\r\n")
+    expect(mut db, rq(["BITOP", "ANDOR", "d", "a"]), 1000, b"-ERR BITOP ANDOR must be called with at least two source keys.\r\n")
+    expect(mut db, rq(["BITOP", "NOT", "d", "a", "b"]), 1000, b"-ERR BITOP NOT must be called with a single source key.\r\n")
+    expect(mut db, rq(["BITOP", "BOGUS", "d", "a"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BITOP", "AND", "d"]), 1000, b"-ERR wrong number of arguments for 'bitop' command\r\n")
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITOP", "AND", "d", "a", "l"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect_bulk(mut db, rq(["GET", "d"]), 1000, b"old")
+}
+
+test "bitfield and bitfield_ro" {
+    let db = new_db()
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "u8", "0", "255"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8", "0"]), 1000, b"*1\r\n:255\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "i8", "0"]), 1000, b"*1\r\n:-1\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "i8", "8", "-1"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8", "8", "GET", "u8", "0"]), 1000, b"*2\r\n:255\r\n:255\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u16", "0"]), 1000, b"*1\r\n:65535\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u32", "0"]), 1000, b"*1\r\n:4294901760\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8", "#1"]), 1000, b"*1\r\n:255\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "u8", "0", "256"]), 1000, b"*1\r\n:255\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8", "0"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "i8", "0", "128"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "i8", "0"]), 1000, b"*1\r\n:-128\r\n")
+    // INCRBY with wrap, sat and fail.
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "u8", "0", "250"]), 1000, b"*1\r\n:128\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "WRAP", "INCRBY", "u8", "0", "10"]), 1000, b"*1\r\n:4\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "300"]), 1000, b"*1\r\n$-1\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8", "0"]), 1000, b"*1\r\n:4\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "10"]), 1000, b"*1\r\n:14\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "1000"]), 1000, b"*1\r\n:255\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "i8", "0", "100"]), 1000, b"*1\r\n:-1\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "SAT", "INCRBY", "i8", "0", "200"]), 1000, b"*1\r\n:127\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "SAT", "INCRBY", "i8", "0", "-1000"]), 1000, b"*1\r\n:-128\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "WRAP", "INCRBY", "i8", "0", "100"]), 1000, b"*1\r\n:-28\r\n")
+    // Signed and unsigned 64-bit bounds, multiple replies, and zero ops.
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "i64", "0", "9223372036854775807"]), 1000, b"*1\r\n:-1945836514000764928\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "SAT", "INCRBY", "i64", "0", "1"]), 1000, b"*1\r\n:9223372036854775807\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "u32", "0", "-1"]), 1000, b"*1\r\n:2147483647\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "i32", "0"]), 1000, b"*1\r\n:-1\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "u8", "0", "1", "INCRBY", "u8", "0", "1", "GET", "u8", "0"]), 1000, b"*3\r\n:255\r\n:2\r\n:2\r\n")
+    expect(mut db, rq(["BITFIELD", "bf"]), 1000, b"*0\r\n")
+    let missing = run(mut db, rq(["BITFIELD", "missing", "GET", "u8", "0"]), 1000)
+    assert std.bytes.eq(missing.view_of(), b"*1\r\n:0\r\n")
+    expect(mut db, rq(["BITFIELD", "created", "SET", "u8", "0", "0"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["EXISTS", "created"]), 1000, b":1\r\n")
+    // A failed write still creates/extends the string, as in the reference.
+    assert std.bytes.eq(run(mut db, rq(["BITFIELD", "failed", "OVERFLOW", "FAIL", "INCRBY", "u8", "0", "-1"]), 1000).view_of(), b"*1\r\n$-1\r\n")
+    expect(mut db, rq(["EXISTS", "failed"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STRLEN", "failed"]), 1000, b":1\r\n")
+    // RO accepts GET and OVERFLOW, rejects writes after validating arguments.
+    expect(mut db, rq(["BITFIELD_RO", "bf", "GET", "u8", "0", "GET", "u8", "8"]), 1000, b"*2\r\n:2\r\n:255\r\n")
+    expect(mut db, rq(["BITFIELD_RO", "bf", "OVERFLOW", "SAT", "GET", "u8", "0"]), 1000, b"*1\r\n:2\r\n")
+    expect(mut db, rq(["BITFIELD_RO", "bf", "SET", "u8", "0", "1"]), 1000, b"-ERR BITFIELD_RO only supports the GET subcommand\r\n")
+    expect(mut db, rq(["BITFIELD_RO", "bf", "SET", "bad", "0", "1"]), 1000, b"-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+    expect(mut db, rq(["BITFIELD_RO", "bf", "INCRBY", "u8", "0", "1"]), 1000, b"-ERR BITFIELD_RO only supports the GET subcommand\r\n")
+    // Errors.
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u64", "0"]), 1000, b"-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "U8", "0"]), 1000, b"-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u0", "0"]), 1000, b"-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8", "-1"]), 1000, b"-ERR bit offset is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8", "abc"]), 1000, b"-ERR bit offset is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8", "#-1"]), 1000, b"-ERR bit offset is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "OVERFLOW", "BOGUS", "SET", "u8", "0", "1"]), 1000, b"-ERR Invalid OVERFLOW type specified\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "SET", "u8", "0", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "GET", "u8"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BITFIELD", "bf", "BOGUS", "u8", "0"]), 1000, b"-ERR syntax error\r\n")
+    // A bad later operation leaves the key untouched.
+    expect(mut db, rq(["BITFIELD", "q", "SET", "u8", "0", "5", "GET", "bad", "0"]), 1000, b"-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+    expect(mut db, rq(["EXISTS", "q"]), 1000, b":0\r\n")
+    // Limits follow proto-max-bulk-len.
+    assert std.bytes.eq(run_cfg(mut db, rq(["BITFIELD", "lim", "GET", "u8", "8"]), 1000, "1").view_of(), b"-ERR bit offset is not an integer or out of range\r\n")
+    assert std.bytes.eq(run_cfg(mut db, rq(["BITFIELD", "lim", "SET", "u8", "7", "1"]), 1000, "1").view_of(), b"*1\r\n:0\r\n")
+    // Wrong types.
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITFIELD", "l"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["BITFIELD_RO", "l"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["BITFIELD", "l", "SET", "bad", "0", "1"]), 1000, b"-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+    expect(mut db, rq(["BITFIELD", "l", "GET", "bad", "0"]), 1000, b"-ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.\r\n")
+    // The expiry is preserved by writes.
+    expect(mut db, rq(["SET", "exp", "0", "EX", "100"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITFIELD", "exp", "SET", "u8", "0", "1"]), 1000, b"*1\r\n:48\r\n")
+    expect(mut db, rq(["TTL", "exp"]), 1000, b":100\r\n")
+}
+
+test "bitrangeintarray ranges limits and zeros" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "k", "foobar"]), 1000, b"+OK\r\n")
+    let all: Vec<u8> = rq(["BITRANGEINTARRAY", "k", "0", "100"])
+    let all_out = run(mut db, all, 1000)
+    assert std.bytes.eq(all_out.view_of(), b"*26\r\n:1\r\n:2\r\n:5\r\n:6\r\n:9\r\n:10\r\n:12\r\n:13\r\n:14\r\n:15\r\n:17\r\n:18\r\n:20\r\n:21\r\n:22\r\n:23\r\n:25\r\n:26\r\n:30\r\n:33\r\n:34\r\n:39\r\n:41\r\n:42\r\n:43\r\n:46\r\n")
+    let z1 = run(mut db, rq(["BITRANGEINTARRAY", "k", "0", "0", "ZEROS"]), 1000)
+    assert std.bytes.eq(z1.view_of(), b"*4\r\n:0\r\n:3\r\n:4\r\n:7\r\n")
+    let l1 = run(mut db, rq(["BITRANGEINTARRAY", "k", "0", "5", "LIMIT", "2"]), 1000)
+    assert std.bytes.eq(l1.view_of(), b"*4\r\n:1\r\n:2\r\n:5\r\n:6\r\n")
+    // BIT unit limits exactly, BYTE unit completes the byte of the last match.
+    let b1 = run(mut db, rq(["BITRANGEINTARRAY", "k", "0", "5", "BIT", "LIMIT", "2"]), 1000)
+    assert std.bytes.eq(b1.view_of(), b"*2\r\n:1\r\n:2\r\n")
+    let bl = run(mut db, rq(["BITRANGEINTARRAY", "k", "1", "2"]), 1000)
+    assert std.bytes.eq(bl.view_of(), b"*12\r\n:9\r\n:10\r\n:12\r\n:13\r\n:14\r\n:15\r\n:17\r\n:18\r\n:20\r\n:21\r\n:22\r\n:23\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "5", "2"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "100", "200"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "missing", "0", "100"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "missing", "0", "100", "ZEROS"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "-1", "100"]), 1000, b"*4\r\n:41\r\n:42\r\n:43\r\n:46\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "0", "-1"]), 1000, b"*26\r\n:1\r\n:2\r\n:5\r\n:6\r\n:9\r\n:10\r\n:12\r\n:13\r\n:14\r\n:15\r\n:17\r\n:18\r\n:20\r\n:21\r\n:22\r\n:23\r\n:25\r\n:26\r\n:30\r\n:33\r\n:34\r\n:39\r\n:41\r\n:42\r\n:43\r\n:46\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "-1", "-2"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "-1", "-1"]), 1000, b"*4\r\n:41\r\n:42\r\n:43\r\n:46\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "0", "100", "LIMIT", "0"]), 1000, b"*0\r\n")
+    // Last duplicate option wins.
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "0", "5", "BYTE", "BIT"]), 1000, b"*3\r\n:1\r\n:2\r\n:5\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "0", "5", "BIT", "BYTE"]), 1000, b"*26\r\n:1\r\n:2\r\n:5\r\n:6\r\n:9\r\n:10\r\n:12\r\n:13\r\n:14\r\n:15\r\n:17\r\n:18\r\n:20\r\n:21\r\n:22\r\n:23\r\n:25\r\n:26\r\n:30\r\n:33\r\n:34\r\n:39\r\n:41\r\n:42\r\n:43\r\n:46\r\n")
+    // Binary single-bit checks.
+    expect(mut db, rqb([b"SET".to_vec(), b"x".to_vec(), b"\x80".to_vec()]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "x", "0", "0", "BIT"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "x", "0", "7", "BIT"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "x", "0", "7", "BIT", "ZEROS"]), 1000, b"*7\r\n:1\r\n:2\r\n:3\r\n:4\r\n:5\r\n:6\r\n:7\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "x", "0", "7", "BIT", "ZEROS", "LIMIT", "3"]), 1000, b"*3\r\n:1\r\n:2\r\n:3\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "x", "0", "7", "BYTE", "ZEROS", "LIMIT", "3"]), 1000, b"*7\r\n:1\r\n:2\r\n:3\r\n:4\r\n:5\r\n:6\r\n:7\r\n")
+    // Errors.
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "0", "100", "LIMIT", "-1"]), 1000, b"-ERR LIMIT can't be negative\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "0", "100", "LIMIT", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "0", "100", "LIMIT"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "0", "100", "BOGUS"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k", "abc", "100"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "k"]), 1000, b"-ERR wrong number of arguments for 'bitrangeintarray' command\r\n")
+    expect(mut db, rq(["LPUSH", "l", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "l", "0", "100"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["BITRANGEINTARRAY", "l", "0", "100", "BOGUS"]), 1000, b"-ERR syntax error\r\n")
+}
+
+test "bitfield follows the reference at the edges of a type" {
+    let db = new_db()
+    // SAT on an unsigned field stores the maximum for a negative value.
+    let (a, _) = feed(mut db, rq(["BITFIELD", "k", "OVERFLOW", "SAT", "SET", "u8", "0", "-100", "GET", "u8", "0"]), 1000)
+    assert a.view_of().eq(b"*2\r\n:0\r\n:255\r\n")
+    let (b, _) = feed(mut db, rq(["BITFIELD", "s", "OVERFLOW", "SAT", "SET", "i8", "0", "-1000", "GET", "i8", "0"]), 1000)
+    assert b.view_of().eq(b"*2\r\n:0\r\n:-128\r\n")
+    // Near -2^63 the reference saturates upwards, up to exactly -2^63 + 127 for i8.
+    let (c, _) = feed(mut db, rq(["BITFIELD", "t", "OVERFLOW", "SAT", "SET", "i8", "0", "-9223372036854775681", "GET", "i8", "0"]), 1000)
+    assert c.view_of().eq(b"*2\r\n:0\r\n:127\r\n")
+    let (d, _) = feed(mut db, rq(["BITFIELD", "t", "OVERFLOW", "SAT", "SET", "i8", "0", "-9223372036854775680", "GET", "i8", "0"]), 1000)
+    assert d.view_of().eq(b"*2\r\n:127\r\n:-128\r\n")
+}
+
+test "bitcount of a reversed negative range is zero" {
+    let db = new_db()
+    let _ = feed(mut db, rq(["SET", "k", "abc"]), 1000)
+    let (a, _) = feed(mut db, rq(["BITCOUNT", "k", "-9", "-100"]), 1000)
+    assert a.view_of().eq(b":0\r\n")
+    let (b, _) = feed(mut db, rq(["BITCOUNT", "k", "-100", "-9"]), 1000)
+    assert b.view_of().eq(b":3\r\n")
+}
