@@ -17,7 +17,7 @@ priv fn add_one(mut s: Stream, mode: IdMode, name: [u8], value: [u8], now: i64) 
     s.add(mode, fs.view_of(), AddOpts.new(), now)?
 }
 
-priv fn lag_of(s: Stream, name: [u8]) -> Option<u64> {
+priv fn lag_of(s: Stream, name: [u8]) -> Option<i64> {
     let .Some(g) = s.group_info(name) else { return .None }
     g.lag
 }
@@ -595,10 +595,10 @@ test "xautoclaim cursor, scan budget, deleted entries and justid" {
     assert r1.claimed[1].id == Id { ms: 2, seq: 0 }
     assert r1.deleted.len() == 0
     let r2 = s.xautoclaim(b"g", b"c2", 0, r1.cursor, o, 200)?
-    assert r2.cursor == Id { ms: 6, seq: 0 }
-    assert r2.claimed.len() == 2
+    // The deleted entry counts towards COUNT, as Redis 8.12.2 does it.
+    assert r2.cursor == Id { ms: 5, seq: 0 }
+    assert r2.claimed.len() == 1
     assert r2.claimed[0].id == Id { ms: 4, seq: 0 }
-    assert r2.claimed[1].id == Id { ms: 5, seq: 0 }
     assert r2.deleted.len() == 1
     assert r2.deleted[0] == Id { ms: 3, seq: 0 }
     assert s.xpending_summary(b"g")?.count == 9
@@ -778,7 +778,7 @@ test "xdelex, xackdel, trim reference policies and acked" {
     let kept = t4.range(Id.min(), Id.max(), false, 0)
     assert kept.len() == 3
     assert kept[0].id == Id { ms: 2, seq: 0 } && kept[2].id == Id { ms: 6, seq: 0 }
-    // ACKED trim with LIMIT counts every entry examined, including skipped ones.
+    // LIMIT counts all entries of a block, also those that ACKED passes over.
     let t5 = fresh()
     for i in 1..=10u64 {
         let _ = add_one(mut t5, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
@@ -786,9 +786,11 @@ test "xdelex, xackdel, trim reference policies and acked" {
     t5.group_create(b"g", Id.min(), .None)?
     let _ = t5.read_group_new(b"g", b"c", 10, false, 10)?
     let _ = t5.xack(b"g", [Id { ms: 1, seq: 0 }, Id { ms: 3, seq: 0 }, Id { ms: 5, seq: 0 }, Id { ms: 7, seq: 0 }, Id { ms: 9, seq: 0 }])
-    let tr5 = t5.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: false, limit: 4 }, .Acked)
-    assert tr5 == 2
-    assert t5.len() == 8
+    let tr5 = t5.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: true, limit: 9 }, .Acked)
+    assert tr5 == 0
+    let tr6 = t5.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: true, limit: 10 }, .Acked)
+    assert tr6 == 5
+    assert t5.len() == 5
 
     // Approximate trim removes whole blocks only, honouring the LIMIT examination budget.
     let a1 = fresh()
@@ -1393,7 +1395,7 @@ priv fn check_pending(s: Stream, pend: Vec<MPend>, now: i64) fails { NoSuchGroup
         assert det[i].id == pend[i].id
         assert det[i].owner.view_of().eq(owner_name(pend[i].owner))
         assert det[i].count == pend[i].count
-        let want_idle: i64 = if pend[i].dt == 0 { -1 } else { now - pend[i].dt }
+        let want_idle: i64 = if pend[i].owner == 255 { -1 } else { now - pend[i].dt }
         assert det[i].idle == want_idle
         i += 1
     }
@@ -1533,7 +1535,8 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                     if exists is .Some(_) { 1 } else { -1 }
                 },
                 .Acked => {
-                    if exists is .None { -1 } else if model_acked(ids, pend, last_del, id) { 1 } else { 2 }
+                    // Whether every group is done with it is asked first, also for an ID that is gone.
+                    if id > last_del || mp_idx(pend, id) is .Some(_) { 2 } else if exists is .Some(_) { 1 } else { -1 }
                 },
             }
             assert got[0] == expect
@@ -1669,7 +1672,7 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
             let scanned: u64 = 0
             let jj: u64 = 0
             loop {
-                if exp_claimed.len() >= count || scanned >= scan_budget {
+                if exp_claimed.len() + exp_deleted.len() >= count || scanned >= scan_budget {
                     if jj < pend.len() { cursor = pend[jj].id }
                     break
                 }
@@ -1685,8 +1688,8 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                     jj -= 1
                     continue
                 }
-                let idle: i64 = if p.dt == 0 { 9223372036854775807 } else { now - p.dt }
-                if p.dt != 0 && idle <= min_idle { continue }
+                let idle: i64 = if p.owner == 255 { 9223372036854775807 } else { now - p.dt }
+                if idle < min_idle { continue }
                 let nc: i64 = if justid { p.count } else if p.count >= 9223372036854775807 { p.count } else { p.count + 1 }
                 if p.owner == 255 { queue_delete(mut nacked, p.id) }
                 mp_upsert(mut pend, MPend { id: p.id, owner: who, dt: now, count: nc })
@@ -1733,7 +1736,7 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                 let pidx = mp_idx(pend, exp_ids[k]) ?? 0
                 let old = pend[pidx]
                 let nc = if old.count >= 9223372036854775807 { old.count } else { old.count + 1 }
-                mp_upsert(mut pend, MPend { id: old.id, owner: old.owner, dt: now, count: nc })
+                if exists { mp_upsert(mut pend, MPend { id: old.id, owner: old.owner, dt: now, count: nc }) }
                 k += 1
             }
         } else {
@@ -1897,7 +1900,7 @@ test "claim keeps only count best candidates and sorts fully for count 0" {
     while i <= n {
         let t: i64 = (n + 1 - i).to_i64()
         let seen: u64 = 0
-        s.for_each_group_new(b"g", b"c1", 1, false, t, |_v: EntryView| { seen += 1 })?
+        s.for_each_group_new(b"g", b"c1", 1, false, t, |_v: EntryView| -> bool { seen += 1; true })?
         assert seen == 1
         i += 1
     }
@@ -1911,10 +1914,11 @@ test "claim keeps only count best candidates and sorts fully for count 0" {
     // count == 0 exercises the full O(n log n) sort branch; callback avoids owning fields.
     let seen: u64 = 0
     let first = Id.min()
-    s.for_each_group_claim(b"g", b"c3", 0, 0, false, now, |id: Id, _e: Option<EntryView>, _idle: i64, _c: i64, claimed: bool| {
+    s.for_each_group_claim(b"g", b"c3", 0, 0, false, now, |id: Id, _e: Option<EntryView>, _idle: i64, _c: i64, claimed: bool| -> bool {
         if seen == 0 { first = id }
         assert claimed
         seen += 1
+        true
     })?
     assert seen == n
     assert first == Id { ms: n - 4, seq: 0 }
@@ -1926,7 +1930,7 @@ test "autoclaim walks bounded chunks and keeps cursors" {
     add_many(mut s, n)?
     s.group_create(b"g", Id.min(), .None)?
     let got: u64 = 0
-    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| { got += 1 })?
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| -> bool { got += 1; true })?
     assert got == n
     let total: u64 = 0
     let start = Id { ms: 1, seq: 0 }
@@ -1947,10 +1951,10 @@ test "pending filters and history stop after count" {
     add_many(mut s, n)?
     s.group_create(b"g", Id.min(), .None)?
     let seen: u64 = 0
-    s.for_each_group_new(b"g", b"c1", n - 20, false, 100, |_v: EntryView| { seen += 1 })?
+    s.for_each_group_new(b"g", b"c1", n - 20, false, 100, |_v: EntryView| -> bool { seen += 1; true })?
     assert seen == n - 20
     let seen2: u64 = 0
-    s.for_each_group_new(b"g", b"c2", 20, false, 100, |_v: EntryView| { seen2 += 1 })?
+    s.for_each_group_new(b"g", b"c2", 20, false, 100, |_v: EntryView| -> bool { seen2 += 1; true })?
     assert seen2 == 20
     let i: u64 = 0
     while i < 1000 {
@@ -1978,11 +1982,12 @@ test "pending filters and history stop after count" {
     i = 0
     while i < 1000 {
         let local: u64 = 0
-        s.for_each_group_history(b"g", b"c1", Id.min(), 10, 300, |id: Id, entry: Option<EntryView>, _idle: i64, _c: i64, claimed: bool| {
+        s.for_each_group_history(b"g", b"c1", Id.min(), 10, 300, |id: Id, entry: Option<EntryView>, _idle: i64, _c: i64, claimed: bool| -> bool {
             assert id == Id { ms: local + 1, seq: 0 }
             assert entry is .Some(_)
             assert !claimed
             local += 1
+            true
         })?
         assert local == 10
         i += 1
@@ -1998,7 +2003,7 @@ test "full info stops after count" {
     add_many(mut s, n)?
     s.group_create(b"g", Id.min(), .None)?
     let seen: u64 = 0
-    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| { seen += 1 })?
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| -> bool { seen += 1; true })?
     assert seen == n
     let i: u64 = 0
     while i < 1000 {
@@ -2027,7 +2032,7 @@ test "nacked release and claim stay ordered and fast" {
     add_many(mut s, n)?
     s.group_create(b"g", Id.min(), .None)?
     let seen: u64 = 0
-    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| { seen += 1 })?
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| -> bool { seen += 1; true })?
     assert seen == n
     let ids: Vec<Id> = Vec.with_capacity(n)
     let i: u64 = 1
@@ -2042,10 +2047,11 @@ test "nacked release and claim stay ordered and fast" {
         i += 1
     }
     let claimed: u64 = 0
-    s.for_each_group_claim(b"g", b"c2", 0, n, false, 200, |id: Id, _entry: Option<EntryView>, _idle: i64, _c: i64, is_claimed: bool| {
+    s.for_each_group_claim(b"g", b"c2", 0, n, false, 200, |id: Id, _entry: Option<EntryView>, _idle: i64, _c: i64, is_claimed: bool| -> bool {
         assert is_claimed
         assert id == Id { ms: claimed + 1, seq: 0 }
         claimed += 1
+        true
     })?
     assert claimed == n
 }
@@ -2174,19 +2180,20 @@ test "callback forms match owned replies" {
     add_many(mut s, 5)?
     s.group_create(b"g", Id.min(), .None)?
     let owned = s.read_group_new(b"g", b"c1", 3, false, 100)?
-    s.for_each_group_new(b"g", b"c2", 3, false, 100, |_v: EntryView| {})?
+    s.for_each_group_new(b"g", b"c2", 3, false, 100, |_v: EntryView| -> bool { true })?
     let det0 = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 100)?
     assert det0[0].owner.view_of().eq(b"c1")
     // c2 got the remaining 2; verify history callback view fields and idle/count.
     let cb_count: u64 = 0
-    s.for_each_group_history(b"g", b"c1", Id.min(), 10, 200, |id: Id, entry: Option<EntryView>, idle: i64, old_count: i64, claimed: bool| {
-        let v = entry ?? return
+    s.for_each_group_history(b"g", b"c1", Id.min(), 10, 200, |id: Id, entry: Option<EntryView>, idle: i64, old_count: i64, claimed: bool| -> bool {
+        let v = entry ?? return false
         assert v.field_count() == 1
         assert id == Id { ms: cb_count + 1, seq: 0 }
         assert idle == 100
         assert old_count == 1
         assert !claimed
         cb_count += 1
+        true
     })?
     assert cb_count == 3
     let hist = s.read_group_history(b"g", b"c1", Id.min(), 10, 300)?
@@ -2206,4 +2213,35 @@ test "callback forms match owned replies" {
     s.for_each_autoclaim(b"g", b"c6", 0, Id.min(), AutoClaimOpts { count: 2, justid: true }, 600, |_id: Id, _e: Option<EntryView>| { cb_auto += 1 })?
     assert cb_auto == owned_auto.claimed.len()
     assert cb_auto == 2
+}
+
+test "a claiming read goes by delivery time and then by delivery order" {
+    let s = fresh()
+    for i in 1..=4u64 { let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)? }
+    s.group_create(b"g", Id.min(), .None)?
+    let _ = s.read_group_new(b"g", b"c", 4, false, 100)?
+    // Reading 1-0 again in the same millisecond puts it last.
+    let _ = s.read_group_history(b"g", b"c", Id.min(), 1, 100)?
+    let first: Vec<u64> = []
+    for e in s.read_group_claim(b"g", b"d", 0, 0, false, 100)? { first.push(e.id.ms) }
+    assert first == [2, 3, 4, 1]
+    // Released entries go first, in the order of their release, but only once `min_idle` is over.
+    let _ = s.xnack(b"g", .Fail, [Id { ms: 4, seq: 0 }, Id { ms: 3, seq: 0 }], .None, false)?
+    assert s.read_group_claim(b"g", b"e", 500, 0, false, 400)?.len() == 0
+    let then: Vec<u64> = []
+    for e in s.read_group_claim(b"g", b"e", 200, 0, false, 400)? { then.push(e.id.ms) }
+    assert then == [4, 3, 2, 1]
+}
+
+test "destroying a group or consumer leaves the others reachable" {
+    let s = fresh()
+    s.group_create(b"a", Id.min(), .None)?
+    s.group_create(b"b", Id.min(), .None)?
+    s.group_create(b"c", Id.min(), .None)?
+    assert s.group_destroy(b"a")
+    assert s.group_exists(b"b") && s.group_exists(b"c") && !s.group_exists(b"a")
+    for name in ["x", "y", "z"] { assert s.group_createconsumer(b"c", std.bytes.of_str(name), 1)? }
+    let _ = s.group_delconsumer(b"c", b"x")?
+    assert !s.group_createconsumer(b"c", b"y", 1)? && !s.group_createconsumer(b"c", b"z", 1)?
+    assert s.consumers_info(b"c")?.len() == 2
 }
