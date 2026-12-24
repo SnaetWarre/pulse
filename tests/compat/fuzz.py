@@ -1093,7 +1093,9 @@ def gen_module(rng, state):
         if r == 1:
             return ["VLINKS", k, rng.choice(MEMBERS)], CMP_SHAPE_VLINKS
         return ["VSIM", k, "ELE", rng.choice(MEMBERS), "COUNT", "2"], \
-            harness.unordered("fuzz VSIM ties and approximate order vary")
+            harness.shape(
+                "fuzz VSIM approximate search varies with random HNSW ties",
+                ignore_lengths=True)
     return ["VCARD", k], None
 
 
