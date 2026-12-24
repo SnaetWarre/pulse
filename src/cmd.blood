@@ -310,6 +310,7 @@ fn timed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     let from = std.perf.now_ns()
     let act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
     pulse.stats.ran_alone(mut ctx, ses, p, buf, id, std.perf.now_ns().saturating_sub(from), out.view_of()[before..out.len()])
+    if ctx.monitors.len() > 0 { pulse.cmd_debug.show(mut ctx, ses, p, buf, id) }
     act
 }
 
@@ -415,6 +416,10 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
         return .None
     }
+    if ses.monitor && (flags & pulse.table.FLAG_READONLY != 0 || writes(id)) {
+        return refuse(mut ctx, mut ses, mut out, id, "ERR Replica can't interact with the keyspace")
+    }
+    if pulse.cmd_debug.forbidden(ctx, ses, id) is .Some(why) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(why)) }
     if ctx.pause_until_ms != 0 && !ses.retrying && (ctx.pause_all || writes(id) || id == pulse.table.C_EXEC && ses.multi_writes) {
         ctx.postpone(mut ses)
         return .None
@@ -491,7 +496,7 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 /// subscriptions, CLIENT REPLY, NO-TOUCH or TRACKING setting, or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
-        && !ctx.password_set && !ctx.loading && ctx.pause_until_ms == 0
+        && !ctx.password_set && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0
 }
 
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:

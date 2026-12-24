@@ -118,6 +118,7 @@ pub struct Traffic {
     pub bytes_in: u64 = 0
     pub bytes_out: u64 = 0
     pub reads: u64 = 0
+    pub writes: u64 = 0
     pub cmds: u64 = 0
     /// Input not run yet, and the size of its buffer.
     pub input: u64 = 0
@@ -125,6 +126,48 @@ pub struct Traffic {
     /// Replies not sent yet, and the size of their buffer.
     pub output: u64 = 0
     pub output_cap: u64 = 0
+}
+
+/// The same for all connections since the start or CONFIG RESETSTAT, and how fast it goes.
+@derive(Copy)
+pub struct Net {
+    pub bytes_in: u64 = 0
+    pub bytes_out: u64 = 0
+    pub reads: u64 = 0
+    pub writes: u64 = 0
+    /// Requests, and how many reads they came with.
+    pub requests: u64 = 0
+    pub turns: u64 = 0
+    /// What the last sample saw, and when.
+    seen_ms: i64 = 0
+    seen: [u64; 4] = [0; 4]
+    /// Commands, bytes in and out, and turns per second over the last samples.
+    rates: [[u64; 4]; 16] = [[0; 4]; 16]
+    at: u64 = 0
+}
+
+/// How far apart samples are, in milliseconds.
+const SAMPLE_MS: i64 = 100
+
+/// Takes a sample of `now`, if the last one is old enough.
+fn Net.sample(mut net: Net, now_ms: i64, now: [u64; 4]) {
+    let took = now_ms - net.seen_ms
+    if took >= 0 && took < SAMPLE_MS { return }
+    // Quiet times count as well.
+    let times = if took < 0 || net.seen_ms == 0 { 1 } else { pulse.cmd.least((took / SAMPLE_MS).to_u64(), 16) }
+    for _ in 0..times {
+        for k in 0..4 { net.rates[net.at][k] = if took <= 0 { 0 } else { now[k].saturating_sub(net.seen[k]) * 1000 / took.to_u64() } }
+        net.at = (net.at + 1) % 16
+    }
+    net.seen = now
+    net.seen_ms = now_ms
+}
+
+/// How much of kind `k` goes through per second.
+pub fn Net.rate(net: Net, k: u64) -> u64 {
+    let sum: u64 = 0
+    for r in net.rates { sum += r[k] }
+    sum / 16
 }
 
 /// The kinds of subscription, as the index of `Client.subs` and `Ctx.topics`.
@@ -139,6 +182,8 @@ pub enum Push {
     Keys(pulse.track.Notice)
     /// The client with this id, which got such messages for the receiver, is gone.
     Lost(Receiver, u64)
+    /// A line for everyone that sent MONITOR.
+    Shown(Vec<u8>)
 }
 
 /// A message queued by PUBLISH and the keyspace event hook, with everyone it goes to.
@@ -230,6 +275,8 @@ pub struct Session {
     pub no_touch: bool = false
     /// CLIENT TRACKING is on, and not in BCAST mode. See `Client.tracking`.
     pub tracking: bool = false
+    /// It sent MONITOR.
+    pub monitor: bool = false
     pub closing: bool = false
     pub fd: i32 = -1
     pub traffic: Traffic = Traffic {}
@@ -298,6 +345,10 @@ pub struct Ctx {
     /// The client whose command runs, 0 for none.
     pub actor: u64 = 0
     pub pushes: std.VecDeque<Push> = std.VecDeque.new()
+    /// The clients that sent MONITOR.
+    pub monitors: Vec<Receiver> = []
+    /// Lines for the server's log.
+    pub log: Vec<Vec<u8>> = []
     /// Who subscribed to each name, by kind.
     topics: Vec<std.SecureMap<Vec<u8>, Vec<Receiver>>>
     pub orders: std.VecDeque<Order> = std.VecDeque.new()
@@ -310,18 +361,31 @@ pub struct Ctx {
     released: std.VecDeque<Held> = std.VecDeque.new()
     pub next_client_id: u64 = 1
     pub connections_received: u64 = 0
+    pub net: Net = Net {}
     pub stats: pulse.stats.Stats = pulse.stats.Stats {}
+    pub hot: pulse.hotkeys.Hotkeys = pulse.hotkeys.Hotkeys {}
     pub start_ms: i64 = 0
     pub now_ms: i64 = 0
     pub now_us: i64 = 0
     pub port: u16 = 6379
     pub host: str = "127.0.0.1"
-    pub run_id: str = "0000000000000000000000000000000000000000"
+    pub max_clients: u64 = 10_000
+    pub run_id: str = ""
+    /// The path of the configuration file.
+    pub config_file: str = ""
+    pub process: pulse.process.Facts = pulse.process.Facts {}
+    pub replid: str = ""
+    /// DEBUG SET-ACTIVE-EXPIRE: whether the sweep removes expired keys.
+    pub sweeping: bool = true
+    /// `epoll` or `io_uring`.
+    pub network: str = "epoll"
     pub aof_on: bool = false
     pub aof_path: str = ""
     pub loading: bool = false
     pub shutdown: bool = false
     pub requirepass: str = ""
+    /// Clients that connected and could not stay.
+    pub refused: u64 = 0
     pub override: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Keyspace events emitted since the last drain.
     pub event_count: u64 = 0
@@ -334,6 +398,16 @@ pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
     let ctx = Ctx { db: move db, start_ms: now_ms, now_ms, now_us: now_ms * 1000, rng: now_ms.to_u64(), clients: [Client {}], topics: move topics, track }
     ctx.db.set_clock(now_ms)
     ctx
+}
+
+/// 40 random hexadecimal digits, as Redis names a server and its data.
+pub fn Ctx.new_run_id(mut ctx: Ctx) -> str {
+    let b = std.bytes.Bytes.new()
+    while b.len() < 40 {
+        let d = (ctx.rand() >> 60).to_u8()
+        b.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 })
+    }
+    b.to_str() ?? ""
 }
 
 /// A pseudo-random number (splitmix64), for commands that pick random elements.
@@ -391,43 +465,50 @@ pub fn str_eq_ci(a: str, b: str) -> bool {
     true
 }
 
-/// The current value of a CONFIG parameter (owned copy), or None.
-pub fn Ctx.config_get(ctx: Ctx, name: [u8]) -> Option<str> {
-    for i in 0..ctx.config.len() {
-        if ctx.config[i].name.len == name.len() && eq_ci(name, ctx.config[i].name) {
-            return .Some(ctx.config[i].value.clone())
-        }
-    }
-    for d in pulse.table.CONFIG_DEFAULTS {
-        if d.name.len == name.len() && eq_ci(name, d.name) {
-            return .Some(d.value.clone())
-        }
-    }
+/// Settings that have an old name too, which stands first.
+const OLD_NAMES: [(str, str); 23] = [
+    ("lua-time-limit", "busy-reply-threshold"), ("cluster-slave-no-failover", "cluster-replica-no-failover"),
+    ("cluster-slave-validity-factor", "cluster-replica-validity-factor"), ("hash-max-ziplist-entries", "hash-max-listpack-entries"),
+    ("hash-max-ziplist-value", "hash-max-listpack-value"), ("list-max-ziplist-size", "list-max-listpack-size"),
+    ("min-slaves-max-lag", "min-replicas-max-lag"), ("min-slaves-to-write", "min-replicas-to-write"),
+    ("repl-ping-slave-period", "repl-ping-replica-period"), ("slave-announce-ip", "replica-announce-ip"),
+    ("slave-announce-port", "replica-announce-port"), ("slave-ignore-maxmemory", "replica-ignore-maxmemory"),
+    ("slave-lazy-flush", "replica-lazy-flush"), ("slave-priority", "replica-priority"),
+    ("slave-read-only", "replica-read-only"), ("slave-serve-stale-data", "replica-serve-stale-data"),
+    ("zset-max-ziplist-entries", "zset-max-listpack-entries"), ("zset-max-ziplist-value", "zset-max-listpack-value"),
+    ("slaveof", "replicaof"), ("server_cpulist", "server-cpulist"),
+    ("bio_cpulist", "bio-cpulist"), ("aof_rewrite_cpulist", "aof-rewrite-cpulist"),
+    ("bgsave_cpulist", "bgsave-cpulist"),
+]
+
+/// The setting that `name` stands for, by its present name.
+pub fn setting(name: [u8]) -> Option<str> {
+    for (old, new) in OLD_NAMES { if eq_ci(name, old) { return .Some(new.clone()) } }
+    for d in pulse.table.CONFIG_DEFAULTS { if eq_ci(name, d.name) { return .Some(d.name.clone()) } }
     .None
 }
 
-/// Sets a CONFIG parameter. Returns false when unknown.
+pub fn Ctx.config_get(ctx: Ctx, name: [u8]) -> Option<str> {
+    let key = setting(name) ?? return .None
+    for e in ctx.config { if e.name == key { return .Some(e.value.clone()) } }
+    for d in pulse.table.CONFIG_DEFAULTS { if d.name == key { return .Some(d.value.clone()) } }
+    .None
+}
+
+/// Sets `name`, if there is such a setting.
 pub fn Ctx.config_set(mut ctx: Ctx, name: [u8], value: str) -> bool {
-    for i in 0..ctx.config.len() {
-        if ctx.config[i].name.len == name.len() && eq_ci(name, ctx.config[i].name) {
-            ctx.config[i].value = value.clone()
-            config_changed(mut ctx, name, value)
-            return true
-        }
-    }
-    for d in pulse.table.CONFIG_DEFAULTS {
-        if d.name.len == name.len() && eq_ci(name, d.name) {
-            ctx.config.push(ConfigEntry { name: d.name.clone(), value: value.clone() })
-            config_changed(mut ctx, name, value)
-            return true
-        }
-    }
-    false
+    let key = setting(name) ?? return false
+    let at: u64 = 0
+    while at < ctx.config.len() && ctx.config[at].name != key { at += 1 }
+    if at < ctx.config.len() { ctx.config[at].value = value.clone() } else { ctx.config.push(ConfigEntry { name: key.clone(), value: value.clone() }) }
+    config_changed(mut ctx, std.bytes.of_str(key), value)
+    true
 }
 
 /// Refreshes what is cached from the configuration after `name` was set to `value`.
 priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "notify-keyspace-events") { ctx.refresh_notify() }
+    if eq_ci(name, "maxclients") { ctx.max_clients = ctx.config_u64(name) }
     if eq_ci(name, "proto-max-bulk-len") { ctx.max_bulk_len = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-entries") { ctx.hash_lp_entries = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-value") { ctx.hash_lp_value = ctx.config_u64(name) }
@@ -514,6 +595,11 @@ pub fn Ctx.note(mut ctx: Ctx, ses: Session, active: bool) {
     ctx.clients[i].no_touch = ses.no_touch
     ctx.clients[i].queued = if ses.multi { ses.multi_queue.len().to_i64() } else if ses.in_exec { ses.exec_len.to_i64() } else { -1 }
     ctx.clients[i].last_cmd = ses.last_cmd
+    let was = ctx.clients[i].traffic
+    ctx.net.bytes_in += ses.traffic.bytes_in - was.bytes_in
+    ctx.net.bytes_out += ses.traffic.bytes_out - was.bytes_out
+    ctx.net.reads += ses.traffic.reads - was.reads
+    ctx.net.writes += ses.traffic.writes - was.writes
     ctx.clients[i].traffic = ses.traffic
     if active { ctx.clients[i].active_ms = ctx.now_ms }
 }
@@ -525,8 +611,27 @@ pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     ctx.remove_blocked(slot)
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }
     pulse.track.stop(mut ctx, slot)
+    ctx.stop_monitor(sid)
     ctx.clients[slot] = Client {}
     ctx.free_clients.push(slot)
+}
+
+/// Counts a turn of the event loop.
+@inline(always)
+pub fn Ctx.count_turn(mut ctx: Ctx) {
+    ctx.net.turns += 1
+    if ctx.now_ms - ctx.net.seen_ms >= SAMPLE_MS || ctx.now_ms < ctx.net.seen_ms { ctx.sample() }
+}
+
+/// Brings the rates of `net` up to date.
+@inline(never)
+pub fn Ctx.sample(mut ctx: Ctx) {
+    ctx.net.sample(ctx.now_ms, [ctx.commands_processed, ctx.net.bytes_in, ctx.net.bytes_out, ctx.net.turns])
+}
+
+/// Ends the MONITOR of client `sid`.
+pub fn Ctx.stop_monitor(mut ctx: Ctx, sid: u64) {
+    for i in 0..ctx.monitors.len() { if ctx.monitors[i].sid == sid { let _ = ctx.monitors.try_remove(i); return } }
 }
 
 /// The next client to try again the command that a pause held back.

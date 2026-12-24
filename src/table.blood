@@ -3734,7 +3734,7 @@ pub struct ConfigDefault {
     pub value: str
 }
 
-pub const CONFIG_DEFAULTS: [ConfigDefault; 233] = [
+pub const CONFIG_DEFAULTS: [ConfigDefault; 235] = [
     ConfigDefault { name: "acl-pubsub-default", value: "resetchannels" },
     ConfigDefault { name: "aclfile", value: "" },
     ConfigDefault { name: "acllog-max-len", value: "128" },
@@ -3807,7 +3807,7 @@ pub const CONFIG_DEFAULTS: [ConfigDefault; 233] = [
     ConfigDefault { name: "daemonize", value: "no" },
     ConfigDefault { name: "databases", value: "16" },
     ConfigDefault { name: "dbfilename", value: "dump.rdb" },
-    ConfigDefault { name: "dir", value: "/home/user/.local/opt/pulse-tools/redis-8.12.2" },
+    ConfigDefault { name: "dir", value: "" },
     ConfigDefault { name: "disable-thp", value: "yes" },
     ConfigDefault { name: "dynamic-hz", value: "yes" },
     ConfigDefault { name: "enable-debug-command", value: "no" },
@@ -3868,7 +3868,7 @@ pub const CONFIG_DEFAULTS: [ConfigDefault; 233] = [
     ConfigDefault { name: "oom-score-adj", value: "no" },
     ConfigDefault { name: "oom-score-adj-values", value: "0 200 800" },
     ConfigDefault { name: "pidfile", value: "" },
-    ConfigDefault { name: "port", value: "17812" },
+    ConfigDefault { name: "port", value: "6379" },
     ConfigDefault { name: "preload-file", value: "" },
     ConfigDefault { name: "proc-title-template", value: "{title} {listen-addr} {server-mode}" },
     ConfigDefault { name: "propagation-error-behavior", value: "ignore" },
@@ -3880,6 +3880,8 @@ pub const CONFIG_DEFAULTS: [ConfigDefault; 233] = [
     ConfigDefault { name: "rdbcompression", value: "yes" },
     ConfigDefault { name: "repl-backlog-size", value: "1048576" },
     ConfigDefault { name: "repl-backlog-ttl", value: "3600" },
+    ConfigDefault { name: "repl-compression", value: "0" },
+    ConfigDefault { name: "repl-compression-max-latency", value: "100" },
     ConfigDefault { name: "repl-disable-tcp-nodelay", value: "no" },
     ConfigDefault { name: "repl-diskless-load", value: "disabled" },
     ConfigDefault { name: "repl-diskless-sync", value: "yes" },

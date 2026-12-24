@@ -1,106 +1,95 @@
 namespace pulse
 
-test "parse_args defaults" {
-    let args: Vec<str> = []
+/// What `text`, options divided by spaces, makes of the settings, or why it can't.
+fn started(text: str) -> Result<pulse.config.Start, str> needs { std.sys.Fs } {
+    let args: Vec<str> = if text.len == 0 { [] } else { text.split(" ") }
     match parse_args(args) {
-        .Run(cfg) => {
-            assert cfg.host == std.sys.Ipv4Addr.LOCALHOST
-            assert cfg.port == 6379
-            assert cfg.aof is .None
-            assert !cfg.epoll
-        },
-        _ => assert false,
-    }
-}
-
-test "parse_args host forms" {
-    let args: Vec<str> = ["--host", "localhost"]
-    match parse_args(args) {
-        .Run(cfg) => assert cfg.host == std.sys.Ipv4Addr.LOCALHOST,
-        _ => assert false,
-    }
-    let args2: Vec<str> = ["--host", "0.0.0.0", "--port", "0"]
-    match parse_args(args2) {
-        .Run(cfg) => {
-            assert cfg.host == std.sys.Ipv4Addr.UNSPECIFIED
-            assert cfg.port == 0
-        },
-        _ => assert false,
-    }
-}
-
-test "parse_args port range" {
-    let lo: Vec<str> = ["--port", "0"]
-    match parse_args(lo) {
-        .Run(cfg) => assert cfg.port == 0,
-        _ => assert false,
-    }
-    let hi: Vec<str> = ["--port", "65535"]
-    match parse_args(hi) {
-        .Run(cfg) => assert cfg.port == 65535,
-        _ => assert false,
-    }
-    let bads: Vec<str> = ["65536", "-1", "12x", "", "999999999999999999999999"]
-    for bad in bads {
-        let args: Vec<str> = ["--port", bad.clone()]
-        match parse_args(args) {
-            .Error(message) => assert message == "invalid port: $bad",
-            _ => assert false,
-        }
-    }
-    let missing: Vec<str> = ["--port"]
-    match parse_args(missing) {
-        .Error(message) => assert message == "missing value for --port",
-        _ => assert false,
-    }
-}
-
-test "parse_args aof and flags" {
-    let args: Vec<str> = ["--host", "127.0.0.1", "--port", "16379", "--aof", "/tmp/pulse.aof"]
-    match parse_args(args) {
-        .Run(cfg) => {
-            assert cfg.host == std.sys.Ipv4Addr.LOCALHOST
-            assert cfg.port == 16379
-            if cfg.aof is .Some(path) {
-                assert path == "/tmp/pulse.aof"
-            } else {
-                assert false
+        .Run(s, lines) => {
+            let start = s
+            try {
+                pulse.config.read_lines(lines, mut start, 0)?
+                .Ok(start)
+            } catch {
+                pulse.config.Fault { text: why } => .Err(why)
             }
         },
-        _ => assert false,
+        .Error(why) => .Err(why),
+        _ => .Err("no server"),
     }
-    let epoll: Vec<str> = ["--epoll", "--port", "0"]
-    match parse_args(epoll) {
-        .Run(cfg) => assert cfg.epoll && cfg.port == 0,
-        _ => assert false,
+}
+
+fn refused(text: str) -> str needs { std.sys.Fs } { if started(text) is .Err(why) { why } else { "" } }
+
+test "options: defaults" {
+    provide { std.sys.SystemFs } {
+        let .Ok(s) = started("") else { assert false; return }
+        assert s.host == std.sys.Ipv4Addr.LOCALHOST
+        assert s.port == 6379
+        assert s.databases == 16
+        assert s.aof is .None
+        assert !s.epoll
+        assert s.values.len() == 0
     }
-    let help: Vec<str> = ["--help"]
-    assert parse_args(help) is .Help
-    let version: Vec<str> = ["--version"]
-    assert parse_args(version) is .Version
-    let missing: Vec<str> = ["--aof"]
-    match parse_args(missing) {
-        .Error(message) => assert message == "missing value for --aof",
-        _ => assert false,
+}
+
+test "options: what Pulse adds and what Redis has" {
+    provide { std.sys.SystemFs } {
+        let .Ok(s) = started("--host 0.0.0.0 --port 0 --epoll --aof /tmp/pulse.aof --databases 3 --maxmemory 1mb --save 1 2") else { assert false; return }
+        assert s.host == std.sys.Ipv4Addr.UNSPECIFIED
+        assert s.port == 0
+        assert s.epoll
+        assert s.databases == 3
+        let .Some(path) = s.aof else { assert false; return }
+        assert path == "/tmp/pulse.aof"
+        let found = false
+        for (name, value) in s.values {
+            if name == "maxmemory" { assert value == "1048576"; found = true }
+            if name == "save" { assert value == "1 2" }
+        }
+        assert found
+        let .Ok(local) = started("--bind 127.0.0.1 -::1 --port 65535") else { assert false; return }
+        assert local.host == std.sys.Ipv4Addr.LOCALHOST && local.port == 65535
+        assert parse_args(["--help"]) is .Help
+        assert parse_args(["--version"]) is .Version
     }
-    let empty: Vec<str> = ["--aof", ""]
-    match parse_args(empty) {
-        .Error(message) => assert message == "invalid AOF path",
-        _ => assert false,
+}
+
+test "options: what is wrong" {
+    provide { std.sys.SystemFs } {
+        let head = "\n*** FATAL CONFIG FILE ERROR (Redis 8.12.2) ***\nReading the configuration file, at line 2\n>>> "
+        assert refused("--port 65536") == "$head'port \"65536\"'\nargument must be between 0 and 65535 inclusive"
+        assert refused("--port 12x") == "$head'port \"12x\"'\nargument couldn't be parsed into an integer"
+        assert refused("--port") == "$head'port'\nwrong number of arguments"
+        assert refused("--bogus") == "$head'bogus'\nBad directive or wrong number of arguments"
+        assert refused("--appendonly yes") == "$head'appendonly \"yes\"'\nPulse can't do this yet. Use '--aof <path>'"
+        assert refused("--bind 10.0.0.1 10.0.0.2").len > 0
+        assert refused("--aof") == "missing value for --aof"
+        assert refused("--host 300.1.1.1") == "invalid host: 300.1.1.1"
     }
-    let unknown: Vec<str> = ["--bogus"]
-    match parse_args(unknown) {
-        .Error(message) => assert message == "unknown option: --bogus",
-        _ => assert false,
+}
+
+fn shown(line: [u8]) -> str {
+    let .Some(list) = pulse.config.words(line) else { return "bad" }
+    let b = std.bytes.Bytes.new()
+    for i in 0..list.len() {
+        if i > 0 { b.push_byte('|') }
+        b.push_bytes(list[i])
     }
-    let bad_host: Vec<str> = ["--host", "localhost:6379"]
-    match parse_args(bad_host) {
-        .Error(message) => assert message == "invalid host: localhost:6379",
-        _ => assert false,
-    }
-    let missing_host: Vec<str> = ["--host"]
-    match parse_args(missing_host) {
-        .Error(message) => assert message == "missing value for --host",
-        _ => assert false,
-    }
+    b.to_str() ?? ""
+}
+
+test "the words of a line" {
+    assert shown(b"a  'b c' \"d\\x41\\n\"") == "a|b c|dA\n"
+    assert shown(b"") == ""
+    assert shown(b"'a'b") == "bad"
+    assert shown(b"\"a") == "bad"
+    assert shown(b"it''") == "it"
+    assert shown(b"'\\'' x") == "'|x"
+}
+
+test "options: a path seen from a directory" {
+    assert pulse.config.absolute("./", "/a/b") == "/a/b"
+    assert pulse.config.absolute("../c//d/.", "/a/b") == "/a/c/d"
+    assert pulse.config.absolute("/x/../../y", "/a") == "/y"
+    assert pulse.config.absolute("..", "/a") == "/"
 }

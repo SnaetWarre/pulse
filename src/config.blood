@@ -1,0 +1,784 @@
+/// The settings: which there are, what they accept, where they come from at startup, and CONFIG.
+namespace pulse.config
+
+pub fn parse_memory_bytes(s: [u8]) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c >= 48u8 && c <= 57u8 {
+            let d = (c - 48u8).to_u64()
+            // Redis takes the largest number for one that doesn't fit.
+            n = if n > (std.u64.MAX - d) / 10u64 { std.u64.MAX } else { n * 10u64 + d }
+            i += 1
+        } else { break }
+    }
+    if i == 0u64 { return .None }
+    let unit = s[i..s.len()]
+    let mult: u64 = if unit.len() == 0u64 { 1u64 }
+        else if pulse.ctx.eq_ci(unit, "b") { 1u64 }
+        else if pulse.ctx.eq_ci(unit, "k") { 1000u64 }
+        else if pulse.ctx.eq_ci(unit, "kb") { 1024u64 }
+        else if pulse.ctx.eq_ci(unit, "m") { 1_000_000u64 }
+        else if pulse.ctx.eq_ci(unit, "mb") { 1_048_576u64 }
+        else if pulse.ctx.eq_ci(unit, "g") { 1_000_000_000u64 }
+        else if pulse.ctx.eq_ci(unit, "gb") { 1_073_741_824u64 }
+        else { return .None }
+    .Some(n.saturating_mul(mult))
+}
+
+/// Settings that take a size, such as `64mb`.
+priv const SIZES: [str; 16] = [
+    "maxmemory", "maxmemory-clients", "proto-max-bulk-len", "client-query-buffer-limit",
+    "repl-backlog-size", "hash-max-listpack-value", "hash-max-ziplist-value", "zset-max-listpack-value",
+    "zset-max-ziplist-value", "stream-node-max-bytes", "hll-sparse-max-bytes", "cluster-link-sendbuf-limit",
+    "cluster-slot-migration-handoff-max-lag-bytes", "active-defrag-ignore-bytes", "auto-aof-rewrite-min-size", "replica-full-sync-buffer-limit",
+]
+
+priv struct ConfigChoice {
+    name: str
+    values: str
+}
+
+/// The settings that take one of a few words, besides those that take `yes` or `no`.
+priv const CHOICES: [ConfigChoice; 19] = [
+    ConfigChoice { name: "acl-pubsub-default", values: "allchannels, resetchannels" },
+    ConfigChoice { name: "appendfsync", values: "everysec, always, no" },
+    ConfigChoice { name: "cluster-preferred-endpoint-type", values: "ip, hostname, unknown-endpoint" },
+    ConfigChoice { name: "cluster-slot-stats-enabled", values: "no, yes, cpu, net, mem" },
+    ConfigChoice { name: "enable-debug-command", values: "no, yes, local" },
+    ConfigChoice { name: "enable-module-command", values: "no, yes, local" },
+    ConfigChoice { name: "enable-protected-configs", values: "no, yes, local" },
+    ConfigChoice { name: "supervised", values: "upstart, systemd, auto, no" },
+    ConfigChoice { name: "syslog-facility", values: "user, local0, local1, local2, local3, local4, local5, local6, local7" },
+    ConfigChoice { name: "loglevel", values: "debug, verbose, notice, warning, nothing" },
+    ConfigChoice { name: "maxmemory-policy", values: "volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction" },
+    ConfigChoice { name: "oom-score-adj", values: "no, yes, relative, absolute" },
+    ConfigChoice { name: "propagation-error-behavior", values: "ignore, panic, panic-on-replicas" },
+    ConfigChoice { name: "repl-diskless-load", values: "disabled, on-empty-db, swapdb, flushdb" },
+    ConfigChoice { name: "sanitize-dump-payload", values: "no, yes, clients" },
+    ConfigChoice { name: "shutdown-on-sigint", values: "default, save, nosave, now, force" },
+    ConfigChoice { name: "shutdown-on-sigterm", values: "default, save, nosave, now, force" },
+    ConfigChoice { name: "tls-auth-clients", values: "no, yes, optional" },
+    ConfigChoice { name: "tls-auth-clients-user", values: "CN, off" },
+]
+
+/// The words that setting `name` accepts, empty when it accepts any text.
+priv fn choices_of(name: [u8]) -> str {
+    for c in CHOICES { if pulse.ctx.eq_ci(name, c.name) { return c.values.clone() } }
+    for d in pulse.table.CONFIG_DEFAULTS {
+        if (d.value == "yes" || d.value == "no") && pulse.ctx.eq_ci(name, d.name) { return "yes, no" }
+    }
+    ""
+}
+
+/// How Redis spells `val`, which has to be one of `choices`, or several for the shutdown settings.
+priv fn chosen(name: [u8], val: [u8], choices: str) -> Option<str> {
+    let several = pulse.ctx.eq_ci(name, "shutdown-on-sigint") || pulse.ctx.eq_ci(name, "shutdown-on-sigterm")
+    let given = pulse.ctx.bytes_to_str(val)
+    let known: u64 = 0
+    let found: Vec<str> = []
+    let words = given.split(" ")
+    for c in choices.split(", ") {
+        let times: u64 = 0
+        for w in words { if pulse.ctx.str_eq_ci(c, w) { times += 1 } }
+        known += times
+        // Next to other words, `default` means nothing.
+        if times > 0 && !(c == "default" && words.len() > times) { found.push(c.clone()) }
+    }
+    if known != words.len() || found.len() > 1 && !several { return .None }
+    let text = std.bytes.Bytes.new()
+    for i in 0..found.len() {
+        if i > 0 {
+            if found[i] == "nosave" && found[i - 1] == "save" { return .None }
+            text.push_byte(' ')
+        }
+        text.push_str(found[i])
+    }
+    .Some(text.to_str() ?? "")
+}
+
+/// Settings that only the command line can give.
+priv const IMMUTABLE: [str; 40] = [
+    "repl-compression",
+    "bgsave-cpulist", "bgsave_cpulist", "server-cpulist", "server_cpulist",
+    "bio-cpulist", "bio_cpulist", "aof-rewrite-cpulist", "aof_rewrite_cpulist",
+    "slaveof", "replicaof", "aclfile", "unixsocket",
+    "unixsocketperm", "cluster-config-file", "cluster-enabled", "cluster-port",
+    "io-threads", "io-threads-client-types", "always-show-logo", "disable-thp",
+    "databases", "set-proc-title", "supervised", "daemonize",
+    "rdbchecksum", "pidfile", "logfile", "enable-debug-command",
+    "enable-module-command", "enable-protected-configs", "syslog-enabled", "syslog-facility",
+    "syslog-ident", "appendfilename", "appenddirname", "backupdirname",
+    "preload-file", "socket-mark-id", "tcp-backlog",
+]
+
+priv struct ConfigRange {
+    name: str
+    low: i64
+    high: i64
+}
+
+/// The numbers a setting accepts, for the settings that don't accept 0 to 2^63-1.
+priv const RANGES: [ConfigRange; 61] = [
+    ConfigRange { name: "port", low: 0, high: 65535 },
+    ConfigRange { name: "databases", low: 1, high: 2147483647 },
+    ConfigRange { name: "tcp-backlog", low: 0, high: 2147483647 },
+    ConfigRange { name: "io-threads", low: 1, high: 128 },
+    ConfigRange { name: "lfu-log-factor", low: 0, high: 2147483647 },
+    ConfigRange { name: "lfu-decay-time", low: 0, high: 2147483647 },
+    ConfigRange { name: "slave-priority", low: 0, high: 2147483647 },
+    ConfigRange { name: "replica-priority", low: 0, high: 2147483647 },
+    ConfigRange { name: "min-slaves-to-write", low: 0, high: 2147483647 },
+    ConfigRange { name: "min-replicas-to-write", low: 0, high: 2147483647 },
+    ConfigRange { name: "min-slaves-max-lag", low: 0, high: 2147483647 },
+    ConfigRange { name: "min-replicas-max-lag", low: 0, high: 2147483647 },
+    ConfigRange { name: "hz", low: 0, high: 2147483647 },
+    ConfigRange { name: "cluster-migration-barrier", low: 0, high: 2147483647 },
+    ConfigRange { name: "shutdown-timeout", low: 0, high: 2147483647 },
+    ConfigRange { name: "repl-diskless-sync-max-replicas", low: 0, high: 2147483647 },
+    ConfigRange { name: "repl-diskless-sync-delay", low: 0, high: 2147483647 },
+    ConfigRange { name: "cluster-slave-validity-factor", low: 0, high: 2147483647 },
+    ConfigRange { name: "cluster-replica-validity-factor", low: 0, high: 2147483647 },
+    ConfigRange { name: "auto-aof-rewrite-percentage", low: 0, high: 2147483647 },
+    ConfigRange { name: "tls-session-cache-size", low: 0, high: 2147483647 },
+    ConfigRange { name: "tls-session-cache-timeout", low: 0, high: 2147483647 },
+    ConfigRange { name: "timeout", low: 0, high: 2147483647 },
+    ConfigRange { name: "list-compress-depth", low: 0, high: 2147483647 },
+    ConfigRange { name: "tcp-keepalive", low: 0, high: 2147483647 },
+    ConfigRange { name: "list-max-listpack-size", low: -2147483648, high: 2147483647 },
+    ConfigRange { name: "list-max-ziplist-size", low: -2147483648, high: 2147483647 },
+    ConfigRange { name: "lookahead", low: 1, high: 2147483647 },
+    ConfigRange { name: "repl-timeout", low: 1, high: 2147483647 },
+    ConfigRange { name: "repl-ping-slave-period", low: 1, high: 2147483647 },
+    ConfigRange { name: "repl-ping-replica-period", low: 1, high: 2147483647 },
+    ConfigRange { name: "slowlog-entry-max-argc", low: 2, high: 2147483647 },
+    ConfigRange { name: "client-query-buffer-limit", low: 1048576, high: 9223372036854775807 },
+    ConfigRange { name: "proto-max-bulk-len", low: 1048576, high: 9223372036854775807 },
+    ConfigRange { name: "repl-backlog-size", low: 1, high: 9223372036854775807 },
+    ConfigRange { name: "slowlog-entry-max-string-len", low: 1, high: 9223372036854775807 },
+    ConfigRange { name: "active-defrag-max-scan-fields", low: 1, high: 9223372036854775807 },
+    ConfigRange { name: "active-defrag-ignore-bytes", low: 1, high: 9223372036854775807 },
+    ConfigRange { name: "slowlog-log-slower-than", low: -1, high: 9223372036854775807 },
+    ConfigRange { name: "active-defrag-threshold-lower", low: 0, high: 1000 },
+    ConfigRange { name: "active-defrag-threshold-upper", low: 0, high: 1000 },
+    ConfigRange { name: "active-defrag-cycle-min", low: 1, high: 99 },
+    ConfigRange { name: "active-defrag-cycle-max", low: 1, high: 99 },
+    ConfigRange { name: "cluster-compatibility-sample-ratio", low: 0, high: 100 },
+    ConfigRange { name: "maxmemory-eviction-tenacity", low: 0, high: 100 },
+    ConfigRange { name: "array-sparse-kmin", low: 0, high: 256 },
+    ConfigRange { name: "array-sparse-kmax", low: 0, high: 256 },
+    ConfigRange { name: "array-slice-size", low: 256, high: 65536 },
+    ConfigRange { name: "max-new-connections-per-cycle", low: 1, high: 1000 },
+    ConfigRange { name: "max-new-tls-connections-per-cycle", low: 1, high: 1000 },
+    ConfigRange { name: "stream-idmp-duration", low: 1, high: 86400 },
+    ConfigRange { name: "stream-idmp-maxsize", low: 1, high: 10000 },
+    ConfigRange { name: "maxmemory-samples", low: 1, high: 64 },
+    ConfigRange { name: "active-expire-effort", low: 1, high: 10 },
+    ConfigRange { name: "tls-port", low: 0, high: 65535 },
+    ConfigRange { name: "cluster-announce-port", low: 0, high: 65535 },
+    ConfigRange { name: "cluster-announce-tls-port", low: 0, high: 65535 },
+    ConfigRange { name: "cluster-announce-bus-port", low: 0, high: 65535 },
+    ConfigRange { name: "replica-announce-port", low: 0, high: 65535 },
+    ConfigRange { name: "slave-announce-port", low: 0, high: 65535 },
+    ConfigRange { name: "maxclients", low: 1, high: 4294967295 },
+]
+
+pub fn listed(names: [str], name: [u8]) -> bool {
+    for n in names { if pulse.ctx.eq_ci(name, n) { return true } }
+    false
+}
+
+fn is_memory_param(name: [u8]) -> bool { listed(SIZES, name) }
+
+/// Why `val` can't be the value of the numeric setting `name`, if it can't.
+priv fn number_error(name: [u8], val: [u8]) -> Option<str> {
+    let low: i64 = 0
+    let high = std.i64.MAX
+    for r in RANGES { if pulse.ctx.eq_ci(name, r.name) { low = r.low; high = r.high } }
+    let ok = if is_memory_param(name) {
+        let n = parse_memory_bytes(val) ?? return .Some("argument must be a memory value")
+        n >= low.to_u64() && (n <= high.to_u64() || pulse.ctx.eq_ci(name, "maxmemory"))
+    } else {
+        let n = pulse.cmd.parse_int(val) ?? return .Some("argument couldn't be parsed into an integer")
+        n >= low && n <= high
+    }
+    if ok { .None } else { .Some("argument must be between $low and $high inclusive") }
+}
+
+priv fn config_failed(mut out: std.bytes.Bytes, name: [u8], why: str) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR CONFIG SET failed (possibly related to argument '")
+    pulse.cmd.push_cstr(mut b, name)
+    b.push_str("') - ")
+    b.push_str(why)
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+fn default_of(name: [u8]) -> str {
+    let key = pulse.ctx.setting(name) ?? return ""
+    for d in pulse.table.CONFIG_DEFAULTS { if d.name == key { return d.value.clone() } }
+    ""
+}
+
+fn default_is_int(name: [u8]) -> bool {
+    for d in pulse.table.CONFIG_DEFAULTS {
+        if d.name.len == name.len() && pulse.ctx.eq_ci(name, d.name) {
+            let v = d.value
+            if v.len == 0u64 { return false }
+            let i: u64 = 0
+            if v.byte(0) == 45u8 { i = 1u64 }
+            if i >= v.len { return false }
+            while i < v.len {
+                let c = v.byte(i)
+                if c < 48u8 || c > 57u8 { return false }
+                i += 1u64
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Settings that take several words on a line of a configuration file.
+priv const SEVERAL: [str; 8] = [
+    "bind", "client-output-buffer-limit", "cluster-slot-stats-enabled", "io-threads-client-types",
+    "latency-tracking-info-percentiles", "save", "shutdown-on-sigint", "shutdown-on-sigterm",
+]
+
+/// Why the setting `name` can't be `val`, if it can't.
+pub fn check(name: [u8], val: [u8]) -> Option<str> {
+    if val.len() > 0 && pulse.ctx.bytes_to_str(val).len == 0 { return .Some("Pulse accepts only UTF-8 text here") }
+    if pulse.ctx.eq_ci(name, "notify-keyspace-events") {
+        for c in val {
+            if std.bytes.find_byte(b"Ag$lshzxeKEtmdnocaSTIV", 0, 22, c) == 22 { return .Some("Invalid event class character. Use 'Ag$$lshzxeKEtmdnocaSTIV'.") }
+        }
+    }
+    if pulse.ctx.eq_ci(name, "latency-tracking-info-percentiles") {
+        if pulse.cmd_stats.percentiles(val) is .Err(why) { return .Some(why) }
+    }
+    if pulse.ctx.eq_ci(name, "save") && !save_ok(val) { return .Some("Invalid save parameters") }
+    if pulse.ctx.eq_ci(name, "client-output-buffer-limit") {
+        if limits(val, "") is .Err(why) { return .Some(why) }
+    }
+    if pulse.ctx.eq_ci(name, "oom-score-adj-values") {
+        let words = pulse.ctx.bytes_to_str(val).split(" ")
+        if words.len() != 3 { return .Some("wrong number of arguments") }
+        for w in words {
+            let n = pulse.cmd.parse_int(std.bytes.of_str(w)) ?? 9999
+            if n < -2000 || n > 2000 { return .Some("Invalid oom-score-adj-values, elements must be between -2000 and 2000.") }
+        }
+    }
+    if pulse.ctx.eq_ci(name, "dbfilename") && holds(val, '/') { return .Some("dbfilename can't be a path, just a filename") }
+    for (of, what) in [("appendfilename", "a path, just a filename"), ("appenddirname", "a path, just a dirname")] {
+        if !pulse.ctx.eq_ci(name, of) { continue }
+        if val.len() == 0 { return .Some("$of can't be empty") }
+        if holds(val, '/') { return .Some("$of can't be $what") }
+    }
+    if pulse.ctx.eq_ci(name, "unixsocketperm") {
+        for c in val { if c < '0' || c > '7' { return .Some("argument couldn't be parsed as an octal number") } }
+        return .None
+    }
+    // A part of `maxmemory`.
+    if pulse.ctx.eq_ci(name, "maxmemory-clients") && val.len() > 1 && val[val.len() - 1] == '%' {
+        let n = pulse.cmd.parse_int(val[0..val.len() - 1]) ?? -1
+        return if n >= 0 && n <= 100 { .None } else { .Some("argument must be a memory or percent value") }
+    }
+    let choices = choices_of(name)
+    if choices.len > 0 && chosen(name, val, choices) is .None {
+        return .Some(if choices == "yes, no" { "argument must be 'yes' or 'no'" } else { "argument(s) must be one of the following: $choices" })
+    }
+    if is_memory_param(name) || default_is_int(name) { return number_error(name, val) }
+    .None
+}
+
+/// Pairs of seconds and changes, or nothing.
+fn save_ok(val: [u8]) -> bool {
+    let words = pulse.ctx.bytes_to_str(val).split(" ")
+    if words.len() == 1 && words[0].len == 0 { return true }
+    if words.len() % 2 == 1 { return false }
+    for i in 0..words.len() {
+        let n = pulse.cmd.parse_int(std.bytes.of_str(words[i])) ?? return false
+        if n < 0 || i % 2 == 0 && n == 0 { return false }
+    }
+    true
+}
+
+/// `client-output-buffer-limit` after `val`, which gives the limits of one or more kinds of clients,
+/// is set on top of `old`. Or what is wrong with `val`.
+fn limits(val: [u8], old: str) -> Result<str, str> {
+    let words = pulse.ctx.bytes_to_str(val).split(" ")
+    if words.len() == 1 && words[0].len == 0 { return .Ok(old.clone()) }
+    if words.len() % 4 != 0 { return .Err("Wrong number of arguments in buffer limit configuration.") }
+    let r = old.split(" ")
+    let i: u64 = 0
+    while i < words.len() {
+        let kind = lower(std.bytes.of_str(words[i]))
+        if kind == "replica" { kind = "slave" }
+        if kind != "normal" && kind != "slave" && kind != "pubsub" { return .Err("Invalid client class specified in buffer limit configuration.") }
+        let hard = parse_memory_bytes(std.bytes.of_str(words[i + 1]))
+        let soft = parse_memory_bytes(std.bytes.of_str(words[i + 2]))
+        let seconds = pulse.cmd.parse_int(std.bytes.of_str(words[i + 3])) ?? -1
+        if hard is .None || soft is .None || seconds < 0 { return .Err("Error in hard, soft or soft_seconds setting in buffer limit configuration.") }
+        for j in 0..r.len() {
+            if r[j] == kind { r[j + 1] = "${hard ?? 0}"; r[j + 2] = "${soft ?? 0}"; r[j + 3] = "$seconds" }
+        }
+        i += 4
+    }
+    .Ok(joined(r, " "))
+}
+
+/// How Redis writes `val`, which `check` accepts. The setting was `old`.
+pub fn normal(name: [u8], val: [u8], old: str) -> str {
+    if pulse.ctx.eq_ci(name, "client-output-buffer-limit") {
+        if limits(val, old) is .Ok(text) { return text }
+    }
+    if pulse.ctx.eq_ci(name, "notify-keyspace-events") {
+        let b = std.bytes.Bytes.new()
+        if holds(val, 'A') { b.push_byte('A') } else { for c in b"g$lshzxetda" { if holds(val, c) { b.push_byte(c) } } }
+        for c in b"nocKEmSTIV" { if holds(val, c) { b.push_byte(c) } }
+        return b.to_str() ?? ""
+    }
+    if pulse.ctx.eq_ci(name, "maxmemory-clients") && val.len() > 0 && val[val.len() - 1] == '%' { return pulse.ctx.bytes_to_str(val) }
+    if pulse.ctx.eq_ci(name, "latency-tracking-info-percentiles") {
+        if pulse.cmd_stats.percentiles(val) is .Ok(list) { return joined(list, " ") }
+    }
+    if pulse.ctx.eq_ci(name, "hz") {
+        let n = pulse.cmd.parse_int(val) ?? 10
+        return if n < 1 { "1" } else if n > 500 { "500" } else { "$n" }
+    }
+    if is_memory_param(name) { return "${parse_memory_bytes(val) ?? 0}" }
+    chosen(name, val, choices_of(name)) ?? pulse.ctx.bytes_to_str(val)
+}
+
+// ---------------------------------------------------------------------------
+// CONFIG
+
+pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> pulse.cmd.Action {
+    let argc = p.argc()
+    let sub = p.arg(buf, 1)
+    if pulse.cmd.name_is(sub, "GET") {
+        if argc < 3u64 { return pulse.cmd.reply_arity(mut out, "config|get") }
+        // The names as they were asked for, or for a pattern as Redis spells them.
+        let names: Vec<str> = []
+        for i in 2..argc {
+            let pat = p.arg(buf, i)
+            if !has_glob(pat) {
+                let name = pulse.ctx.bytes_to_str(pat)
+                if pulse.ctx.setting(pat) is .Some(_) && !str_list_has(names, name) { names.push(name) }
+                continue
+            }
+            for d in pulse.table.CONFIG_DEFAULTS {
+                if pulse.glob.matches(pat, d.name, true) && !str_list_has(names, d.name) { names.push(d.name.clone()) }
+            }
+        }
+        pulse.resp.map(mut out, ses.resp, names.len())
+        for name in names {
+            pulse.resp.bulk_str(mut out, name)
+            pulse.resp.bulk_str(mut out, ctx.config_get(std.bytes.of_str(name)) ?? "")
+        }
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "SET") {
+        if argc < 4u64 || (argc - 2u64) % 2u64 != 0u64 {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+        let seen: Vec<str> = []
+        let i: u64 = 2
+        while i < argc {
+            let pname = p.arg(buf, i)
+            let .Some(canonical) = pulse.ctx.setting(pname) else {
+                let b = std.bytes.Bytes.new()
+                b.push_str("ERR Unknown option or number of arguments for CONFIG SET - '")
+                pulse.cmd.push_cstr(mut b, pname)
+                b.push_str("'")
+                pulse.resp.error(mut out, b.view_of())
+                return .Continue
+            }
+            if listed(IMMUTABLE, pname) { return config_failed(mut out, pname, "can't set immutable config") }
+            if pulse.cmd.name_is(pname, "dir") || pulse.cmd.name_is(pname, "dbfilename") {
+                return config_failed(mut out, pname, "can't set protected config")
+            }
+            if pulse.cmd.name_is(pname, "port") || pulse.cmd.name_is(pname, "bind") || pulse.cmd.name_is(pname, "tls-port") {
+                return config_failed(mut out, pname, "Pulse can't change this while it runs")
+            }
+            // No more than there are parameters, because an unknown name ends this.
+            for name in seen {
+                if name == canonical { return config_failed(mut out, pname, "duplicate parameter") }
+            }
+            seen.push(canonical)
+            i += 2
+        }
+        i = 2
+        while i < argc {
+            let pname = p.arg(buf, i)
+            let pval = p.arg(buf, i + 1)
+            if check(pname, pval) is .Some(why) { return config_failed(mut out, pname, why) }
+            i += 2u64
+        }
+        let j: u64 = 2
+        while j < argc {
+            let pname = p.arg(buf, j)
+            let pval = p.arg(buf, j + 1u64)
+            let _ = ctx.config_set(pname, normal(pname, pval, ctx.config_get(pname) ?? ""))
+            j += 2u64
+        }
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "RESETSTAT") {
+        ctx.commands_processed = 0
+        ctx.connections_received = 0
+        ctx.refused = 0
+        ctx.db.expired_keys = 0
+        ctx.keyspace_hits = 0
+        ctx.keyspace_misses = 0
+        ctx.net = pulse.ctx.Net {}
+        pulse.stats.reset(mut ctx)
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "REWRITE") {
+        return pulse.cmd.fail_with(mut out, "ERR The server is running without a config file")
+    }
+    if pulse.cmd.name_is(sub, "HELP") {
+        let lines: Vec<str> = [
+            "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "GET <pattern>",
+            "    Return parameters matching the glob-like <pattern> and their values.",
+            "SET <directive> <value>",
+            "    Set the configuration <directive> to <value>.",
+            "RESETSTAT",
+            "    Reset statistics reported by the INFO command.",
+            "REWRITE",
+            "    Rewrite the configuration file.",
+            "HELP",
+            "    Print this help.",
+        ]
+        pulse.resp.array(mut out, lines.len())
+        for i in 0..lines.len() { pulse.resp.simple_str(mut out, lines[i]) }
+        return .Continue
+    }
+    pulse.cmd.unsupported(mut out, id)
+    .Continue
+}
+
+fn joined(list: Vec<str>, between: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..list.len() {
+        if i > 0 { b.push_str(between) }
+        b.push_str(list[i])
+    }
+    b.to_str() ?? ""
+}
+
+fn lower(text: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    for c in text { b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    b.to_str() ?? ""
+}
+
+fn holds(text: [u8], c: u8) -> bool { std.bytes.find_byte(text, 0, text.len(), c) < text.len() }
+
+fn has_glob(pat: [u8]) -> bool {
+    for c in pat { if c == '*' || c == '?' || c == '[' { return true } }
+    false
+}
+
+fn str_list_has(list: Vec<str>, name: str) -> bool {
+    for i in 0..list.len() {
+        if pulse.ctx.str_eq_ci(list[i], name) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// The command line and the configuration file.
+
+/// What the command line and the files that it names say.
+pub struct Start {
+    pub host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+    pub port: u16 = 6379
+    pub databases: u64 = 16
+    pub aof: Option<str> = .None
+    /// Use epoll even if io_uring works.
+    pub epoll: bool = false
+    /// The configuration file.
+    pub file: str = ""
+    /// Read more of it from the standard input.
+    pub input: bool = false
+    /// The settings, the last one of a name counts.
+    pub values: Vec<(str, str)> = []
+    /// After an `include`, a `save` line forgets the ones before it, as in Redis.
+    pub alone: bool = false
+}
+
+/// Why the server can't start.
+pub struct Fault { pub text: str }
+
+/// The words of a line, where quotes hold words with spaces together, or nothing if a quote stays open.
+pub fn words(line: [u8]) -> Option<Vec<Vec<u8>>> {
+    let r: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while true {
+        while i < line.len() && is_space(line[i]) { i += 1 }
+        if i == line.len() { return .Some(r) }
+        let word: Vec<u8> = []
+        let quote: u8 = 0
+        while true {
+            if i == line.len() {
+                if quote != 0 { return .None }
+                break
+            }
+            let c = line[i]
+            i += 1
+            if quote == 0 {
+                if is_space(c) { break }
+                if c == '"' || c == '\'' { quote = c } else { word.push(c) }
+            } else if c == quote {
+                // Only a space may follow.
+                if i < line.len() && !is_space(line[i]) { return .None }
+                break
+            } else if c == '\\' && quote == '\'' && i < line.len() && line[i] == '\'' {
+                word.push('\'')
+                i += 1
+            } else if c == '\\' && quote == '"' && i < line.len() {
+                let e = line[i]
+                i += 1
+                if e == 'x' && i + 2 <= line.len() && hex(line[i]) is .Some(high) && hex(line[i + 1]) is .Some(low) {
+                    word.push(high * 16 + low)
+                    i += 2
+                } else {
+                    word.push(match e { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8, 'a' => 7, _ => e })
+                }
+            } else {
+                word.push(c)
+            }
+        }
+        r.push(word)
+    }
+    .None
+}
+
+fn is_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 || c == 0 }
+
+fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
+}
+
+/// The options of the command line as lines of a configuration file. What belongs only to Pulse goes to `s`.
+pub fn options(args: [str], mut s: Start) -> Vec<u8> fails { Fault } {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--epoll" { s.epoll = true; continue }
+        if arg == "--aof" || arg == "--host" {
+            if i == args.len() { fail Fault { text: "missing value for $arg" } }
+            let value = args[i]
+            i += 1
+            if arg == "--aof" {
+                if value.len == 0 { fail Fault { text: "invalid AOF path" } }
+                s.aof = .Some(value.clone())
+            } else {
+                if address(value) is .None { fail Fault { text: "invalid host: $value" } }
+                b.push_str("\nbind $value")
+            }
+            continue
+        }
+        if arg.starts_with("--") {
+            b.push_byte('\n')
+            b.push_bytes(std.bytes.of_str(arg)[2..arg.len])
+        } else {
+            // Redis counts this line too.
+            if b.len() == 0 { b.push_byte('\n') } else { b.push_byte(' ') }
+            pulse.cmd_debug.push_quoted(mut b, std.bytes.of_str(arg))
+        }
+    }
+    b.into_vec()
+}
+
+fn address(text: str) -> Option<std.sys.Ipv4Addr> {
+    if text == "localhost" { return .Some(std.sys.Ipv4Addr.LOCALHOST) }
+    if text == "*" { return .Some(std.sys.Ipv4Addr.UNSPECIFIED) }
+    try { .Some(std.sys.Ipv4Addr.parse(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Reads `path` and the files it includes, and adds what they say to `s`.
+pub fn read_file(path: str, mut s: Start, depth: u64) needs { std.sys.Fs } fails { Fault } {
+    let text = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => fail Fault { text: "Fatal error, can't open config file '$path': ${err.kind}" }
+    }
+    read_lines(text, mut s, depth)?
+}
+
+/// Adds what the lines of `text` say to `s`.
+pub fn read_lines(text: [u8], mut s: Start, depth: u64) needs { std.sys.Fs } fails { Fault } {
+    let number: u64 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        let line = trimmed(text[from..end])
+        from = end + 1
+        number += 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        let .Some(w) = words(line) else { fail wrong(number, line, "Unbalanced quotes in configuration line") }
+        if w.len() == 0 { continue }
+        if pulse.ctx.eq_ci(w[0], "include") && w.len() == 2 {
+            if depth == 16 { fail wrong(number, line, "Too many files include each other") }
+            for path in included(pulse.ctx.bytes_to_str(w[1])) {
+                s.alone = false
+                read_file(path, mut s, depth + 1)?
+                s.alone = true
+            }
+            continue
+        }
+        if pulse.ctx.eq_ci(w[0], "dir") && w.len() == 2 {
+            let _ = std.sys.Fs.list(pulse.ctx.bytes_to_str(w[1])) ?? fail wrong(number, line, "No such file or directory")
+        }
+        if take(mut s, w) is .Some(why) { fail wrong(number, line, why) }
+    }
+}
+
+fn wrong(number: u64, line: [u8], why: str) -> Fault {
+    Fault { text: "\n*** FATAL CONFIG FILE ERROR (Redis 8.12.2) ***\nReading the configuration file, at line $number\n>>> '${pulse.ctx.bytes_to_str(line)}'\n$why" }
+}
+
+fn trimmed(line: [u8]) -> [u8] from { line } {
+    let from: u64 = 0
+    let to = line.len()
+    while from < to && is_space(line[from]) { from += 1 }
+    while to > from && is_space(line[to - 1]) { to -= 1 }
+    line[from..to]
+}
+
+/// The files that an `include` names: with a pattern as many as match, maybe none.
+fn included(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if !has_glob(std.bytes.of_str(path)) { return [path.clone()] }
+    let whole = std.bytes.of_str(path)
+    let cut = whole.len()
+    while cut > 0 && whole[cut - 1] != '/' { cut -= 1 }
+    let dir = pulse.ctx.bytes_to_str(whole[0..cut])
+    let r: Vec<str> = []
+    let entries = std.sys.Fs.list(if dir.len == 0 { "." } else { dir }) ?? return r
+    for e in entries {
+        // As in a shell, a pattern doesn't find hidden files.
+        if !e.name.starts_with(".") && pulse.glob.matches(whole[cut..whole.len()], e.name, false) { r.push("$dir${e.name}") }
+    }
+    r.sort()
+    r
+}
+
+/// Takes one line of a configuration file. Gives what is wrong with it.
+fn take(mut s: Start, w: Vec<Vec<u8>>) -> Option<str> {
+    let name = lower(w[0])
+    if name == "user" || name == "loadmodule" || name == "rename-command" { return .Some("Pulse does not support this yet") }
+    let key = std.bytes.of_str(name)
+    if pulse.ctx.setting(key) is .None { return .Some("Bad directive or wrong number of arguments") }
+    let replica = name == "replicaof" || name == "slaveof"
+    let n: u64 = if replica { 3 } else { 2 }
+    if name == "oom-score-adj-values" { n = 4 }
+    if w.len() != n && !listed(SEVERAL, key) || w.len() < 2 { return .Some("wrong number of arguments") }
+    let b = std.bytes.Bytes.new()
+    for i in 1..w.len() {
+        if i > 1 { b.push_byte(' ') }
+        b.push_bytes(w[i])
+    }
+    let value = b.view_of()
+    if check(key, value) is .Some(why) { return .Some(why) }
+    let old = default_of(key)
+    for (k, v) in s.values { if k == name { old = v.clone() } }
+    let text = normal(key, value, old)
+    match name {
+        "port" => s.port = (pulse.cmd.parse_int(value) ?? 0).to_u16(),
+        "databases" => {
+            s.databases = (pulse.cmd.parse_int(value) ?? 16).to_u64()
+            if s.databases > 16384 { return .Some("Pulse has at most 16384 databases") }
+        },
+        "bind" => if bound(w) is .Some(host) { s.host = host } else { return .Some("Pulse listens on one IPv4 address") },
+        "save" => {
+            // More lines add up, and an empty one forgets those before it.
+            if text.len > 0 && !s.alone {
+                for (k, v) in s.values { if k == "save" { text = if v.len == 0 { text.clone() } else { "$v $text" } } }
+            }
+        },
+        "appendonly" => if text == "yes" { return .Some("Pulse can't do this yet. Use '--aof <path>'") },
+        "cluster-enabled" | "daemonize" | "syslog-enabled" => if text == "yes" { return .Some("Pulse does not support this yet") },
+        "tls-port" => if text != "0" { return .Some("Pulse does not support this yet") },
+        "aclfile" | "unixsocket" => if text.len > 0 { return .Some("Pulse does not support this yet") },
+        "replicaof" | "slaveof" => {
+            if text != "no one" { return .Some("Pulse does not support this yet") }
+            text = ""
+        },
+        _ => {},
+    }
+    s.values.retain(|v: (str, str)| -> bool { v.0 != name })
+    s.values.push((name, text))
+    .None
+}
+
+/// The path without `.` and `..`, seen from `dir`.
+pub fn absolute(path: str, dir: str) -> str {
+    let whole = std.bytes.Bytes.new()
+    if !path.starts_with("/") { whole.push_str("$dir/") }
+    whole.push_str(path)
+    let parts: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..whole.len() + 1 {
+        if i < whole.len() && whole.view_of()[i] != '/' { continue }
+        let part = whole.view_of()[from..i]
+        from = i + 1
+        if part.len() == 0 || part.eq(b".") { continue }
+        if part.eq(b"..") { let _ = parts.pop() ?? []; continue }
+        parts.push(part.to_vec())
+    }
+    if parts.len() == 0 { return "/" }
+    let r = std.bytes.Bytes.new()
+    for part in parts { r.push_byte('/'); r.push_bytes(part.view_of()) }
+    pulse.ctx.bytes_to_str(r.view_of())
+}
+
+/// The one address that Pulse can listen on. A `-` stands before those that may be missing.
+fn bound(w: Vec<Vec<u8>>) -> Option<std.sys.Ipv4Addr> {
+    let r: Option<std.sys.Ipv4Addr> = .None
+    let all: Vec<Vec<u8>> = []
+    // One argument can hold several addresses.
+    for i in 1..w.len() { for part in words(w[i]) ?? return .None { all.push(part.clone()) } }
+    for one in all {
+        let text = pulse.ctx.bytes_to_str(one)
+        let optional = text.starts_with("-")
+        let host = address(if optional { pulse.ctx.bytes_to_str(one[1..one.len()]) } else { text })
+        if host is .None && optional { continue }
+        if host is .None || r is .Some(_) { return .None }
+        r = host
+    }
+    r
+}
+
+/// The settings that change what Pulse does.
+priv const IN_USE: [str; 28] = [
+    "bind", "port", "databases", "enable-debug-command", "enable-module-command", "hash-max-listpack-entries",
+    "hash-max-listpack-value", "hll-sparse-max-bytes", "latency-monitor-threshold", "latency-tracking", "latency-tracking-info-percentiles", "lfu-decay-time",
+    "lfu-log-factor", "list-max-listpack-size", "maxclients", "notify-keyspace-events", "proto-max-bulk-len", "requirepass",
+    "set-max-intset-entries", "set-max-listpack-entries", "set-max-listpack-value", "slowlog-entry-max-argc",
+    "slowlog-entry-max-string-len", "slowlog-log-slower-than", "slowlog-max-len", "tracking-table-max-keys", "zset-max-listpack-entries", "zset-max-listpack-value",
+]
+
+/// The settings that differ from what Pulse does, and that it can't follow.
+pub fn idle(s: Start) -> str {
+    let r: Vec<str> = []
+    for (name, value) in s.values {
+        let key = pulse.ctx.setting(std.bytes.of_str(name)) ?? continue
+        for d in pulse.table.CONFIG_DEFAULTS {
+            if d.name == key && d.value != value && !listed(IN_USE, std.bytes.of_str(key)) { r.push(name.clone()) }
+        }
+    }
+    joined(r, ", ")
+}

@@ -1,0 +1,164 @@
+/// INFO.
+///
+/// It has every field of Redis. The ones about something that Pulse doesn't have are 0.
+namespace pulse.cmd_info
+
+const SECTIONS: [str; 17] = ["server", "clients", "memory", "persistence", "threads", "stats", "replication", "cpu", "hotkeys", "modules",
+    "commandstats", "errorstats", "latencystats", "cluster", "keyspace", "keysizes", "streams"]
+
+/// Sections that INFO shows only when asked for them or for all.
+const RARE: [str; 3] = ["commandstats", "latencystats", "streams"]
+
+pub fn info(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.with_capacity(8192)
+    for name in SECTIONS {
+        let common = !pulse.config.listed(RARE, std.bytes.of_str(name))
+        let wanted = p.argc() == 1 && common
+        for i in 1..p.argc() {
+            let a = p.arg(buf, i)
+            if pulse.cmd.name_is(a, name) || pulse.cmd.name_is(a, "all") || pulse.cmd.name_is(a, "everything") || common && pulse.cmd.name_is(a, "default") { wanted = true }
+        }
+        if !wanted { continue }
+        if b.len() > 0 { b.push_str("\r\n") }
+        match name {
+            "server" => server(mut b, ctx),
+            "clients" => clients(mut b, ctx),
+            "memory" => memory(mut b, ctx),
+            "persistence" => persistence(mut b, ctx),
+            "threads" => {
+                b.push_str("# Threads\r\nio_thread_0:clients=${ctx.client_count()},reads=${ctx.net.reads},writes=${ctx.net.writes}\r\n")
+            },
+            "stats" => { ctx.sample(); stats(mut b, ctx) },
+            "replication" => replication(mut b, ctx),
+            "cpu" => cpu(mut b, ctx),
+            "hotkeys" => {
+                b.push_str("# Hotkeys\r\n")
+                ctx.expire_hotkeys()
+                if ctx.hot.known { b.push_str("hotkeys-tracking-active:${if ctx.hot.active { 1u8 } else { 0u8 }}\r\nhotkeys-cmd-cpu-time:${ctx.hot.counted.us / 1000}\r\n") }
+            },
+            "modules" => b.push_str("# Modules\r\nmodule:name=vectorset,ver=1,api=1,filters=0,usedby=[],using=[],options=[handle-io-errors|handle-repl-async-load]\r\n"),
+            "commandstats" => pulse.cmd_stats.info_commandstats(mut b, ctx),
+            "errorstats" => pulse.cmd_stats.info_errorstats(mut b, ctx),
+            "latencystats" => pulse.cmd_stats.info_latencystats(mut b, ctx),
+            "cluster" => b.push_str("# Cluster\r\ncluster_enabled:0\r\n"),
+            "keyspace" => keyspace(mut b, ctx),
+            "keysizes" => b.push_str("# Keysizes\r\n"),
+            _ => b.push_str("# Streams\r\n"),
+        }
+    }
+    pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
+    .Continue
+}
+
+/// `name:0` for each name in `names`.
+fn push_zeros(mut b: std.bytes.Bytes, names: str) {
+    for name in names.split(" ") { b.push_str("$name:0\r\n") }
+}
+
+fn server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    let up = if ctx.now_ms > ctx.start_ms { (ctx.now_ms - ctx.start_ms) / 1000 } else { 0 }
+    let hz = ctx.config_get(b"hz") ?? "10"
+    b.push_str("# Server\r\nredis_version:8.12.2\r\nredis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\nredis_mode:standalone\r\n")
+    b.push_str("os:${ctx.process.system}\r\narch_bits:64\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:${ctx.network}\r\natomicvar_api:c11-builtin\r\ngcc_version:0.0.0\r\n")
+    b.push_str("process_id:${ctx.process.id}\r\nprocess_supervised:no\r\nrun_id:${ctx.run_id}\r\ntcp_port:${ctx.port}\r\nserver_time_usec:${ctx.now_us}\r\n")
+    b.push_str("uptime_in_seconds:$up\r\nuptime_in_days:${up / 86400}\r\nhz:$hz\r\nconfigured_hz:$hz\r\nlru_clock:${pulse.cmd_debug.lru_clock(ctx.now_ms)}\r\n")
+    b.push_str("executable:${ctx.process.executable}\r\nconfig_file:${ctx.config_file}\r\nio_threads_active:0\r\nlistener0:name=tcp,bind=${ctx.host},port=${ctx.port}\r\n")
+}
+
+fn clients(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    let input: u64 = 0
+    let output: u64 = 0
+    for c in ctx.clients {
+        if c.traffic.input > input { input = c.traffic.input }
+        if c.traffic.output > output { output = c.traffic.output }
+    }
+    let (watched, waited, any) = ctx.interest_counts()
+    let n = ctx.client_count()
+    b.push_str("# Clients\r\nconnected_clients:$n\r\ncluster_connections:0\r\nmaxclients:${ctx.config_get(b"maxclients") ?? "10000"}\r\n")
+    b.push_str("client_recent_max_input_buffer:$input\r\nclient_recent_max_output_buffer:$output\r\nblocked_clients:${ctx.blocked_count()}\r\n")
+    b.push_str("tracking_clients:${ctx.track.clients}\r\npubsub_clients:${ctx.count_clients(true)}\r\nwatching_clients:${ctx.count_clients(false)}\r\n")
+    b.push_str("clients_in_timeout_table:${ctx.timed_count()}\r\nactive_clients:$n\r\ntotal_watched_keys:$watched\r\ntotal_blocking_keys:$waited\r\ntotal_blocking_keys_on_nokey:$any\r\n")
+}
+
+fn memory(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Memory\r\nused_memory:1048576\r\nused_memory_human:1.00M\r\nused_memory_rss:1048576\r\nused_memory_rss_human:1.00M\r\n")
+    b.push_str("used_memory_peak:1048576\r\nused_memory_peak_human:1.00M\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\n")
+    b.push_str("maxmemory:${ctx.config_get(b"maxmemory") ?? "0"}\r\nmaxmemory_policy:${ctx.config_get(b"maxmemory-policy") ?? "noeviction"}\r\n")
+    b.push_str("mem_fragmentation_ratio:1.00\r\nmem_allocator:libc\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n")
+}
+
+fn persistence(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Persistence\r\n")
+    push_zeros(mut b, "loading async_loading current_cow_peak current_cow_size current_cow_size_age")
+    b.push_str("current_fork_perc:0.00\r\ncurrent_save_keys_processed:0\r\ncurrent_save_keys_total:0\r\nrdb_changes_since_last_save:${ctx.dirty}\r\nrdb_bgsave_in_progress:0\r\n")
+    b.push_str("rdb_last_save_time:${ctx.start_ms / 1000}\r\nrdb_last_bgsave_status:ok\r\nrdb_last_bgsave_time_sec:-1\r\nrdb_current_bgsave_time_sec:-1\r\n")
+    push_zeros(mut b, "rdb_saves rdb_saves_consecutive_failures rdb_last_cow_size rdb_last_load_keys_expired rdb_last_load_keys_loaded")
+    b.push_str("aof_enabled:${if ctx.aof_on { 1u8 } else { 0u8 }}\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_rewrite_time_sec:-1\r\naof_current_rewrite_time_sec:-1\r\n")
+    b.push_str("aof_last_bgrewrite_status:ok\r\naof_rewrites:0\r\naof_rewrites_consecutive_failures:0\r\naof_last_write_status:ok\r\n")
+    push_zeros(mut b, "aof_last_cow_size backup_in_progress module_fork_in_progress module_fork_last_cow_size")
+}
+
+fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    let net = ctx.net
+    b.push_str("# Stats\r\ntotal_connections_received:${ctx.connections_received}\r\ntotal_commands_processed:${ctx.commands_processed}\r\n")
+    b.push_str("instantaneous_ops_per_sec:${net.rate(0)}\r\ntotal_net_input_bytes:${net.bytes_in}\r\ntotal_net_output_bytes:${net.bytes_out}\r\n")
+    push_zeros(mut b, "total_net_repl_input_bytes total_net_repl_output_bytes")
+    b.push_str("instantaneous_input_kbps:")
+    pulse.cmd_stats.push_hundredths(mut b, net.rate(1) * 100 / 1024)
+    b.push_str("\r\ninstantaneous_output_kbps:")
+    pulse.cmd_stats.push_hundredths(mut b, net.rate(2) * 100 / 1024)
+    b.push_str("\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\n")
+    b.push_str("rejected_connections:${ctx.refused}\r\n")
+    push_zeros(mut b, "sync_full sync_partial_ok sync_partial_err expired_subkeys expired_subkeys_active")
+    b.push_str("expired_keys:${ctx.db.expired_keys}\r\nexpired_keys_active:0\r\nexpired_stale_perc:0.00\r\n")
+    push_zeros(mut b, "expired_time_cap_reached_count expire_cycle_cpu_milliseconds evicted_keys blessed_keys evicted_clients evicted_scripts total_eviction_exceeded_time current_eviction_exceeded_time")
+    b.push_str("keyspace_hits:${ctx.keyspace_hits}\r\nkeyspace_misses:${ctx.keyspace_misses}\r\npubsub_channels:${ctx.topic_names(pulse.ctx.CHANNEL).len()}\r\n")
+    b.push_str("pubsub_patterns:${ctx.topic_names(pulse.ctx.PATTERN).len()}\r\npubsubshard_channels:${ctx.topic_names(pulse.ctx.SHARD).len()}\r\n")
+    push_zeros(mut b, "latest_fork_usec total_forks migrate_cached_sockets slave_expires_tracked_keys active_defrag_hits active_defrag_misses active_defrag_key_hits active_defrag_key_misses total_active_defrag_time current_active_defrag_time")
+    b.push_str("tracking_total_keys:${ctx.track.keys()}\r\ntracking_total_items:${ctx.track.items}\r\ntracking_total_prefixes:${ctx.track.prefixes()}\r\n")
+    b.push_str("unexpected_error_replies:0\r\ntotal_error_replies:${ctx.stats.error_replies}\r\ndump_payload_sanitizations:0\r\n")
+    b.push_str("total_reads_processed:${net.reads}\r\ntotal_writes_processed:${net.writes}\r\n")
+    push_zeros(mut b, "io_threaded_reads_processed io_threaded_writes_processed io_threaded_total_prefetch_batches io_threaded_total_prefetch_entries client_query_buffer_limit_disconnections client_output_buffer_limit_disconnections reply_buffer_shrinks reply_buffer_expands")
+    b.push_str("eventloop_cycles:${net.turns}\r\neventloop_duration_sum:0\r\neventloop_duration_cmd_sum:0\r\ninstantaneous_eventloop_cycles_per_sec:${net.rate(3)}\r\ninstantaneous_eventloop_duration_usec:0\r\n")
+    push_zeros(mut b, "eventloop_cycles_with_clients_processing total_client_processing_events")
+    b.push_str("avg_pipeline_length_sum:${net.requests}\r\navg_pipeline_length_cnt:${net.reads}\r\navg_pipeline_length:")
+    pulse.cmd_stats.push_hundredths(mut b, if net.reads == 0 { 0 } else { net.requests * 100 / net.reads })
+    b.push_str("\r\nslowlog_commands_count:${ctx.stats.logged.n}\r\nslowlog_commands_time_ms_max:")
+    pulse.cmd_stats.push_ms(mut b, ctx.stats.logged.max)
+    b.push_str("\r\nslowlog_commands_time_ms_sum:")
+    pulse.cmd_stats.push_ms(mut b, ctx.stats.logged.sum)
+    b.push_str("\r\n")
+    push_zeros(mut b, "slow_command_off_cpu_events eventloop_off_cpu_events hash_templates hash_template_keys acl_access_denied_auth acl_access_denied_cmd acl_access_denied_key acl_access_denied_channel acl_access_denied_tls_cert")
+}
+
+fn replication(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Replication\r\nrole:master\r\nconnected_slaves:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:${ctx.replid}\r\nmaster_replid2:0000000000000000000000000000000000000000\r\n")
+    b.push_str("master_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\nrepl_backlog_size:${ctx.config_get(b"repl-backlog-size") ?? "1048576"}\r\nrepl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n")
+}
+
+fn push_seconds(mut b: std.bytes.Bytes, name: str, us: u64) {
+    b.push_str("$name:${us / 1_000_000}.")
+    let unit: u64 = 100_000
+    while unit > 0 { b.push_byte('0' + (us / unit % 10).to_u8()); unit /= 10 }
+    b.push_str("\r\n")
+}
+
+fn cpu(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    let all = ctx.process.all
+    let main = ctx.process.main
+    b.push_str("# CPU\r\n")
+    push_seconds(mut b, "used_cpu_sys", all.sys)
+    push_seconds(mut b, "used_cpu_user", all.user)
+    push_seconds(mut b, "used_cpu_sys_children", 0)
+    push_seconds(mut b, "used_cpu_user_children", 0)
+    push_seconds(mut b, "used_cpu_sys_main_thread", main.sys)
+    push_seconds(mut b, "used_cpu_user_main_thread", main.user)
+}
+
+fn keyspace(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Keyspace\r\n")
+    for i in 0..ctx.db.databases {
+        let keys = ctx.db.db_len(i)
+        if keys > 0 { b.push_str("db$i:keys=$keys,expires=${ctx.db.db_volatile(i)},avg_ttl=0,subexpiry=0\r\n") }
+    }
+}
