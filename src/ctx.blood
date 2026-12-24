@@ -71,6 +71,7 @@ pub struct Client {
     /// The command it ran last, `NO_COMMAND` when there was none or it doesn't exist.
     pub last_cmd: u64 = NO_COMMAND
     pub traffic: Traffic = Traffic {}
+    pub tracking: pulse.track.Tracking = pulse.track.Tracking {}
 }
 
 pub const NO_COMMAND: u64 = 0xffff_ffff
@@ -94,6 +95,15 @@ pub struct Traffic {
 pub const CHANNEL: u64 = 0
 pub const PATTERN: u64 = 1
 pub const SHARD: u64 = 2
+
+/// Something to send to clients besides replies.
+pub enum Push {
+    Published(Message)
+    /// Keys that a client tracks changed.
+    Keys(pulse.track.Notice)
+    /// The client with this id, which got such messages for the receiver, is gone.
+    Lost(Receiver, u64)
+}
 
 /// A message queued by PUBLISH and the keyspace event hook, with everyone it goes to.
 pub struct Message {
@@ -207,6 +217,8 @@ pub struct Session {
     /// Flags.
     pub no_evict: bool = false
     pub no_touch: bool = false
+    /// CLIENT TRACKING is on, and not in BCAST mode. See `Client.tracking`.
+    pub tracking: bool = false
     pub closing: bool = false
     pub fd: i32 = -1
     pub traffic: Traffic = Traffic {}
@@ -258,7 +270,10 @@ pub struct Ctx {
     free_clients: Vec<u64> = []
     /// The keys in `watches` and `blocked`.
     wanted: Names = Names {}
-    pub pushes: std.VecDeque<Message> = std.VecDeque.new()
+    pub track: pulse.track.Table
+    /// The client whose command runs, 0 for none.
+    pub actor: u64 = 0
+    pub pushes: std.VecDeque<Push> = std.VecDeque.new()
     /// Who subscribed to each name, by kind.
     topics: Vec<std.SecureMap<Vec<u8>, Vec<Receiver>>>
     pub orders: std.VecDeque<Order> = std.VecDeque.new()
@@ -291,7 +306,8 @@ pub struct Ctx {
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
     let topics: Vec<std.SecureMap<Vec<u8>, Vec<Receiver>>> = []
     for _ in 0..3 { topics.push(std.SecureMap.with_key<Vec<u8>, Vec<Receiver>>(db.key)) }
-    let ctx = Ctx { db: move db, start_ms: now_ms, now_ms, now_us: now_ms * 1000, rng: now_ms.to_u64(), clients: [Client {}], topics: move topics }
+    let track = pulse.track.Table.new(db.key)
+    let ctx = Ctx { db: move db, start_ms: now_ms, now_ms, now_us: now_ms * 1000, rng: now_ms.to_u64(), clients: [Client {}], topics: move topics, track }
     ctx.db.set_clock(now_ms)
     ctx
 }
@@ -401,6 +417,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "maxmemory-policy") { ctx.db.lfu = str_eq_ci(value, "allkeys-lfu") || str_eq_ci(value, "volatile-lfu"); ctx.db.set_quiet(false) }
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
+    if eq_ci(name, "tracking-table-max-keys") { ctx.track.max_keys = ctx.config_u64(name) }
     if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
     if ctx.notify_flags != 0u32 { ctx.db.hooked = true }
 }
@@ -480,6 +497,7 @@ pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     if ctx.clients[slot].watching > 0 { ctx.remove_watches(sid) }
     if ctx.clients[slot].blocked { ctx.remove_blocked(sid) }
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }
+    pulse.track.stop(mut ctx, slot)
     ctx.clients[slot] = Client {}
     ctx.free_clients.push(slot)
 }
@@ -540,8 +558,13 @@ pub fn Ctx.touched(mut ctx: Ctx) {
     ctx.dirty += 1
 }
 
-/// Tells the clients that watch or wait for `key` in database `dbi` that it changed.
+/// Tells the clients that watch, track or wait for `key` in database `dbi` that it changed.
 pub fn Ctx.wake(mut ctx: Ctx, dbi: u64, key: [u8]) {
+    if ctx.track.active() {
+        // It may have expired before it changed.
+        ctx.announce_expired()
+        pulse.track.changed(mut ctx, key, ctx.actor, false)
+    }
     if !ctx.wanted.may_have(key) { return }
     for i in 0..ctx.watches.len() {
         if ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
@@ -581,6 +604,7 @@ priv fn Ctx.announce_expired(mut ctx: Ctx) {
             if e.what == .Field { ctx.event_in(e.db, EV_HASH, "hexpired", k) } else { ctx.event_in(e.db, EV_SET, "sexpired", k) }
             if e.emptied { ctx.event_in(e.db, EV_GENERIC, "del", k) }
         } else {
+            if ctx.track.active() { pulse.track.changed(mut ctx, k, ctx.actor, true) }
             ctx.wake_blocked(e.db, k)
             ctx.event_in(e.db, EV_EXPIRED, "expired", k)
         }
@@ -737,7 +761,7 @@ pub fn Ctx.publish(mut ctx: Ctx, channel: [u8], payload: [u8], shard: bool) -> u
     let count = to.len()
     if count > 0 {
         ctx.db.news = true
-        ctx.pushes.push_back(Message { channel: channel.to_vec(), payload: payload.to_vec(), shard, to: move to, patterns: move patterns })
+        ctx.pushes.push_back(.Published(Message { channel: channel.to_vec(), payload: payload.to_vec(), shard, to: move to, patterns: move patterns }))
     }
     count
 }
@@ -897,6 +921,8 @@ pub fn Ctx.wake_claimers(mut ctx: Ctx, key: [u8]) {
 
 /// Unblocks a session locally and from the registry.
 pub fn Ctx.unblock(mut ctx: Ctx, mut ses: Session) {
+    // CLIENT CACHING was for the command that ends here, unless a pause kept it from starting.
+    if ses.tracking && !ses.postponed { ctx.clients[ses.slot].tracking.caching = false }
     ses.blocked = false
     ses.postponed = false
     ses.silent_wait = false

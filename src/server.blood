@@ -287,6 +287,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 }
             }
         }
+        if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut send_list, lim) }
         if ctx.shutdown { stopped = true }
         if stopped {
             break
@@ -502,6 +503,7 @@ priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
 
 priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     if c.session.blocked { return }
+    ctx.actor = c.session.id
     let from = c.turn_from
     let ran: u64 = 0
     let plain = pulse.cmd.is_plain(ctx, c.session)
@@ -834,6 +836,7 @@ priv fn blocked_request(ses: pulse.ctx.Session) -> Vec<u8> {
 
 /// Runs one request that isn't in the client's input.
 priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64) {
+    ctx.actor = c.session.id
     let p = pulse.resp.Parser.new()
     if p.next(req) is .Ready && pulse.cmd.exec_ctx(mut ctx, mut c.session, p, req, now_ms, mut c.outbox) is .Close { c.closing = true }
 }
@@ -878,12 +881,16 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
         }
         queue_send(mut list, mut conns[i])
         // What it changed comes before what the next one does.
-        if ctx.pushes.len() > 0 { return }
+        if ctx.db.news { return }
     }
 }
 
 /// Ends the waits whose time is up.
 priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
+    // What expired between two commands is nobody's doing.
+    ctx.actor = 0
+    ctx.drain_expired()
+    if ctx.track.grew() { pulse.track.make_room(mut ctx) }
     if ctx.pause_until_ms != 0 && ctx.pause_until_ms <= now_ms {
         ctx.end_pause()
         // Before anyone's time is up, the keys that came during the pause go to those who wait for them.
@@ -950,34 +957,63 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
     }
 }
 
-/// Moves published messages into the output buffers of their subscribers.
+/// Moves everything in `Ctx.pushes` into the output buffers of the clients it is for.
 priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, lim: Limits) {
-    while ctx.pushes.pop_front() is .Some(m) {
-        // What subscribers of the channel get, the same for all but the first byte.
-        let plain = std.bytes.Bytes.new()
-        if m.to[0].pattern is .None {
-            pulse.resp.push(mut plain, 3, 3u64)
-            pulse.resp.bulk(mut plain, if m.shard { "smessage" } else { "message" })
-            pulse.resp.bulk(mut plain, m.channel.view_of())
-            pulse.resp.bulk(mut plain, m.payload.view_of())
+    loop {
+        let .Some(what) = ctx.pushes.pop_front() else {
+            if pulse.track.tell_own(mut ctx) { continue }
+            return
         }
-        for r in m.to {
-            let .Some(i) = slot_of(conns, r.fd, r.sid) else { continue }
-            if r.pattern is .Some(which) {
-                pulse.resp.push(mut conns[i].outbox, conns[i].session.resp, 4u64)
-                pulse.resp.bulk(mut conns[i].outbox, "pmessage")
-                pulse.resp.bulk(mut conns[i].outbox, m.patterns[which].view_of())
-                pulse.resp.bulk(mut conns[i].outbox, m.channel.view_of())
-                pulse.resp.bulk(mut conns[i].outbox, m.payload.view_of())
-            } else {
-                conns[i].outbox.push_byte(if conns[i].session.resp >= 3 { '>' } else { '*' })
-                conns[i].outbox.push_bytes(plain.view_of()[1..plain.len()])
-            }
-            if unsent(conns[i]) + conns[i].in_flight > lim.behind { drop_client(mut conns[i]) }
-            if conns[i].sending || conns[i].write_wanted { record(mut conns[i], mut ctx, false) }
-            queue_send(mut list, mut conns[i])
+        match what {
+            .Published(m) => deliver(mut ctx, mut conns, mut list, lim, m),
+            .Keys(note) => {
+                for r in note.to {
+                    let .Some(i) = slot_of(conns, r.fd, r.sid) else { continue }
+                    pulse.track.write(mut conns[i].outbox, r.push, note.what.view_of())
+                    pushed(mut ctx, mut conns[i], mut list, lim)
+                }
+            },
+            .Lost(r, id) => {
+                let .Some(i) = slot_of(conns, r.fd, r.sid) else { continue }
+                pulse.track.write_lost(mut conns[i].outbox, id)
+                pushed(mut ctx, mut conns[i], mut list, lim)
+            },
         }
     }
+}
+
+/// Moves a published message into the output buffers of its subscribers.
+priv fn deliver(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, lim: Limits, m: pulse.ctx.Message) {
+    // What subscribers of the channel get, the same for all but the first byte.
+    let plain = std.bytes.Bytes.new()
+    if m.to[0].pattern is .None {
+        pulse.resp.push(mut plain, 3, 3u64)
+        pulse.resp.bulk(mut plain, if m.shard { "smessage" } else { "message" })
+        pulse.resp.bulk(mut plain, m.channel.view_of())
+        pulse.resp.bulk(mut plain, m.payload.view_of())
+    }
+    for r in m.to {
+        let .Some(i) = slot_of(conns, r.fd, r.sid) else { continue }
+        if r.pattern is .Some(which) {
+            pulse.resp.push(mut conns[i].outbox, conns[i].session.resp, 4u64)
+            pulse.resp.bulk(mut conns[i].outbox, "pmessage")
+            pulse.resp.bulk(mut conns[i].outbox, m.patterns[which].view_of())
+            pulse.resp.bulk(mut conns[i].outbox, m.channel.view_of())
+            pulse.resp.bulk(mut conns[i].outbox, m.payload.view_of())
+        } else {
+            conns[i].outbox.push_byte(if conns[i].session.resp >= 3 { '>' } else { '*' })
+            conns[i].outbox.push_bytes(plain.view_of()[1..plain.len()])
+        }
+        pushed(mut ctx, mut conns[i], mut list, lim)
+    }
+}
+
+/// Sees to a client that just got something it didn't ask for now.
+priv fn pushed(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, lim: Limits) {
+    // As in Redis, only subscribers have a limit. Any other client may be reading a large reply.
+    if unsent(c) + c.in_flight > lim.behind && ctx.is_subscriber(c.session.slot) { drop_client(mut c) }
+    if c.sending || c.write_wanted { record(mut c, mut ctx, false) }
+    queue_send(mut list, mut c)
 }
 
 /// Gives up on a client whose connection broke or that doesn't read: nobody will see its replies.

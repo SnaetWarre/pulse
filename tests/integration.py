@@ -469,6 +469,16 @@ class Conn:
                 raw.extend(subraw)
                 items.append(subval)
             return bytes(raw), (b"*", items)
+        if first in (b">", b"~", b"%"):
+            items = []
+            for _ in range(int(self._read_line(raw)) * (2 if first == b"%" else 1)):
+                subraw, subval = self.read_reply_raw()
+                raw.extend(subraw)
+                items.append(subval)
+            return bytes(raw), (first, items)
+        if first == b"_":
+            self._read_line(raw)
+            return bytes(raw), (first, None)
         raise AssertionError(f"unexpected reply type byte {first!r}")
 
     def command(self, *args):
@@ -1462,10 +1472,21 @@ def protocol_state_in_pipeline(ctx):
 def run_client_script(srv, lines, wait):
     """Runs one script of clients.txt. Returns what each client was sent after each step."""
     clients = {}
+    numbers = {}
     out = []
 
+    def open_client(name):
+        if name in clients:
+            return
+        clients[name] = socket.create_connection((srv.host, srv.port), timeout=5)
+        if any("@id" + name in line for line in lines):
+            clients[name].sendall(resp("CLIENT", "ID"))
+            numbers["@id" + name] = clients[name].recv(100)[1:].strip().decode()
+
     def words(text):
-        return ["" if w == '""' else w for w in text.split()]
+        for w in re.findall(r"@id\w", text):
+            open_client(w[3:])
+        return ["" if w == '""' else numbers.get(w, w) for w in text.split()]
 
     def received():
         got = {}
@@ -1482,6 +1503,8 @@ def run_client_script(srv, lines, wait):
             if data:
                 # Client numbers differ, and so do idle times by some milliseconds.
                 data = re.sub(rb"(\r\nid\r\n):\d+", rb"\1:N", data)
+                for number in numbers.values() if re.search(rb"redirect|redir-broken", data) or "GETREDIR" in line else ():
+                    data = data.replace(b":%s\r\n" % number.encode(), b":N\r\n")
                 got[name] = re.sub(rb":[3-9]\d\d\r\n:1\r\n$", rb":IDLE\r\n:1\r\n", data)
         return got
 
@@ -1500,8 +1523,7 @@ def run_client_script(srv, lines, wait):
             time.sleep(wait)
         else:
             name = first.rstrip("<")
-            if name not in clients:
-                clients[name] = socket.create_connection((srv.host, srv.port), timeout=5)
+            open_client(name)
             parts = rest.split(";") if first.endswith("<") else [rest]
             clients[name].setblocking(True)
             clients[name].sendall(b"".join(resp(*words(part)) for part in parts))
@@ -1577,6 +1599,74 @@ def client_no_touch(ctx):
         c.command("CLIENT", "NO-TOUCH", "OFF")
         # Redis counts in whole seconds.
         ctx.check("idle", got[0] >= 1 and got[1] <= 1 and got[2] >= 1 and got[3] <= 1 and got[1] < got[0] and got[3] < got[2], f"{got}")
+
+
+def tracking_stats(conn):
+    """How many keys, readers of keys and prefixes CLIENT TRACKING remembers."""
+    info = conn.command("INFO", "stats")[1][1].decode()
+    return [int(re.search(rf"tracking_total_{name}:(\d+)", info)[1]) for name in ("keys", "items", "prefixes")]
+
+
+@test("client_tracking", checks=("stats", "limit", "flags", "together"), timeout=30)
+def client_tracking(ctx):
+    """What clients.txt can't show of CLIENT TRACKING: what it remembers, and who hears of a hot key."""
+    srv = ctx.start_target()
+    with ctx.conn(srv) as a, ctx.conn(srv) as b, ctx.conn(srv) as c:
+        for x in (a, b):
+            x.command("HELLO", "3")
+            x.command("CLIENT", "TRACKING", "ON")
+        for k in ("k1", "k2", "k3"):
+            a.command("GET", k)
+        b.command("MGET", "k1", "k4", "k1")
+        a.command("GET", "k1")
+        ctx.check("stats", tracking_stats(c) == [4, 5, 0], f"{tracking_stats(c)}")
+        b.command("CLIENT", "TRACKING", "OFF")
+        b.command("CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "x", "PREFIX", "yy")
+        ctx.check("stats", tracking_stats(c) == [4, 5, 2], f"{tracking_stats(c)}")
+        b.command("CLIENT", "TRACKING", "OFF")
+        c.command("SET", "k1", "1")
+        ctx.check("stats", tracking_stats(c) == [3, 3, 0], f"{tracking_stats(c)}")
+        want = b">2\r\n$10\r\ninvalidate\r\n*1\r\n$2\r\n"
+        ctx.check("stats", a.read_exact(len(want) + 4) == want + b"k1\r\n")
+        # k4 has no reader left, so whether that or k2 and k3 go, one message at least comes.
+        c.command("CONFIG", "SET", "tracking-table-max-keys", "1")
+        c.command("PING")
+        ctx.check("limit", tracking_stats(c)[0] == 1, f"{tracking_stats(c)}")
+        got = a.read_exact(len(want) + 4)
+        ctx.check("limit", got[:-4] == want and got[-4:] in (b"k2\r\n", b"k3\r\n"), f"{got}")
+        c.command("CONFIG", "SET", "tracking-table-max-keys", "1000000")
+        number = client_id(b)
+        b.command("CLIENT", "TRACKING", "ON", "BCAST", "REDIRECT", client_id(c))
+        b.command("CLIENT", "NO-TOUCH", "ON")
+        b.command("SUBSCRIBE", "x")
+        entry = client_fields(c, "LIST", "ID", number)[0]
+        ctx.check("flags", (entry["flags"], entry["redir"]) == ("PtBT", str(client_id(c))), f"{entry}")
+        c.command("FLUSHALL")
+    # Many readers of one key hear of it once each, whatever order they came and went in.
+    conns = [ctx.conn(srv) for _ in range(120)]
+    try:
+        for i, x in enumerate(conns):
+            x.command("HELLO", "3")
+            x.command("CLIENT", "TRACKING", "ON")
+        order = conns * 2
+        random.Random(5).shuffle(order)
+        for x in order:
+            x.command("GET", "hot")
+        for x in conns[::3]:
+            x.close()
+        rest = [x for i, x in enumerate(conns) if i % 3]
+        with ctx.conn(srv) as c:
+            c.command("SET", "hot", "1")
+            c.command("SET", "hot", "2")
+            ctx.check("together", tracking_stats(c)[:2] == [0, 0], f"{tracking_stats(c)}")
+        want = b">2\r\n$10\r\ninvalidate\r\n*1\r\n$3\r\nhot\r\n+PONG\r\n"
+        for x in rest:
+            x.send(resp("PING"))
+            got = x.read_exact(len(want))
+            ctx.check("together", got == want, f"{got}")
+    finally:
+        for x in conns:
+            x.close()
 
 
 @test("client_registry", checks=("fields", "order", "unblock", "postponed", "killed", "empty"))
@@ -1657,7 +1747,9 @@ def client_registry(ctx):
                         ("CLIENT", "LIST"), ("SUBSCRIBE", name), ("PSUBSCRIBE", name + "*"), ("SSUBSCRIBE", name),
                         ("UNSUBSCRIBE",), ("SUNSUBSCRIBE", name), ("PUBLISH", name, "x"), ("SPUBLISH", name, "x"),
                         ("BLPOP", name, "0"), ("LPUSH", name, "x"), ("DEL", name), ("WATCH", name), ("MULTI",), ("EXEC",),
-                        ("RESET",), ("CLIENT", "REPLY", "SKIP"), ("HELLO", rng.choice("23"))))
+                        ("RESET",), ("CLIENT", "REPLY", "SKIP"), ("HELLO", rng.choice("23")), ("GET", name), ("FLUSHALL",),
+                        ("CLIENT", "TRACKING", "ON"), ("CLIENT", "TRACKING", "ON", "REDIRECT", rng.randrange(1, 3000)),
+                        ("CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", name), ("CLIENT", "TRACKING", "OFF")))
                     try:
                         s.sendall(resp(*args))
                         s.recv(1 << 20)
@@ -1676,9 +1768,32 @@ def client_registry(ctx):
         a.command("CLIENT", "KILL", "TYPE", "normal")
         wait_until(lambda: len(client_fields(a)) == 1)
         info = a.command("INFO", "clients")[1][1].decode()
-        left = [int(re.search(name + r":(\d+)", info)[1]) for name in ("connected_clients", "blocked_clients", "pubsub_clients", "watching_clients")]
+        left = [int(re.search(name + r":(\d+)", info)[1]) for name in ("connected_clients", "blocked_clients", "pubsub_clients", "watching_clients", "tracking_clients")]
+        left.append(tracking_stats(a)[2])
         topics = [a.command("PUBSUB", *q)[0] for q in (("CHANNELS",), ("SHARDCHANNELS",), ("NUMPAT",))]
-        ctx.check("empty", left == [1, 0, 0, 0] and topics == [b"*0\r\n", b"*0\r\n", b":0\r\n"], f"{left} {topics}")
+        ctx.check("empty", left == [1, 0, 0, 0, 0, 0] and topics == [b"*0\r\n", b"*0\r\n", b":0\r\n"], f"{left} {topics}")
+
+
+@test("tracker_behind", checks=("whole", "after"), timeout=60)
+def tracker_behind(ctx):
+    """A client that reads a large reply slowly keeps its connection when a key it tracks changes."""
+    srv = ctx.start_target()
+    size = 40 << 20
+    for mode in ((), ("BCAST",)):
+        with ctx.conn(srv) as a, ctx.conn(srv, timeout=20) as slow:
+            a.command("SET", "large", b"x" * size)
+            slow.command("HELLO", "3")
+            slow.command("CLIENT", "TRACKING", "ON", *mode)
+            slow.command("GET", "k")
+            slow.send(resp("GET", "large"))
+            time.sleep(0.3)
+            a.command("SET", "k", "1")
+            head = b"$%d\r\n" % size
+            got = slow.read_exact(len(head) + size + 2)
+            ctx.check("whole", got == head + b"x" * size + b"\r\n", f"{mode} {got[:40]!r}")
+            want = b">2\r\n$10\r\ninvalidate\r\n*1\r\n$1\r\nk\r\n"
+            got = slow.read_exact(len(want))
+            ctx.check("after", got == want, f"{mode} {got!r}")
 
 
 @test("subscriber_behind", checks=("in_order", "dropped", "alive"), pulse_only=True, timeout=60)

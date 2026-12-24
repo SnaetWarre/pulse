@@ -134,6 +134,7 @@ priv fn serve_uring(
             }
         }
 
+        if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut touched, lim) }
         if ctx.shutdown { stopped = true }
         if aof.is_some() {
             append_aof(mut aof, mut ctx)?
