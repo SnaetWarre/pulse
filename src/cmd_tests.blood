@@ -122,7 +122,7 @@ test "ping echo quit" {
 
 test "unknown command formatting" {
     let db = new_db()
-    expect(mut db, rq(["FOO"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: \r\n")
+    expect(mut db, rq(["FOO"]), 1000, b"-ERR unknown command 'FOO'\r\n")
     expect(mut db, rq(["FOO", "a", "b"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a' 'b' \r\n")
     expect(mut db, rq(["FAILOVER", "ABORT"]), 1000, b"-ERR Pulse does not support 'failover' yet\r\n")
     // Command names are cut at 128 bytes.
@@ -144,7 +144,7 @@ test "unknown command formatting" {
         want.push_byte('A')
         j += 1
     }
-    want.push_str("', with args beginning with: \r\n")
+    want.push_str("'\r\n")
     assert std.bytes.eq(got.view_of(), want.view_of())
     // Truncation counts bytes before CR/LF sanitizing.
     let crlf_name = std.bytes.Bytes.new()
@@ -163,7 +163,7 @@ test "unknown command formatting" {
     want_crlf.push_str("  ")
     let c2: u64 = 0
     while c2 < 26 { want_crlf.push_byte('B'); c2 += 1 }
-    want_crlf.push_str("', with args beginning with: \r\n")
+    want_crlf.push_str("'\r\n")
     assert std.bytes.eq(got_crlf.view_of(), want_crlf.view_of())
     // Arguments share a 128-byte budget with their quotes and spaces.
     expect(mut db, rq(["FOO", "BBBB", "CCCC"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: 'BBBB' 'CCCC' \r\n")
@@ -189,11 +189,11 @@ test "unknown command formatting" {
     want2.push_str("' \r\n")
     assert std.bytes.eq(got2.view_of(), want2.view_of())
     // CR and LF become spaces; NUL ends the C string; other bytes pass through.
-    expect(mut db, b"*1\r\n$4\r\nA\r\nB\r\n", 1000, b"-ERR unknown command 'A  B', with args beginning with: \r\n")
+    expect(mut db, b"*1\r\n$4\r\nA\r\nB\r\n", 1000, b"-ERR unknown command 'A  B'\r\n")
     expect(mut db, b"*2\r\n$3\r\nFOO\r\n$4\r\na\r\nb\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a  b' \r\n")
     expect(mut db, b"*2\r\n$3\r\nFOO\r\n$5\r\na\x00b\xffc\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a' \r\n")
     expect(mut db, b"*2\r\n$3\r\nFOO\r\n$3\r\na\xffb\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a\xffb' \r\n")
-    expect(mut db, b"*1\r\n$0\r\n\r\n", 1000, b"-ERR unknown command '', with args beginning with: \r\n")
+    expect(mut db, b"*1\r\n$0\r\n\r\n", 1000, b"-ERR unknown command ''\r\n")
 }
 
 test "set get basics and options" {

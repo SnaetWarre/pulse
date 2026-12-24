@@ -268,6 +268,7 @@ priv fn touch(mut db: Db, i: u64) {
 }
 
 /// Finds the value of `k`, which must have type `kind`. An expired key is gone.
+@inline(always)
 pub fn Db.look(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found> fails { WrongType } {
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
     if db.entries[i].kind != kind { fail WrongType {} }
@@ -546,14 +547,20 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
     .Moved
 }
 
+@cold
+priv fn drop_expired(mut db: Db, k: [u8], i: u64) {
+    journal_del(mut db, k)
+    remove_at(mut db, i)
+}
+
 /// The index of `k`'s entry. An expired key is removed first, and journaled as `DEL k`.
 /// Any other change to the keyspace may move the index.
+@inline(always)
 pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> {
     let .Some(i) = seek(db, k, hash_of(db, k)) else { return .None }
     let exp = db.entries[i].expire_ms
     if exp != 0 && now != 0 && exp <= now {
-        journal_del(mut db, k)
-        remove_at(mut db, i)
+        drop_expired(mut db, k, i)
         return .None
     }
     .Some(i)

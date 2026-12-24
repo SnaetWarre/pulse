@@ -459,3 +459,21 @@ test "idempotent messages" {
     says(mut db, "XTRIM s MAXLEN 0", b":0\r\n")
     says(mut db, "XADD s IDMP p k * a 1", b"$3\r\n1-3\r\n")
 }
+
+test "the count of entries ever added stops at its maximum" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "XADD s 1 a 1", b"$3\r\n1-0\r\n")
+    says(mut db, "XGROUP CREATE s g 1 ENTRIESREAD 1", b"+OK\r\n")
+    says(mut db, "XSETID s 1 ENTRIESADDED 9223372036854775807", b"+OK\r\n")
+    says(mut db, "XADD s 2 a 1", b"$3\r\n2-0\r\n")
+    says(mut db, "XINFO GROUPS s", b"*1\r\n*12\r\n$4\r\nname\r\n$1\r\ng\r\n$9\r\nconsumers\r\n:0\r\n$7\r\npending\r\n:0\r\n$17\r\nlast-delivered-id\r\n$3\r\n1-0\r\n$12\r\nentries-read\r\n:1\r\n$3\r\nlag\r\n:9223372036854775806\r\n")
+}
+
+test "an approximate trim keeps a block that held a newer entry, deleted or not" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "XADD s 1 a 1", b"$3\r\n1-0\r\n")
+    says(mut db, "XADD s 100 a 1", b"$5\r\n100-0\r\n")
+    says(mut db, "XDEL s 100", b":1\r\n")
+    says(mut db, "XTRIM s MINID ~ 50", b":0\r\n")
+    says(mut db, "XTRIM s MINID 50", b":1\r\n")
+}

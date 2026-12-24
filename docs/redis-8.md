@@ -113,3 +113,14 @@ Try the command first. With nothing to return, and outside `ses.in_exec`, call `
 2. Every case of the family passes in `python3 tests/compat/run.py --pulse BIN --score --family F`, and a run with `--fuzz`.
 3. Unit tests beside the module in `cmd_<family>_tests.blood`. Plant a bug in each branch and see a test fail.
 4. The hot commands of the family are measured against the reference server, and the numbers are in the report.
+
+## What differs from Redis
+
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, sorted set, stream and key commands.
+
+- `DUMP`, `RESTORE`, `RESTORE-ASKING` and `MIGRATE` are missing. So is the set type, and with it the options of `SORT` and `ZUNIONSTORE` that read a set.
+- `SCAN`, `HSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
+- `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed.
+- `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.
+- With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
+- `COPY` of a list with 1,000 short items takes about 12 times as long as in Redis, because Pulse allocates every item.

@@ -11,7 +11,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - name: Install Blood and Redis
@@ -20,8 +20,10 @@ jobs:
           sh install.sh --version 0.0.21
           rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis.gpg
+          echo "deb [signed-by=/usr/share/keyrings/redis.gpg] https://packages.redis.io/deb noble main" | sudo tee /etc/apt/sources.list.d/redis.list
           sudo apt-get update -q
-          sudo apt-get install -qy clang redis-server redis-tools
+          sudo apt-get install -qy clang redis-server=6:8.12.2-1rl1~noble1 redis-tools=6:8.12.2-1rl1~noble1
           sudo systemctl stop redis-server
       - run: blood pkg fetch
       - run: blood check
@@ -31,3 +33,14 @@ jobs:
       - run: blood build pulse.main -o pulse
       - run: python3 tests/integration.py --pulse ./pulse --network io_uring
       - run: python3 tests/integration.py --pulse ./pulse --network epoll
+      - name: Compare with Redis 8.12.2
+        run: |
+          mkdir redis8
+          cp "$(command -v redis-server)" "$(command -v redis-cli)" redis8/
+          redis-server --port 7999 --save '' --daemonize yes
+          redis-cli -p 7999 -3 --json command docs > redis8/command-docs.json
+          redis-cli -p 7999 shutdown nosave
+          export REDIS8="$PWD/redis8"
+          for family in strings bitmaps lists hashes zsets streams; do
+            python3 tests/compat/run.py --pulse ./pulse --family $family --score
+          done

@@ -183,6 +183,7 @@ fn cmd_store(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     }
     let k = p.arg(buf, 1)
     let f = hash_make(mut ctx, k, now)?
+    if (argc - 2) / 2 > ctx.hash_lp_entries { ctx.db.hashes.at[f.id].big = true }
     let added: i64 = 0
     let i: u64 = 2
     while i < argc {
@@ -984,6 +985,7 @@ fn cmd_hsetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let f: pulse.db.Found = if maybe is .Some(found) { found } else { ctx.db.make(k, .Hash, now)? }
     let past = exp_kind != 0u8 && exp_kind != 5u8 && now != 0i64 && target <= now
     if exp_kind != 0u8 && exp_kind != 5u8 { ctx.db.hashes.at[f.id].timed = true }
+    if count > ctx.hash_lp_entries { ctx.db.hashes.at[f.id].big = true }
     let idxs: Vec<u64> = Vec.with_capacity(count)
     let j: u64 = 0
     while j < count {

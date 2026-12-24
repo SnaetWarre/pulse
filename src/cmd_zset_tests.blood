@@ -2,8 +2,8 @@ namespace pulse.cmd_zset
 
 // The expected replies were recorded from Redis 8.12.2.
 
-/// Runs `line`, whose words are the arguments (`""` is an empty one), and checks the raw reply.
-priv fn says(mut db: pulse.db.Db, line: str, want: [u8]) needs { std.test.Asserts } {
+/// Runs `line`, whose words are the arguments (`""` is an empty one), and returns the raw reply.
+priv fn said(mut db: pulse.db.Db, line: str) -> Vec<u8> needs { std.test.Asserts } {
     let req = std.bytes.Bytes.new()
     let words: Vec<str> = []
     for w in line.split(" ") { words.push(if w == "\"\"" { "" } else { w.clone() }) }
@@ -21,8 +21,11 @@ priv fn says(mut db: pulse.db.Db, line: str, want: [u8]) needs { std.test.Assert
     assert p.next(req.view_of()) is .Ready
     let out = std.bytes.Bytes.new()
     let _ = pulse.cmd.exec(mut db, p, req.view_of(), 1000, mut out)
-    p.finish()
-    assert std.bytes.eq(out.view_of(), want)
+    out.view_of().to_vec()
+}
+
+priv fn says(mut db: pulse.db.Db, line: str, want: [u8]) needs { std.test.Asserts } {
+    assert said(mut db, line).view_of().eq(want)
 }
 
 test "zadd options and replies" {
@@ -207,4 +210,44 @@ test "wrong types" {
     says(mut db, "ZMOVE z s MIN", b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
     says(mut db, "ZRANGESTORE s z 0 -1", b":1\r\n")
     says(mut db, "ZRANGE s 0 -1", b"*1\r\n$1\r\na\r\n")
+}
+
+/// `head`, then `n` times `each` with its `#` replaced by the number of the turn.
+fn repeated(head: str, each: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(head)
+    for i in 0..n {
+        for j in 0..each.len {
+            if each.byte(j) == '#' { b.push_u64(1000 + i) } else { b.push_byte(each.byte(j)) }
+        }
+    }
+    b.to_str() ?? ""
+}
+
+test "more members at once than the compact form holds make it the large form from the first one" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    // The compact form drops the sign of a negative zero and the large one keeps it.
+    says(mut db, repeated("ZADD few", " -0 m#", 128), b":128\r\n")
+    says(mut db, "ZSCORE few m1000", b"$1\r\n0\r\n")
+    says(mut db, repeated("ZADD s", " -0 m#", 129), b":129\r\n")
+    says(mut db, "ZSCORE s m1000", b"$2\r\n-0\r\n")
+    says(mut db, "ZRANGESTORE d s 0 -1", b":129\r\n")
+    says(mut db, "ZSCORE d m1000", b"$2\r\n-0\r\n")
+    says(mut db, "ZRANGESTORE d s 0 127", b":128\r\n")
+    says(mut db, "ZSCORE d m1000", b"$1\r\n0\r\n")
+    says(mut db, "ZADD same 1 m", b":1\r\n")
+    says(mut db, repeated("ZADD same XX", " 1 m", 129), b":0\r\n")
+    says(mut db, "OBJECT ENCODING same", b"$5\r\nbtree\r\n")
+    let _ = said(mut db, "ZMOVE s moved BYSCORE -1 1")
+    says(mut db, "ZSCORE moved m1000", b"$2\r\n-0\r\n")
+}
+
+test "a hash request with more fields than the compact form holds, repeated ones included" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, repeated("HSET few", " f v", 512), b":1\r\n")
+    says(mut db, "OBJECT ENCODING few", b"$8\r\nlistpack\r\n")
+    says(mut db, repeated("HSET h", " f v", 513), b":1\r\n")
+    says(mut db, "OBJECT ENCODING h", b"$9\r\nhashtable\r\n")
+    says(mut db, repeated("HSETEX x FIELDS 513", " f v", 513), b":1\r\n")
+    says(mut db, "OBJECT ENCODING x", b"$9\r\nhashtable\r\n")
 }

@@ -173,6 +173,8 @@ fn cmd_zadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         let ff = maybe ?? pulse.db.Found { entry: 0, id: 0 }
         f_id = ff.id
     }
+    let many = (argc - i) / 2u64 > max_e
+    if have && many { ctx.db.zsets.at[f_id].big = true }
     let made = false
     let added: u64 = 0u64
     let changed: u64 = 0u64
@@ -229,6 +231,7 @@ fn cmd_zadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
                 if !have && !made {
                     let f = ctx.db.make(k, .ZSet, now)?
                     f_id = f.id
+                    ctx.db.zsets.at[f_id].big = many
                     made = true
                 }
                 zs_new(mut ctx.db.zsets.at[f_id], member, score0, max_e, max_v)
@@ -902,6 +905,7 @@ fn cmd_zrangestore(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
         k += 1u64
     }
     let f = ctx.db.replace(dst, .ZSet)
+    ctx.db.zsets.at[f.id].big = items_m.len() > ctx.zset_max_entries
     let max_e = ctx.zset_max_entries
     let max_v = ctx.zset_max_value
     let i: u64 = 0u64
@@ -1276,8 +1280,12 @@ fn finish_move(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, src: [u8], dst: [
     }
     let emptied = ctx.db.zsets.at[m.from].order.len() == 0u64
     if emptied { let _ = ctx.db.remove(src, now) }
-    let id = if m.to is .Some(d) { d } else { ctx.db.make(dst, .ZSet, now)?.id }
     let max_e = ctx.zset_max_entries
+    let id = if m.to is .Some(d) { d } else {
+        let new = ctx.db.make(dst, .ZSet, now)?.id
+        ctx.db.zsets.at[new].big = gone.len() > max_e
+        new
+    }
     let max_v = ctx.zset_max_value
     let dirty = false
     pulse.resp.array(mut out, gone.len())

@@ -67,6 +67,14 @@ fn pop_item(mut l: pulse.db.List, front: bool) -> Option<Vec<u8>> {
     item
 }
 
+/// `pop_item` that also brings `big` up to date. A list never becomes big by losing an item.
+@inline(always)
+fn pop_one(mut l: pulse.db.List, front: bool, cfg: i64) -> Option<Vec<u8>> {
+    let item = pop_item(mut l, front)
+    if l.big { l.big = is_big(l, cfg) }
+    item
+}
+
 fn list_recalc(mut ctx: pulse.ctx.Ctx, id: u32, cfg: i64) {
     ctx.db.lists.at[id].big = is_big(ctx.db.lists.at[id], cfg)
 }
@@ -147,6 +155,7 @@ fn insert_block(mut ctx: pulse.ctx.Ctx, id: u32, move block: Vec<Vec<u8>>, to_le
     }
 }
 
+@inline(always)
 fn note_push(mut ctx: pulse.ctx.Ctx, k: [u8], front: bool) {
     ctx.changed(k)
     ctx.event(pulse.ctx.EV_LIST, if front { "lpush" } else { "rpush" }, k)
@@ -156,6 +165,7 @@ fn note_push(mut ctx: pulse.ctx.Ctx, k: [u8], front: bool) {
 @inline(always)
 fn note_pop(mut ctx: pulse.ctx.Ctx, k: [u8], front: bool, left: u64) {
     ctx.changed(k)
+    if ctx.notify_flags == 0 { return }
     ctx.event(pulse.ctx.EV_LIST, if front { "lpop" } else { "rpop" }, k)
     if left == 0 { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
 }
@@ -209,10 +219,8 @@ fn pop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
             pulse.resp.null_bulk_resp(mut out, ses.resp)
             return .Continue
         }
-        let cfg = ctx.list_lp_size
-        let item = list_pop_item(mut ctx, f.id, front)
+        let item = pop_one(mut ctx.db.lists.at[f.id], front, ctx.list_lp_size)
         let left = ctx.db.lists.at[f.id].items.len()
-        list_recalc(mut ctx, f.id, cfg)
         if left == 0u64 { ctx.db.drop_found(f) }
         if item is .Some(v) { pulse.resp.bulk(mut out, v.view_of()) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
         note_pop(mut ctx, k, front, left)

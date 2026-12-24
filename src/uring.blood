@@ -88,13 +88,15 @@ priv fn serve_uring(
             fail std.sys.io_of(-rc, "io_uring")
         }
         let now_ns = std.sys.Clock.now()
-        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        let wall_ns = std.sys.Clock.wall().ns
+        let now_ms = wall_ns / 1_000_000
         ctx.now_ms = now_ms
         ctx.db.set_clock(now_ms)
-        ctx.now_us = (now_ns / 1000u64).to_i64()
+        ctx.now_us = wall_ns / 1000
 
         if now_ns >= next_sweep {
             ctx.db.tend(now_ms, 20000)
+            pulse.cmd_hash.drain_expired_events(mut ctx)
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             accept_failed = false
         }

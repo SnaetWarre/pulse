@@ -326,6 +326,8 @@ priv struct Block {
     alive: u64 = 0
     first: Id = Id { ms: 0, seq: 0 }
     last: Id = Id { ms: 0, seq: 0 }
+    /// The last ID ever added, deleted or not.
+    newest: Id = Id { ms: 0, seq: 0 }
     /// Entries ever added, the first one's ID and its names, and the size as Redis packs it.
     taken: u64 = 0
     base: Id = Id { ms: 0, seq: 0 }
@@ -400,6 +402,7 @@ priv fn Block.append(mut b: Block, id: Id, fields: [FieldArg], same: bool) {
     b.offsets.push(b.data.len().to_u32())
     if b.alive == 0 { b.first = id }
     b.last = id
+    b.newest = id
     b.alive += 1
     if b.taken == 0 {
         b.base = id
@@ -938,7 +941,8 @@ priv fn append_block(mut s: Stream, id: Id, fields: [FieldArg]) {
     let same = s.blocks[bi].same_names(fields)
     s.blocks[bi].append(id, fields, same)
     s.count += 1
-    s.added += 1
+    // XSETID can set the counter to its maximum, where it stays, as in Redis.
+    if s.added < 9223372036854775807 { s.added += 1 }
     s.last = id
 }
 
@@ -1619,7 +1623,7 @@ pub fn Stream.trim(mut s: Stream, spec: TrimSpec, refs: RefPolicy) -> u64 {
             },
             .MinId { min } => {
                 if s.blocks[phys].first >= min { break }
-                s.blocks[phys].last < min
+                if spec.approx { s.blocks[phys].newest < min } else { s.blocks[phys].last < min }
             },
         }
         if spec.limit != 0 && removed + alive > spec.limit { break }

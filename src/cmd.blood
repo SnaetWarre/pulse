@@ -157,25 +157,21 @@ pub fn unsupported(mut out: std.bytes.Bytes, id: u64) {
 
 fn reply_unknown(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8]) {
     let name = p.arg(buf, 0)
-    let name_len = if name.len() > 128 { 128 } else { name.len() }
-    let args = std.bytes.Bytes.new()
-    let argc = p.argc()
-    let i: u64 = 1
-    while i < argc && args.len() < 128 {
-        let a = p.arg(buf, i)
-        let remaining = 128 - args.len()
-        let cut = if a.len() < remaining { a.len() } else { remaining }
-        args.push_byte('\'')
-        push_cstr(mut args, a[0..cut])
-        args.push_byte('\'')
-        args.push_byte(' ')
-        i += 1
-    }
     let b = std.bytes.Bytes.new()
     b.push_str("ERR unknown command '")
-    push_cstr(mut b, name[0..name_len])
-    b.push_str("', with args beginning with: ")
-    b.push_bytes(args.view_of())
+    push_cstr(mut b, name[0..least(name.len(), 128)])
+    b.push_byte('\'')
+    if p.argc() > 1 { b.push_str(", with args beginning with: ") }
+    let from = b.len()
+    let i: u64 = 1
+    while i < p.argc() && b.len() - from < 128 {
+        let a = p.arg(buf, i)
+        let room = 128 - (b.len() - from)
+        b.push_byte('\'')
+        push_cstr(mut b, a[0..least(a.len(), room)])
+        b.push_str("' ")
+        i += 1
+    }
     pulse.resp.error(mut out, b.view_of())
 }
 
@@ -263,8 +259,6 @@ fn route(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
 /// Runs command `id`, whose name and argument count are checked, and records what it changed.
 @inline(always)
 fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
-    ctx.now_ms = now
-    pulse.cmd_hash.drain_expired_events(mut ctx)
     if ctx.db.active != ses.db { let _ = ctx.db.use_db(ses.db) }
     let before = out.len()
     let done: Option<Action> = try { route(mut ctx, mut ses, p, buf, now, mut out, id)? } catch {
@@ -278,6 +272,11 @@ fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     if ses.blocked && ses.block_args.len() == 0 { ses.block_args = copy_args(p, buf) }
     finish(mut ctx, p, buf)
     done ?? .Continue
+}
+
+/// `run_command` for the callers that are not worth another copy of every handler.
+fn run_apart(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
+    run_command(mut ctx, mut ses, p, buf, now, mut out, id)
 }
 
 fn copy_args(p: pulse.resp.Parser, buf: [u8]) -> Vec<Vec<u8>> {
@@ -371,8 +370,8 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let queued = ses.multi_queue.len()
     if top is .Some(t) {
         if admit(mut ctx, mut ses, p, buf, mut out, t) is .Some(id) {
-            if id == pulse.table.C_CLIENT_REPLY { return run_command(mut ctx, mut ses, p, buf, now, mut out, id) }
-            act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+            if id == pulse.table.C_CLIENT_REPLY { return run_apart(mut ctx, mut ses, p, buf, now, mut out, id) }
+            act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
         } else if ses.multi_queue.len() == queued {
             ctx.total_errors += 1
             if ses.multi { ses.multi_error = true }
@@ -392,19 +391,34 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     act
 }
 
-/// Runs one request of a client.
+/// Whether nothing about the client or the server holds a command back: no MULTI, password,
+/// subscriptions, or CLIENT REPLY setting.
+pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
+    !ses.multi && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
+        && !ctx.password_set && !ctx.loading
+}
+
+/// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:
+/// commands on data can't change it.
 @inline(always)
-pub fn exec_ctx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
-    ctx.commands_processed += 1
+pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, mut plain: bool) -> Action {
     if p.argc() == 0 { return .Continue }
     let top = p.command(buf)
     if top is .Some(id) {
-        if pulse.table.SUBS[id] == 0 && !ses.multi && ses.reply_mode == 0 && ses.skip_replies == 0
-            && !ses.restricted_pubsub && !ctx.password_set && !ctx.loading {
-            if arity_ok(id, p.argc()) { return run_command(mut ctx, mut ses, p, buf, now, mut out, id) }
+        if plain && pulse.table.FAMILY[id] <= pulse.table.F_VECTOR && pulse.table.SUBS[id] == 0
+            && arity_ok(id, p.argc()) {
+            return run_command(mut ctx, mut ses, p, buf, now, mut out, id)
         }
     }
-    run_checked(mut ctx, mut ses, p, buf, now, mut out, top)
+    let act = run_checked(mut ctx, mut ses, p, buf, now, mut out, top)
+    plain = is_plain(ctx, ses)
+    act
+}
+
+/// Runs one request of a client.
+pub fn exec_ctx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
+    let plain = is_plain(ctx, ses)
+    exec_next(mut ctx, mut ses, p, buf, now, mut out, mut plain)
 }
 
 /// The id of a request that needs no checks because a queue or a log holds it.
@@ -418,7 +432,7 @@ fn resolve(p: pulse.resp.Parser, buf: [u8]) -> Option<u64> {
 /// Runs one queued command inside EXEC.
 pub fn dispatch_queued(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
     let .Some(id) = resolve(p, buf) else { return .Continue }
-    run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+    run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
 }
 
 /// Repeats one request of the append-only file on `ctx`. `ses` keeps the selected database between
@@ -430,7 +444,8 @@ pub fn replay(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     if pulse.table.FLAGS[id] & pulse.table.FLAG_WRITE == 0 && id != pulse.table.C_SELECT { return false }
     sink.clear()
     ctx.replay = true
-    let _ = run_command(mut ctx, mut ses, p, buf, 0, mut sink, id)
+    ctx.now_ms = 0
+    let _ = run_apart(mut ctx, mut ses, p, buf, 0, mut sink, id)
     ctx.replay = false
     sink.len() > 0 && sink.view_of()[0] != '-'
 }

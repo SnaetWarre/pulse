@@ -520,16 +520,19 @@ pub fn Ctx.subscribe(mut ctx: Ctx, mut ses: Session, name: [u8], pattern: bool) 
 pub fn Ctx.unsubscribe(mut ctx: Ctx, mut ses: Session, name: [u8], pattern: bool) -> bool {
     let removed = ctx.remove_pubsub_entry(ses.id, name, pattern)
     if removed {
-        let list = if pattern { ses.sub_patterns } else { ses.sub_channels }
-        let i: u64 = 0
-        while i < list.len() {
-            if !list[i].view_of().eq(name) { i += 1 } else {
-                let _ = list.try_remove(i)
-            }
-        }
+        if pattern { drop_name(mut ses.sub_patterns, name) } else { drop_name(mut ses.sub_channels, name) }
     }
     ses.restricted_pubsub = ses.resp < 3u8 && (ses.sub_channels.len() + ses.sub_patterns.len()) > 0u64
     removed
+}
+
+priv fn drop_name(mut names: Vec<Vec<u8>>, name: [u8]) {
+    for i in 0..names.len() {
+        if names[i].view_of().eq(name) {
+            let _ = names.try_remove(i)
+            return
+        }
+    }
 }
 
 priv fn Ctx.remove_pubsub_entry(mut ctx: Ctx, sid: u64, name: [u8], pattern: bool) -> bool {

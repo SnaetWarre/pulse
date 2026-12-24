@@ -1428,6 +1428,43 @@ def protocol_10000_one_write(ctx):
     )
 
 
+# Each command changes, or depends on, a state that the server checks before it runs the next one.
+STATE_SCRIPT = [line.split() for line in """
+SET k 1 / MULTI / INCR k / GET k / EXEC / GET k / MULTI / SET k 5 / DISCARD / GET k
+CLIENT REPLY SKIP / GET k / GET k / CLIENT REPLY OFF / GET k / SET k 7 / CLIENT REPLY ON / GET k
+SUBSCRIBE a b / GET k / PSUBSCRIBE a* / UNSUBSCRIBE a / GET k / UNSUBSCRIBE b / PUNSUBSCRIBE a* / GET k
+WATCH k / SET k 8 / MULTI / GET k / EXEC / GET k / WATCH k / MULTI / GET k / EXEC
+CONFIG SET requirepass pw / GET k / PING / AUTH pw / GET k / CONFIG SET requirepass "" / GET k
+SELECT 3 / GET k / SET k x / SELECT 0 / GET k / SUBSCRIBE c / RESET / GET k
+MULTI / GET / GET k / EXEC / GET k
+""".replace("\n", " / ").split(" / ") if line.strip()]
+
+
+@test("protocol_state_in_pipeline", checks=("same",))
+def protocol_state_in_pipeline(ctx):
+    data = b"".join(resp(*("" if w == '""' else w for w in cmd)) for cmd in STATE_SCRIPT) + resp("QUIT")
+    replies = []
+    for srv in (ctx.start_target(), ctx.start_redis()):
+        with socket.create_connection((srv.host, srv.port), timeout=10) as s:
+            s.sendall(data)
+            got = b""
+            while chunk := s.recv(65536):
+                got += chunk
+        replies.append(got)
+    ours, theirs = replies
+    at = next((i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b), min(len(ours), len(theirs)))
+    ctx.check("same", ours == theirs, f"at byte {at}: pulse {ours[at - 60:at + 60]!r} redis {theirs[at - 60:at + 60]!r}")
+
+
+@test("time_is_wall_clock", checks=("close",))
+def time_is_wall_clock(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        _, (_, items) = c.command("TIME")
+    secs = int(items[0][1] if isinstance(items[0], tuple) else items[0])
+    ctx.check("close", abs(secs - time.time()) < 5, f"TIME says {secs}")
+
+
 @test(
     "protocol_2000_get_64k",
     checks=("all_2000",),
