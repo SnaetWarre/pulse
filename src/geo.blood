@@ -239,9 +239,10 @@ priv fn exact_sin(x: f64) -> f64 {
 }
 
 priv fn exact_asin(s: f64) -> f64 {
-    if s > 0.9f64 {
+    if s > 0.99999f64 {
         // Near 1 the slope is too steep to correct the answer, so measure from a quarter turn.
-        // Going from the sine to `1 - s` loses nothing there.
+        // Going from the sine to `1 - s` loses nothing there. Farther from 1, the root's own
+        // rounding would show.
         let two = 2.0f64 * exact_asin(((1.0f64 - s) / 2.0f64).sqrt())
         let y = two_sum(1.5707963267948966f64, -two)
         return y.hi + (y.lo + 6.123233995736766e-17f64)
@@ -256,6 +257,8 @@ priv fn exact_asin(s: f64) -> f64 {
 /// Like `distance`, with the last digit that Redis has.
 pub fn exact_distance(a: Point, b: Point) -> f64 {
     let (lat1r, lat2r) = (a.lat * DEG2RAD, b.lat * DEG2RAD)
+    // Due north or south there is nothing to round but this.
+    if a.lon == b.lon { return EARTH_RADIUS * std.f64.abs(lat2r - lat1r) }
     let u = exact_sin((lat2r - lat1r) / 2.0f64)
     let v = exact_sin((b.lon * DEG2RAD - a.lon * DEG2RAD) / 2.0f64)
     let cos1 = series(Wide { hi: lat1r, lo: 0.0f64 }, 0u64).hi
@@ -349,19 +352,21 @@ pub fn in_radius(p: Point, center: Point, radius_m: f64, unit: Unit) -> bool {
 pub fn in_box(p: Point, center: Point, width_m: f64, height_m: f64, unit: Unit) -> bool {
     let w = width_m * unit_factor(unit)
     let h = height_m * unit_factor(unit)
-    let dlat = (p.lat - center.lat) * DEG2RAD
-    let lat_dist = if dlat < 0.0f64 { -dlat * EARTH_RADIUS } else { dlat * EARTH_RADIUS }
-    if lat_dist > h / 2.0f64 { return false }
+    if EARTH_RADIUS * std.f64.abs(p.lat * DEG2RAD - center.lat * DEG2RAD) > h / 2.0f64 { return false }
     let a = Point { lon: center.lon, lat: p.lat }
     let b = Point { lon: p.lon, lat: p.lat }
     within(distance(a, b), w / 2.0f64, a, b)
 }
 
+/// Beyond this many meters `distance` gets worse, toward the other side of the globe.
+pub const FAR: f64 = 18_000_000.0
+
 /// Whether the distance from `a` to `b`, which is about `meters`, is at most `limit`.
 pub fn within(meters: f64, limit: f64, a: Point, b: Point) -> bool {
-    // `distance` is off by much less than a meter, wherever the points are.
+    // How far off `distance` can be at most.
+    let slack = if meters > FAR { 1.0f64 } else { meters * 1.0e-13f64 }
     let over = meters - limit
-    if over > 1.0f64 || over < -1.0f64 { over < 0.0f64 } else { exact_distance(a, b) <= limit }
+    if over > slack || over < -slack { over < 0.0f64 } else { exact_distance(a, b) <= limit }
 }
 
 /// About how many cells a side of a searched rectangle is split into. More cells leave out more

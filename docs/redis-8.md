@@ -137,7 +137,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `OBJECT ENCODING` can differ after `SDIFFSTORE`.
 - `GEOSEARCH` and the `GEORADIUS` family find places that Redis misses: near the poles, on the other side of the 180th meridian, and at exactly longitude 180 or latitude 85.05112878.
 - Without `ASC`, `DESC` or `COUNT`, geo searches return places in the order of their geohash. Redis leaves the order open. Places at the same distance can also swap, and `COUNT` with `ANY` can pick other places.
-- The last digit of a distance stored with `STOREDIST` differs in about 1 of 700 cases.
+- The last digit of a distance stored with `STOREDIST` differs in about 1 of 700 cases. A place whose distance is exactly the radius can then be in or out of the reply.
 - The distance between two places within about 100 m of opposite sides of the globe can differ by up to 0.1 m.
 - After a restart, a HyperLogLog value can be packed where it had run lengths, or the other way round, if `hll-sparse-max-bytes` was changed with `CONFIG SET`. Its count is the same.
 - `OBJECT ENCODING` says `raw` for a short HyperLogLog value whoever wrote it. Redis says `embstr` when `SET` did.
