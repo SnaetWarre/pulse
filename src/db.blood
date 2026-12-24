@@ -9,12 +9,21 @@ pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Array, Json }
 pub struct List {
     pub items: std.VecDeque<Vec<u8>> = std.VecDeque.new()
     pub big: bool = false
+    /// Sum of the lengths of all items, so compact encoding needs no scan.
+    pub bytes: u64 = 0
 }
 
 /// A hash: field to value, with an expiry per field where one is set.
 pub struct Hash {
     pub map: pulse.dict.Dict
     pub big: bool = false
+    /// The key that owns this hash, so field expiry can journal and drop it.
+    key: Vec<u8> = []
+    /// Generation of the latest heap index entry for this hash.
+    expiry_seq: u64 = 0
+    /// No field expires before this time in milliseconds; 0 when none expires at all. Removing the
+    /// field that set it leaves it too early, which costs one scan when that time comes.
+    next_exp: i64 = 0
 }
 
 /// A set: the members are the keys of `map`, whose values are empty.
@@ -73,12 +82,37 @@ priv struct Entry {
 priv const INDEX: u64 = 0xff_ffff_ffff
 priv const TAG: u64 = 0xffff_ff00_0000_0000
 
+/// A hash field expiration applied by `tick`, waiting for a context to emit its keyspace events.
+pub struct PendingExpire {
+    pub db: u64
+    pub kind: Kind
+    pub key: Vec<u8> = []
+    pub emptied: bool = false
+}
+
+@derive(Copy)
+struct HashExpiry {
+    at: i64
+    id: u32
+    seq: u64
+}
+
+/// Min-heap of hashes by the time their first field may expire. A hash has one live entry, the
+/// one carrying its `expiry_seq`; `hash_index_push` drops the dead ones once they outnumber it.
+@derive(std.Default)
+struct HashHeap {
+    at: Vec<HashExpiry> = []
+    /// Length at which dead entries are next dropped.
+    limit: u64 = 0
+}
+
 @derive(std.Default)
 struct Saved {
     entries: Vec<Entry> = []
     slots: Vec<u64> = []
     volatile: u64 = 0
     cursor: u64 = 0
+    hash_heap: HashHeap = HashHeap {}
 }
 
 pub struct Db {
@@ -112,6 +146,12 @@ pub struct Db {
     pub sets: Pool<Set> = Pool { at: [] }
     pub zsets: Pool<ZSet> = Pool { at: [] }
     pub streams: Pool<pulse.stream.Stream> = Pool { at: [] }
+    /// Min-heap of hash field expiries for the active database: earliest expiry first.
+    hash_heap: HashHeap = HashHeap {}
+    /// Fresh sequence for heap entries so stale ones are skipped.
+    hash_seq: u64 = 0
+    /// Keys whose fields `tick` expired, for the next command to emit events for.
+    pending_expired: Vec<PendingExpire> = []
 }
 
 /// The key holds another kind of value.
@@ -157,12 +197,12 @@ priv fn empty_zset(key: std.crypto.SipKey) -> ZSet {
 }
 
 /// A new empty value of type `kind`, and its position.
-priv fn new_value(mut db: Db, kind: Kind) -> u32 {
+priv fn new_value(mut db: Db, kind: Kind, k: [u8]) -> u32 {
     let key = db.key
     match kind {
         .Str | .Array | .Json => 0,
         .List => db.lists.put(List {}),
-        .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key) }),
+        .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), key: copy_bytes(k) }),
         .Set => db.sets.put(Set { map: pulse.dict.Dict.new(key) }),
         .ZSet => db.zsets.put(empty_zset(key)),
         .Stream => db.streams.put(pulse.stream.Stream.new(key)),
@@ -180,7 +220,7 @@ pub fn Db.look(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found> fails
 /// in it: an empty list, hash, set or sorted set must not stay in the keyspace.
 pub fn Db.make(mut db: Db, k: [u8], kind: Kind, now: i64) -> Found fails { WrongType } {
     if Db.look(mut db, k, kind, now)? is .Some(f) { return f }
-    let id = new_value(mut db, kind)
+    let id = new_value(mut db, kind, k)
     add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
     Found { entry: db.entries.len() - 1, id }
 }
@@ -189,7 +229,7 @@ pub fn Db.make(mut db: Db, k: [u8], kind: Kind, now: i64) -> Found fails { Wrong
 /// commands do. The caller must fill it, as for `make`.
 pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
     if seek(db, k, hash_of(db, k)) is .Some(i) { remove_at(mut db, i) }
-    let id = new_value(mut db, kind)
+    let id = new_value(mut db, kind, k)
     add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
     Found { entry: db.entries.len() - 1, id }
 }
@@ -208,6 +248,8 @@ pub fn Db.flush(mut db: Db) {
     db.slots = []
     db.volatile = 0
     db.cursor = 0
+    db.hash_heap = HashHeap {}
+    db.pending_expired = []
 }
 
 priv fn drop_pools(mut db: Db) {
@@ -233,6 +275,7 @@ pub fn Db.use_db(mut db: Db, n: u64) -> bool {
         slots: std.mem.take(mut db.slots)
         volatile: db.volatile
         cursor: db.cursor
+        hash_heap: std.mem.take(mut db.hash_heap)
     }
     db.saved[db.active] = move cur
     let next = std.mem.take(mut db.saved[n])
@@ -240,6 +283,7 @@ pub fn Db.use_db(mut db: Db, n: u64) -> bool {
     db.slots = move next.slots
     db.volatile = next.volatile
     db.cursor = next.cursor
+    db.hash_heap = move next.hash_heap
     db.active = n
     true
 }
@@ -260,6 +304,7 @@ pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
         slots: std.mem.take(mut db.slots)
         volatile: db.volatile
         cursor: db.cursor
+        hash_heap: std.mem.take(mut db.hash_heap)
     }
     db.saved[db.active] = move cur
     let sa = std.mem.take(mut db.saved[a])
@@ -271,6 +316,7 @@ pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
     db.slots = move next.slots
     db.volatile = next.volatile
     db.cursor = next.cursor
+    db.hash_heap = move next.hash_heap
     true
 }
 
@@ -281,6 +327,8 @@ pub fn Db.flush_all(mut db: Db) {
     db.volatile = 0
     db.cursor = 0
     db.saved = []
+    db.hash_heap = HashHeap {}
+    db.pending_expired = []
     drop_pools(mut db)
 }
 
@@ -443,8 +491,11 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
     let _ = db.use_db(src)
     let .Some(i) = Db.find(mut db, k, now) else { return .Missing }
     let e = detach_at(mut db, i)
+    let moved_kind = e.kind
+    let moved_id = e.id
     let _ = db.use_db(dest)
     add(mut db, move e)
+    if moved_kind == .Hash { hash_index(mut db, moved_id) }
     let _ = db.use_db(src)
     .Moved
 }
@@ -627,10 +678,17 @@ pub fn Db.list(mut db: Db, k: [u8], now: i64) -> Option<view std.VecDeque<Vec<u8
     .Some(all[f.id].items)
 }
 
-/// Sets `field`, creating the hash, and returns whether the field is new.
+/// Sets `field`, creating the hash, and returns whether the field is new. The field's old expiry
+/// is cleared, as HSET does.
 pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fails { WrongType } {
     let f = Db.make(mut db, k, .Hash, now)?
-    db.hashes.at[f.id].map.set(field, v)
+    let added = db.hashes.at[f.id].map.set(field, v)
+    let _ = db.hashes.at[f.id].map.clear_expiry(field)
+    if field.len() > 64u64 || v.len() > 64u64 || db.hashes.at[f.id].map.len() > 512u64 {
+        db.hashes.at[f.id].big = true
+    }
+    hash_touch(mut db, f.id)
+    added
 }
 
 pub fn Db.hget(mut db: Db, k: [u8], field: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
@@ -642,6 +700,7 @@ pub fn Db.hget(mut db: Db, k: [u8], field: [u8], now: i64) -> Option<[u8]> from 
 pub fn Db.hdel(mut db: Db, k: [u8], field: [u8], now: i64) -> bool fails { WrongType } {
     let .Some(f) = Db.look(mut db, k, .Hash, now)? else { return false }
     let gone = db.hashes.at[f.id].map.remove(field)
+    hash_touch(mut db, f.id)
     if db.hashes.at[f.id].map.len() == 0 { Db.drop_found(mut db, f) }
     gone
 }
@@ -683,6 +742,198 @@ pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
 }
 
 
+// ---------------------------------------------------------------------------
+// Hash field expiry index and tick.
+
+priv fn heap_push(mut h: Vec<HashExpiry>, e: HashExpiry) {
+    h.push(e)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if h[p].at <= h[i].at { break }
+        let tmp = h[p]
+        h[p] = h[i]
+        h[i] = tmp
+        i = p
+    }
+}
+
+priv fn heap_pop(mut h: Vec<HashExpiry>) -> Option<HashExpiry> {
+    if h.len() == 0 { return .None }
+    let top = h[0]
+    let last = h.pop() ?? return .Some(top)
+    if h.len() > 0 {
+        h[0] = last
+        let i: u64 = 0
+        let n = h.len()
+        loop {
+            let l = i * 2u64 + 1u64
+            if l >= n { break }
+            let r = l + 1u64
+            let m: u64 = if r < n && h[r].at < h[l].at { r } else { l }
+            if h[m].at >= h[i].at { break }
+            let tmp = h[i]
+            h[i] = h[m]
+            h[m] = tmp
+            i = m
+        }
+    }
+    .Some(top)
+}
+
+/// Adds a live heap entry for hash `id`, whose fields may expire from `at` on.
+priv fn hash_index_push(mut db: Db, id: u32, at: i64) {
+    db.hash_seq += 1
+    let seq = db.hash_seq
+    db.hashes.at[id].expiry_seq = seq
+    db.hashes.at[id].next_exp = at
+    if db.hash_heap.at.len() >= 64u64 && db.hash_heap.at.len() >= db.hash_heap.limit {
+        let kept: Vec<HashExpiry> = []
+        for e in db.hash_heap.at {
+            if e.id.to_u64() < db.hashes.at.len() && db.hashes.at[e.id].expiry_seq == e.seq { heap_push(mut kept, e) }
+        }
+        db.hash_heap.limit = kept.len() * 2u64
+        db.hash_heap.at = move kept
+    }
+    heap_push(mut db.hash_heap.at, HashExpiry { at, id, seq })
+}
+
+/// Finds the earliest field expiry of hash `id` by looking at every field, and indexes it.
+priv fn hash_index(mut db: Db, id: u32) {
+    if db.hashes.at[id].map.next_expiry() is .Some(at) { hash_index_push(mut db, id, at) }
+    else { db.hashes.at[id].next_exp = 0i64; db.hashes.at[id].expiry_seq = 0u64 }
+}
+
+/// Call after removing fields or their expiries: forgets the index entry once no field expires.
+pub fn Db.hash_touch(mut db: Db, id: u32) {
+    if db.hashes.at[id].next_exp != 0i64 && !db.hashes.at[id].map.has_expiries() {
+        db.hashes.at[id].next_exp = 0i64
+        db.hashes.at[id].expiry_seq = 0u64
+    }
+}
+
+/// Sets one field's expiry, in milliseconds, and indexes the hash when this field is its first to go.
+pub fn Db.hash_set_field_expiry(mut db: Db, id: u32, field: [u8], at: i64) {
+    let _ = db.hashes.at[id].map.set_expiry(field, at)
+    let first = db.hashes.at[id].next_exp
+    if at != 0i64 && (first == 0i64 || at < first) { hash_index_push(mut db, id, at) }
+    else { hash_touch(mut db, id) }
+}
+
+/// A time before which no field of hash `id` expires, or 0 when none expires.
+@inline(always)
+pub fn Db.hash_next_expiry(db: Db, id: u32) -> i64 {
+    if id.to_u64() >= db.hashes.at.len() { return 0 }
+    db.hashes.at[id].next_exp
+}
+
+/// Whether the hash has any field expiry, costing a single load when none was set.
+@inline(always)
+pub fn Db.hash_has_expiries(db: Db, id: u32) -> bool {
+    if id.to_u64() >= db.hashes.at.len() { return false }
+    pulse.dict.Dict.has_expiries(db.hashes.at[id].map)
+}
+
+/// Appends `HDEL key field...` to the journal when journaling is on.
+priv fn journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>) {
+    if !db.journaling || fields.len() == 0 { return }
+    db.journal_here()
+    pulse.resp.array(mut db.journal, 2u64 + fields.len())
+    pulse.resp.bulk(mut db.journal, "HDEL")
+    pulse.resp.bulk(mut db.journal, key)
+    for i in 0..fields.len() {
+        pulse.resp.bulk(mut db.journal, fields[i].view_of())
+    }
+}
+
+/// Drops the key of hash `id` when its map is empty. Returns true when it was dropped.
+priv fn drop_hash_if_empty(mut db: Db, id: u32, key: [u8]) -> bool {
+    if id.to_u64() >= db.hashes.at.len() { return false }
+    if db.hashes.at[id].map.len() != 0 { return false }
+    let h = hash_of(db, key)
+    if seek(db, key, h) is .Some(i) {
+        if db.entries[i].kind == .Hash && db.entries[i].id == id {
+            remove_at(mut db, i)
+            return true
+        }
+    }
+    false
+}
+
+/// Removes every expired field of hash `id`, journals `HDEL` for them, drops the key when empty
+/// and updates the expiry index. Returns the removed field names for keyspace events.
+pub fn Db.hash_expire_fields(mut db: Db, id: u32, now: i64) -> Vec<Vec<u8>> {
+    let fields: Vec<Vec<u8>> = []
+    if now == 0 || id.to_u64() >= db.hashes.at.len() { return fields }
+    if !pulse.dict.Dict.has_expiries(db.hashes.at[id].map) { return fields }
+    let budget = db.hashes.at[id].map.len() + 1u64
+    let _ = db.hashes.at[id].map.expire_collect(now, budget, mut fields)
+    if fields.len() == 0 { hash_index(mut db, id); return fields }
+    let key = copy_bytes(db.hashes.at[id].key)
+    journal_hash_del(mut db, key.view_of(), fields)
+    if !drop_hash_if_empty(mut db, id, key.view_of()) { hash_index(mut db, id) }
+    fields
+}
+
+/// Removes up to 4096 expired hash fields from the active database and journals them as HDEL.
+pub fn Db.tick(mut db: Db, now: i64) {
+    if now == 0 { return }
+    let left: u64 = 4096
+    while left > 0 && db.hash_heap.at.len() > 0 && db.hash_heap.at[0].at <= now {
+        let .Some(e) = heap_pop(mut db.hash_heap.at) else { break }
+        if e.id.to_u64() >= db.hashes.at.len() || db.hashes.at[e.id].expiry_seq != e.seq { continue }
+        let key = copy_bytes(db.hashes.at[e.id].key)
+        let fields: Vec<Vec<u8>> = []
+        let _ = db.hashes.at[e.id].map.expire_collect(now, left, mut fields)
+        if fields.len() == 0 {
+            left -= 1
+            hash_index(mut db, e.id)
+            continue
+        }
+        left -= fields.len()
+        journal_hash_del(mut db, key.view_of(), fields)
+        let emptied = drop_hash_if_empty(mut db, e.id, key.view_of())
+        if db.pending_expired.len() < 1024u64 {
+            db.pending_expired.push(PendingExpire { db: db.active, kind: .Hash, key: copy_bytes(key.view_of()), emptied })
+        }
+        if !emptied { hash_index(mut db, e.id) }
+    }
+}
+
+/// Whether any database holds a key or hash field that will expire.
+pub fn Db.expiring(db: Db) -> bool {
+    if db.volatile > 0 || db.hash_heap.at.len() > 0 { return true }
+    for n in 0..db.saved.len() {
+        if db.saved[n].volatile > 0 || db.saved[n].hash_heap.at.len() > 0 { return true }
+    }
+    false
+}
+
+/// Expires keys and hash fields that nobody reads, in every database. Socket loops call this
+/// about ten times a second.
+pub fn Db.tend(mut db: Db, now: i64, budget: u64) {
+    let home = db.active
+    let _ = Db.sweep(mut db, now, budget)
+    Db.tick(mut db, now)
+    for n in 0..db.saved.len() {
+        if n == home { continue }
+        if db.saved[n].volatile == 0 && db.saved[n].hash_heap.at.len() == 0 { continue }
+        let _ = Db.use_db(mut db, n)
+        let _ = Db.sweep(mut db, now, budget)
+        Db.tick(mut db, now)
+    }
+    if db.active != home { let _ = Db.use_db(mut db, home) }
+}
+
+/// Whether `tick` left keyspace events waiting to be emitted.
+@inline(always)
+pub fn Db.has_pending_expired(db: Db) -> bool { db.pending_expired.len() > 0u64 }
+
+/// Takes the pending hash-expiry events, leaving the queue empty.
+pub fn Db.take_pending_expired(mut db: Db) -> Vec<PendingExpire> {
+    std.mem.replace(mut db.pending_expired, [])
+}
+
 /// The type of the value at `k`, or None when missing.
 pub fn Db.kind_of(mut db: Db, k: [u8], now: i64) -> Option<Kind> {
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
@@ -719,11 +970,11 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64, hash_entries: u64, hash_value:
         return .Some("raw")
     }
     if kind == .List {
-        return .Some(if list_max_ok(db, i) { "listpack" } else { "quicklist" })
+        return .Some(if db.lists.at[db.entries[i].id].big { "quicklist" } else { "listpack" })
     }
     if kind == .Hash {
-        if db.hashes.at[db.entries[i].id].map.len() <= hash_entries && map_max_value_ok(db, i, hash_value) { return .Some("listpack") }
-        return .Some("hashtable")
+        let _ = (hash_entries, hash_value)
+        return .Some(if db.hashes.at[db.entries[i].id].big { "hashtable" } else { "listpack" })
     }
     if kind == .Set {
         let _ = (set_int_entries, set_lp_entries, set_lp_value)
@@ -736,34 +987,6 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64, hash_entries: u64, hash_value:
     if kind == .Stream { return .Some("stream") }
     if kind == .Array { return .Some("array") }
     .Some("json")
-}
-
-/// Whether the active list entry fits in one listpack (8 KiB by default).
-priv fn list_max_ok(db: Db, i: u64) -> bool {
-    let all = db.lists.at.view_of()
-    let list = all[db.entries[i].id].items
-    let n = list.len()
-    let bytes: u64 = 0
-    let j: u64 = 0
-    while j < n {
-        if list.get(j) is .Some(item) {
-            let add = item.len() + 2u64
-            if add > 8192u64 || bytes > 8192u64 - add { return false }
-            bytes += add
-        }
-        j += 1
-    }
-    true
-}
-
-priv fn map_max_value_ok(db: Db, i: u64, value_limit: u64) -> bool {
-    let all = db.hashes.at.view_of()
-    let map = all[db.entries[i].id].map
-    for j in 0..map.len() {
-        let (f, v) = map.at(j)
-        if f.len() > value_limit || v.len() > value_limit { return false }
-    }
-    true
 }
 
 /// The string would grow past the configured maximum bulk length.

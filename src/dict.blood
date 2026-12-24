@@ -586,6 +586,16 @@ pub fn Dict.clear_expiry(mut d: Dict, k: [u8]) -> bool {
     Dict.clear_expiry_hashed(mut d, k, h)
 }
 
+/// Whether any entry has an expiry. Costs one load when no expiry was ever set.
+@inline(always)
+pub fn Dict.has_expiries(d: Dict) -> bool { d.volatile != 0 }
+
+/// The expiry timestamp of entry `i` in milliseconds, 0 when it never expires.
+pub fn Dict.expiry_at(d: Dict, i: u64) -> i64 {
+    if d.expiries.len() == 0 { return 0 }
+    d.expiries[i]
+}
+
 /// Earliest nonzero expiry, or `.None` when no entry expires. Touches no expiry storage when
 /// `volatile == 0`.
 pub fn Dict.next_expiry(d: Dict) -> Option<i64> {
@@ -619,6 +629,36 @@ pub fn Dict.expire(mut d: Dict, now: i64, budget: u64) -> u64 {
         looked += 1
         let exp = if d.expiries.len() == 0 { 0 } else { d.expiries[i] }
         if exp != 0 && exp <= now {
+            remove_at(mut d, i)
+            removed += 1
+            if d.volatile == 0 { break }
+        } else {
+            i += 1
+        }
+    }
+    let len = d.entries.len()
+    d.sweep_cursor = if i < len { i } else { 0 }
+    removed
+}
+
+/// Removes up to `budget` expired entries and appends their keys to `out` (cleared first).
+/// The scan walks from the last cursor, wrapping round. `now == 0` disables expiry.
+pub fn Dict.expire_collect(mut d: Dict, now: i64, budget: u64, mut out: Vec<Vec<u8>>) -> u64 {
+    out.clear()
+    if d.volatile == 0 || now == 0 || budget == 0 { return 0 }
+    let n = d.entries.len()
+    if n == 0 { return 0 }
+    let i = if d.sweep_cursor < n { d.sweep_cursor } else { 0 }
+    let visited: u64 = 0
+    let removed: u64 = 0
+    while removed < budget && visited < n {
+        let len = d.entries.len()
+        if len == 0 { break }
+        if i >= len { i = 0 }
+        visited += 1
+        let exp = if d.expiries.len() == 0 { 0 } else { d.expiries[i] }
+        if exp != 0 && exp <= now {
+            out.push(copy_bytes(key_at(d, i)))
             remove_at(mut d, i)
             removed += 1
             if d.volatile == 0 { break }
@@ -679,8 +719,12 @@ priv fn lint_wire_dict() {
     let _ = d.expiry_hashed(k, h)
     let _ = d.clear_expiry(k)
     let _ = d.clear_expiry_hashed(k, h)
+    let _ = d.has_expiries()
+    let _ = d.expiry_at(0)
     let _ = d.next_expiry()
     let _ = d.expire(20, 1)
+    let gone: Vec<Vec<u8>> = []
+    let _ = d.expire_collect(20, 1, mut gone)
     let _ = d.bytes_used()
     d.clear()
 }

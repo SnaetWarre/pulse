@@ -179,7 +179,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     let stopped = false
 
     while true {
-        let base_timeout = next_timeout(aof.is_some(), ctx.db.volatile, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
+        let base_timeout = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
         let timeout = if ctx.blocked.len() > 0u64 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -193,9 +193,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
         closed_batch.clear()
 
         if now_ns >= next_sweep {
-            if ctx.db.volatile > 0 {
-                let _ = ctx.db.sweep(now_ms, 20000)
-            }
+            ctx.db.tend(now_ms, 20000)
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             if !listener_watched {
                 std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
