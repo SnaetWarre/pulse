@@ -84,56 +84,56 @@ With `--aof`, Pulse appends each batch of changes to the file before it sends th
 
 ## Benchmarks
 
-Pulse against Redis 7.0.15 with `redis-benchmark`, both limited to one CPU core of the same machine.
+Pulse against Redis 7.0.15 with `redis-benchmark`, each limited to one CPU core of the same machine. The client gets three other cores, so that it is not the limit. Pulse uses `io_uring`.
 
-**With 16 commands per round trip, Pulse is faster on every command**, by 1.13 to 2.37 times:
+**With 16 commands per round trip, Pulse is faster on every command**, by 1.78 to 3.11 times:
 
 | Command | Log | Pulse req/s | Redis req/s | Pulse / Redis | Pulse p99 | Redis p99 |
 |---|---|---:|---:|---:|---:|---:|
-| `SET` | off | 763k | 442k | 1.72 | 1.12 ms | 3.01 ms |
-| `GET` | off | 752k | 513k | 1.47 | 1.09 ms | 2.18 ms |
-| `INCR` | off | 759k | 585k | 1.30 | 1.12 ms | 2.15 ms |
-| `LPUSH` | off | 713k | 629k | 1.13 | 1.01 ms | 1.87 ms |
-| `RPUSH` | off | 821k | 708k | 1.16 | 0.94 ms | 1.70 ms |
-| `LPOP` | off | 831k | 640k | 1.30 | 0.78 ms | 1.90 ms |
-| `RPOP` | off | 779k | 640k | 1.22 | 0.93 ms | 1.91 ms |
-| `HSET` | off | 702k | 454k | 1.55 | 1.47 ms | 2.55 ms |
-| `SET` | on | 697k | 294k | 2.37 | 1.25 ms | 6.78 ms |
-| `GET` | on | 703k | 535k | 1.31 | 1.00 ms | 2.04 ms |
-| `INCR` | on | 787k | 438k | 1.80 | 1.11 ms | 2.87 ms |
-| `LPUSH` | on | 778k | 409k | 1.90 | 1.16 ms | 5.08 ms |
-| `RPUSH` | on | 786k | 420k | 1.87 | 1.10 ms | 5.17 ms |
-| `LPOP` | on | 746k | 440k | 1.70 | 0.99 ms | 2.78 ms |
-| `RPOP` | on | 756k | 471k | 1.61 | 1.11 ms | 2.56 ms |
-| `HSET` | on | 651k | 301k | 2.16 | 1.46 ms | 6.43 ms |
+| `SET` | off | 1,142k | 470k | 2.43 | 1.18 ms | 3.00 ms |
+| `GET` | off | 1,332k | 532k | 2.50 | 1.07 ms | 2.49 ms |
+| `INCR` | off | 1,142k | 571k | 2.00 | 1.18 ms | 2.27 ms |
+| `LPUSH` | off | 1,332k | 666k | 2.00 | 1.03 ms | 2.20 ms |
+| `RPUSH` | off | 1,332k | 727k | 1.83 | 0.98 ms | 1.96 ms |
+| `LPOP` | off | 1,599k | 615k | 2.60 | 0.95 ms | 2.21 ms |
+| `RPOP` | off | 1,599k | 666k | 2.40 | 0.86 ms | 2.23 ms |
+| `HSET` | off | 888k | 499k | 1.78 | 1.58 ms | 2.73 ms |
+| `SET` | on | 888k | 285k | 3.11 | 1.34 ms | 9.23 ms |
+| `GET` | on | 1,142k | 499k | 2.29 | 1.12 ms | 2.62 ms |
+| `INCR` | on | 999k | 421k | 2.38 | 1.36 ms | 3.70 ms |
+| `LPUSH` | on | 999k | 380k | 2.63 | 1.24 ms | 5.70 ms |
+| `RPUSH` | on | 999k | 420k | 2.38 | 1.32 ms | 5.23 ms |
+| `LPOP` | on | 1,332k | 444k | 3.00 | 0.95 ms | 5.03 ms |
+| `RPOP` | on | 1,332k | 470k | 2.84 | 0.94 ms | 4.82 ms |
+| `HSET` | on | 726k | 285k | 2.55 | 1.81 ms | 9.40 ms |
 
-**With one command per round trip, it is a tie.** Redis is slightly ahead in 10 of the 16 rows and one is even. Nearly all the time goes to the kernel's network code and to `redis-benchmark` itself, which uses one thread. Pulse has the lower 99th percentile latency in every row.
+**With one command per round trip, Pulse is faster on every command too**, by 1.31 to 1.67 times. Pulse has the lower 99th percentile latency in all 32 rows.
 
 <details>
 <summary>Results with one command per round trip</summary>
 
 | Command | Log | Pulse req/s | Redis req/s | Pulse / Redis | Pulse p99 | Redis p99 |
 |---|---|---:|---:|---:|---:|---:|
-| `SET` | off | 56k | 55k | 1.01 | 0.75 ms | 1.05 ms |
-| `GET` | off | 57k | 58k | 0.99 | 0.71 ms | 1.01 ms |
-| `INCR` | off | 56k | 57k | 0.99 | 0.76 ms | 0.91 ms |
-| `LPUSH` | off | 57k | 55k | 1.04 | 0.75 ms | 0.79 ms |
-| `RPUSH` | off | 55k | 55k | 1.00 | 0.77 ms | 0.94 ms |
-| `LPOP` | off | 52k | 54k | 0.96 | 0.77 ms | 0.85 ms |
-| `RPOP` | off | 54k | 56k | 0.96 | 0.78 ms | 1.02 ms |
-| `HSET` | off | 56k | 55k | 1.01 | 0.84 ms | 1.12 ms |
-| `SET` | on | 54k | 51k | 1.06 | 0.99 ms | 1.20 ms |
-| `GET` | on | 53k | 55k | 0.97 | 0.77 ms | 0.84 ms |
-| `INCR` | on | 52k | 55k | 0.93 | 0.80 ms | 0.97 ms |
-| `LPUSH` | on | 57k | 55k | 1.04 | 0.86 ms | 1.03 ms |
-| `RPUSH` | on | 55k | 57k | 0.98 | 0.77 ms | 0.87 ms |
-| `LPOP` | on | 54k | 57k | 0.95 | 0.75 ms | 0.90 ms |
-| `RPOP` | on | 53k | 55k | 0.96 | 0.85 ms | 0.92 ms |
-| `HSET` | on | 55k | 57k | 0.97 | 1.03 ms | 1.22 ms |
+| `SET` | off | 123k | 89k | 1.38 | 0.73 ms | 0.97 ms |
+| `GET` | off | 133k | 94k | 1.42 | 0.71 ms | 0.87 ms |
+| `INCR` | off | 123k | 94k | 1.31 | 0.73 ms | 0.88 ms |
+| `LPUSH` | off | 133k | 94k | 1.42 | 0.67 ms | 0.86 ms |
+| `RPUSH` | off | 133k | 100k | 1.33 | 0.68 ms | 0.83 ms |
+| `LPOP` | off | 133k | 94k | 1.42 | 0.71 ms | 0.85 ms |
+| `RPOP` | off | 133k | 100k | 1.33 | 0.70 ms | 0.82 ms |
+| `HSET` | off | 123k | 89k | 1.38 | 0.74 ms | 0.97 ms |
+| `SET` | on | 123k | 80k | 1.54 | 0.76 ms | 1.06 ms |
+| `GET` | on | 133k | 94k | 1.42 | 0.72 ms | 0.90 ms |
+| `INCR` | on | 133k | 89k | 1.50 | 0.71 ms | 0.91 ms |
+| `LPUSH` | on | 133k | 89k | 1.50 | 0.71 ms | 0.95 ms |
+| `RPUSH` | on | 133k | 89k | 1.50 | 0.73 ms | 0.97 ms |
+| `LPOP` | on | 133k | 94k | 1.42 | 0.68 ms | 0.93 ms |
+| `RPOP` | on | 133k | 80k | 1.67 | 0.71 ms | 1.18 ms |
+| `HSET` | on | 114k | 80k | 1.43 | 0.86 ms | 1.03 ms |
 
 </details>
 
-These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at 2.10 GHz and Linux 6.8, with 50 clients, 64-byte values and 100,000 possible keys. "Log on" means `--aof` for Pulse and `appendfsync everysec` for Redis. The machine also ran a few idle background services. Run it yourself with `N=1000000 RUNS=3 tests/bench.sh`.
+These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at 2.10 GHz and Linux 6.8, with 50 clients, 64-byte values and 100,000 possible keys. "Log on" means `--aof` for Pulse and `appendfsync everysec` for Redis. The machine also ran a few idle background services. With several threads, `redis-benchmark` measures time in steps of 0.25 s and the runs took about 1 to 5 s, so treat small differences between rows as noise. Run it yourself with `tests/bench.sh`.
 
 ## Known limitations
 
