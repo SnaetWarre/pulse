@@ -239,10 +239,16 @@ priv fn exact_sin(x: f64) -> f64 {
 }
 
 priv fn exact_asin(s: f64) -> f64 {
+    if s > 0.9f64 {
+        // Near 1 the slope is too steep to correct the answer, so measure from a quarter turn.
+        // Going from the sine to `1 - s` loses nothing there.
+        let two = 2.0f64 * exact_asin(((1.0f64 - s) / 2.0f64).sqrt())
+        let y = two_sum(1.5707963267948966f64, -two)
+        return y.hi + (y.lo + 6.123233995736766e-17f64)
+    }
     // One step of Newton's method from an answer that is nearly right.
     let y = std.f64.asin(s)
     let slope = std.f64.cos(y)
-    if slope < 1.0e-6f64 { return y }
     let now = series(Wide { hi: y, lo: 0.0f64 }, 1u64)
     y + ((s - now.hi) - now.lo) / slope
 }
@@ -348,7 +354,14 @@ pub fn in_box(p: Point, center: Point, width_m: f64, height_m: f64, unit: Unit) 
     if lat_dist > h / 2.0f64 { return false }
     let a = Point { lon: center.lon, lat: p.lat }
     let b = Point { lon: p.lon, lat: p.lat }
-    distance(a, b) <= w / 2.0f64
+    within(distance(a, b), w / 2.0f64, a, b)
+}
+
+/// Whether the distance from `a` to `b`, which is about `meters`, is at most `limit`.
+pub fn within(meters: f64, limit: f64, a: Point, b: Point) -> bool {
+    // `distance` is off by much less than a meter, wherever the points are.
+    let over = meters - limit
+    if over > 1.0f64 || over < -1.0f64 { over < 0.0f64 } else { exact_distance(a, b) <= limit }
 }
 
 /// About how many cells a side of a searched rectangle is split into. More cells leave out more
