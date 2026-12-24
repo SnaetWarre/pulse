@@ -1774,6 +1774,99 @@ def client_registry(ctx):
         ctx.check("empty", left == [1, 0, 0, 0, 0, 0] and topics == [b"*0\r\n", b"*0\r\n", b":0\r\n"], f"{left} {topics}")
 
 
+@test("waiting_counts", checks=("wait", "watch", "changed", "flushed", "expired", "order", "left"), timeout=30)
+def waiting_counts(ctx):
+    """What INFO says of clients that watch keys and wait for them, and that they are served in turn."""
+    srv = ctx.start_target()
+
+    def counts(c):
+        info = c.command("INFO", "clients")[1][1].decode()
+        return [int(re.search(rf"\b{name}:(\d+)", info)[1]) for name in (
+            "blocked_clients", "total_blocking_keys", "total_blocking_keys_on_nokey", "clients_in_timeout_table",
+            "watching_clients", "total_watched_keys")]
+
+    def expect(check, c, want):
+        wait_until(lambda: counts(c) == want)
+        ctx.check(check, counts(c) == want, f"{counts(c)}, not {want}")
+
+    with ctx.conn(srv) as a, ctx.conn(srv) as b, ctx.conn(srv) as c, ctx.conn(srv) as d:
+        a.command("XGROUP", "CREATE", "s", "g", "$", "MKSTREAM")
+        for conn, args in ((b, ("BLPOP", "q", "r", "0")), (c, ("BZPOPMIN", "q", "5000")),
+                           (d, ("XREADGROUP", "GROUP", "g", "c", "BLOCK", "0", "STREAMS", "s", ">"))):
+            conn.send(resp(*args))
+        expect("wait", a, [3, 3, 1, 1, 0, 0])
+        a.command("CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes")
+        expect("wait", a, [0, 0, 0, 0, 0, 0])
+
+    with ctx.conn(srv) as a, ctx.conn(srv) as b, ctx.conn(srv) as c:
+        b.command("WATCH", "x", "y", "x")
+        c.command("WATCH", "x")
+        c.command("SELECT", "1")
+        c.command("WATCH", "x")
+        expect("watch", a, [0, 0, 0, 0, 2, 3])
+        # The first change ends all watches of a client. EXEC fails all the same.
+        a.command("SET", "y", "1")
+        expect("changed", a, [0, 0, 0, 0, 1, 2])
+        b.command("MULTI")
+        ctx.check("changed", b.command("EXEC")[0] == b"*-1\r\n", "EXEC ran")
+        a.command("SET", "x", "1")
+        expect("changed", a, [0, 0, 0, 0, 0, 0])
+        # Watches of a database that is flushed stay, but what they stand for is lost.
+        b.command("WATCH", "x", "z")
+        a.command("FLUSHALL")
+        expect("flushed", a, [0, 0, 0, 0, 1, 2])
+        b.command("MULTI")
+        ctx.check("flushed", b.command("EXEC")[0] == b"*-1\r\n", "EXEC ran")
+        a.command("SET", "x", "1", "PX", "50")
+        b.command("WATCH", "x", "z")
+        expect("expired", a, [0, 0, 0, 0, 0, 0])
+        b.command("MULTI")
+        ctx.check("expired", b.command("EXEC")[0] == b"*-1\r\n", "EXEC ran")
+
+    with ctx.conn(srv) as a:
+        waiters = [ctx.conn(srv) for _ in range(200)]
+        try:
+            for i, w in enumerate(waiters):
+                w.send(resp("BLPOP", f"own{i}", "same", "0"))
+                wait_until(lambda: counts(a)[0] == i + 1)
+            # Every fourth gets its own key, and the others stand in line for the same one.
+            for i in range(0, 200, 4):
+                a.command("RPUSH", f"own{i}", "own")
+            a.command("RPUSH", "same", *range(150))
+            line = iter(range(150))
+            for i, w in enumerate(waiters):
+                key, value = (f"own{i}", "own") if i % 4 == 0 else ("same", str(next(line)))
+                want = f"*2\r\n${len(key)}\r\n{key}\r\n${len(value)}\r\n{value}\r\n".encode()
+                got = w.read_exact(len(want))
+                ctx.check("order", got == want, f"client {i}: {got!r}")
+        finally:
+            for w in waiters:
+                w.close()
+        expect("left", a, [0, 0, 0, 0, 0, 0])
+
+    # Two may claim the same entry at the same time. The one that has waited longest gets it.
+    with ctx.conn(srv) as a:
+        for _ in range(8):
+            early = ctx.conn(srv)
+            early.command("PING")
+            with ctx.conn(srv) as first:
+                first.command("PING")
+                early.close()
+                wait_until(lambda: len(client_fields(a)) == 2)
+                with ctx.conn(srv) as second:
+                    second.command("PING")
+                    a.command("DEL", "claim")
+                    a.command("XADD", "claim", "1-1", "f", "v")
+                    a.command("XGROUP", "CREATE", "claim", "g", "0")
+                    a.command("XREADGROUP", "GROUP", "g", "z", "STREAMS", "claim", ">")
+                    for name, conn in (("first", first), ("second", second)):
+                        conn.send(resp("XREADGROUP", "GROUP", "g", name, "BLOCK", "0", "CLAIM", "150", "STREAMS", "claim", ">"))
+                    holder = lambda: [x for x in ("z", "first", "second") if a.command("XPENDING", "claim", "g", "-", "+", "1", x)[0] != b"*0\r\n"]
+                    wait_until(lambda: holder() != ["z"])
+                    ctx.check("order", holder() == ["first"], f"{holder()}")
+            wait_until(lambda: len(client_fields(a)) == 1)
+
+
 @test("tracker_behind", checks=("whole", "after"), timeout=60)
 def tracker_behind(ctx):
     """A client that reads a large reply slowly keeps its connection when a key it tracks changes."""

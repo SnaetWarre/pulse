@@ -23,16 +23,9 @@ pub struct Tracking {
     pub prefixes: Vec<Vec<u8>> = []
 }
 
-/// A client, which may be gone.
-@derive(Copy)
-struct Who {
-    sid: u64
-    slot: u64
-}
-
 /// Who wants to hear of keys with a prefix.
 struct Audience {
-    who: Vec<Who> = []
+    who: Vec<pulse.ctx.Who> = []
     /// The keys that changed since the last `broadcast`, and the client that changed each last.
     changed: std.SecureMap<Vec<u8>, u64>
 }
@@ -42,7 +35,7 @@ pub struct Table {
     /// How many clients have tracking on.
     pub clients: u64 = 0
     /// Who read each key since it changed last, by id. They may have stopped tracking since.
-    readers: std.SecureMap<Vec<u8>, Vec<Who>>
+    readers: std.SecureMap<Vec<u8>, Vec<pulse.ctx.Who>>
     /// How many clients all of `readers` hold.
     pub items: u64 = 0
     /// `tracking-table-max-keys`, 0 for no limit.
@@ -55,7 +48,7 @@ pub struct Table {
     /// Some audience has a key to hear of.
     pub news: bool = false
     /// Keys that a client tracked and changed itself, `.None` for all. See `tell_own`.
-    own: std.VecDeque<(Who, Option<Vec<u8>>)> = std.VecDeque.new()
+    own: std.VecDeque<(pulse.ctx.Who, Option<Vec<u8>>)> = std.VecDeque.new()
 }
 
 /// A client that gets messages for one that tracks keys.
@@ -75,7 +68,7 @@ pub struct Notice {
 }
 
 pub fn Table.new(key: std.crypto.SipKey) -> Table {
-    Table { readers: std.SecureMap.with_key<Vec<u8>, Vec<Who>>(key), audiences: std.SecureMap.with_key<Vec<u8>, Audience>(key) }
+    Table { readers: std.SecureMap.with_key<Vec<u8>, Vec<pulse.ctx.Who>>(key), audiences: std.SecureMap.with_key<Vec<u8>, Audience>(key) }
 }
 
 pub fn Table.keys(t: Table) -> u64 { t.readers.len() }
@@ -93,29 +86,16 @@ pub fn Table.grew(t: Table) -> bool { t.added > 0 || t.too_full() }
 @inline(always)
 fn Table.too_full(t: Table) -> bool { t.max_keys != 0 && t.readers.len() > t.max_keys }
 
-/// Where `sid` is in a list ordered by id, or belongs.
-priv fn place(who: Vec<Who>, sid: u64) -> u64 {
-    let lo: u64 = 0
-    let hi = who.len()
-    // New clients have the highest ids.
-    if hi > 0 && who[hi - 1].sid < sid { return hi }
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if who[mid].sid < sid { lo = mid + 1 } else { hi = mid }
-    }
-    lo
-}
-
 /// Turns tracking on for `ses`, or changes how it works. `wish.prefixes` come on top of those it has.
 pub fn start(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move wish: Tracking) {
     let old = std.mem.replace(mut ctx.clients[ses.slot].tracking, Tracking {})
     if !old.on { ctx.track.clients += 1 }
     let key = ctx.db.key
-    let who = Who { sid: ses.id, slot: ses.slot }
+    let who = pulse.ctx.Who { sid: ses.id, slot: ses.slot }
     for p in wish.prefixes {
         if ctx.track.audiences.index_of_slice_opt(p.view_of()) is .Some(t) {
             let here = ctx.track.audiences.values_view_mut()
-            let at = place(here[t].who, ses.id)
+            let at = pulse.ctx.place(here[t].who, ses.id)
             if at < here[t].who.len() && here[t].who[at].sid == ses.id { continue }
             here[t].who.insert(at, who) ?? ()
         } else {
@@ -145,7 +125,7 @@ pub fn stop(mut ctx: pulse.ctx.Ctx, slot: u64) {
     for p in old.prefixes {
         let .Some(t) = ctx.track.audiences.index_of_slice_opt(p.view_of()) else { continue }
         let here = ctx.track.audiences.values_view_mut()
-        let at = place(here[t].who, sid)
+        let at = pulse.ctx.place(here[t].who, sid)
         if at < here[t].who.len() && here[t].who[at].sid == sid { let _ = here[t].who.try_remove(at) }
         if here[t].who.len() == 0 {
             let _ = ctx.track.audiences.remove(p.clone())
@@ -172,7 +152,7 @@ pub fn remember(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Pa
     if optin && !caching || ctx.clients[ses.slot].tracking.optout && caching { return }
     // A key that expired just now did so before it was read.
     ctx.drain_expired()
-    let who = Who { sid: ses.id, slot: ses.slot }
+    let who = pulse.ctx.Who { sid: ses.id, slot: ses.slot }
     for k in pulse.cmd_server.keys_of(p, buf, id) {
         let name = p.arg(buf, k)
         let .Some(t) = ctx.track.readers.index_of_slice_opt(name) else {
@@ -182,7 +162,7 @@ pub fn remember(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Pa
             continue
         }
         let here = ctx.track.readers.values_view_mut()
-        let at = place(here[t], ses.id)
+        let at = pulse.ctx.place(here[t], ses.id)
         if at < here[t].len() && here[t][at].sid == ses.id { continue }
         here[t].insert(at, who) ?? ()
         ctx.track.items += 1
@@ -299,7 +279,7 @@ pub fn flushed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut out: std.
     if ctx.clients[ses.slot].tracking.on { slots.push(ses.slot) }
     for i in slots {
         if i == ses.slot && ses.in_exec {
-            ctx.track.own.push_back((Who { sid: ses.id, slot: i }, .None))
+            ctx.track.own.push_back((pulse.ctx.Who { sid: ses.id, slot: i }, .None))
             ctx.db.news = true
             continue
         }

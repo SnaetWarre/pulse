@@ -18,8 +18,7 @@ pub fn abandon(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session) {
     ses.multi_error = false
     ses.multi_writes = false
     ses.multi_queue.clear()
-    ses.watching = 0
-    ctx.remove_watches(ses.id)
+    ctx.remove_watches(ses.slot)
 }
 
 fn cmd_multi(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
@@ -47,7 +46,7 @@ fn cmd_watch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     let argc = p.argc()
     let i: u64 = 1
     while i < argc {
-        ctx.watch(mut ses, p.arg(buf, i))
+        ctx.watch(ses, p.arg(buf, i))
         i += 1
     }
     pulse.resp.simple(mut out, "OK")
@@ -55,8 +54,7 @@ fn cmd_watch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 }
 
 fn cmd_unwatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    ses.watching = 0
-    ctx.remove_watches(ses.id)
+    ctx.remove_watches(ses.slot)
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
@@ -69,7 +67,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         abandon(mut ctx, mut ses)
         return pulse.cmd.fail_with(mut out, "EXECABORT Transaction discarded because of previous errors.")
     }
-    if ctx.watches_dirty(ses) {
+    if ctx.is_spoiled(ses.slot) {
         abandon(mut ctx, mut ses)
         pulse.resp.null_array_resp(mut out, ses.resp)
         return .Continue
@@ -78,8 +76,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     ses.multi = false
     ses.multi_error = false
     ses.multi_writes = false
-    ses.watching = 0
-    ctx.remove_watches(ses.id)
+    ctx.remove_watches(ses.slot)
     let n = queue.len()
     pulse.resp.array(mut out, n)
     // CLIENT REPLY can be one of the commands, so each reply is for the mode at that moment.
