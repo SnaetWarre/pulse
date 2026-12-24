@@ -1,0 +1,449 @@
+namespace pulse.cmd_hash
+
+priv fn new_db() -> pulse.db.Db {
+    pulse.db.Db.new(std.crypto.SipKey.from_bytes([13; 16]))
+}
+
+priv fn rq(args: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    assert p.next(req) is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec(mut db, p, req, now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
+    let got = run(mut db, req, now)
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+priv fn exec_ses(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, req: [u8], now: i64, mut out: std.bytes.Bytes) needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    assert p.next(req) is .Ready
+    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, now, mut out)
+    p.finish()
+}
+
+priv fn run_resp3(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    assert p.next(req) is .Ready
+    let ctx = pulse.cmd.lend(mut db, now)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    ses.resp = 3
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, now, mut out)
+    pulse.cmd.give_back(mut ctx, mut db)
+    p.finish()
+    out.into_vec()
+}
+
+priv fn replay_on(mut db: pulse.db.Db, p: pulse.resp.Parser, req: [u8]) -> bool {
+    let ctx = pulse.cmd.lend(mut db, 0)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let sink = std.bytes.Bytes.new()
+    let ok = pulse.cmd.replay(mut ctx, mut ses, p, req, mut sink)
+    pulse.cmd.give_back(mut ctx, mut db)
+    ok
+}
+
+priv fn replay_all(mut db: pulse.db.Db, data: [u8]) -> bool {
+    let p = pulse.resp.Parser.new()
+    let go = true
+    while go {
+        let step = p.next(data)
+        match step {
+            .Ready => {
+                if !replay_on(mut db, p, data) { return false }
+                p.finish()
+            },
+            .Need => { go = false },
+            .Bad(_) => { return false },
+        }
+    }
+    true
+}
+
+test "hash basics and reply types" {
+    let db = new_db()
+    expect(mut db, rq(["HSET", "h", "f", "v", "g", "w"]), 10, b":2\r\n")
+    expect(mut db, rq(["HGET", "h", "f"]), 10, b"$1\r\nv\r\n")
+    expect(mut db, rq(["HGET", "h", "z"]), 10, b"$-1\r\n")
+    expect(mut db, rq(["HGETALL", "h"]), 10, b"*4\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n")
+    expect(mut db, rq(["HKEYS", "h"]), 10, b"*2\r\n$1\r\nf\r\n$1\r\ng\r\n")
+    expect(mut db, rq(["HVALS", "h"]), 10, b"*2\r\n$1\r\nv\r\n$1\r\nw\r\n")
+    expect(mut db, rq(["HLEN", "h"]), 10, b":2\r\n")
+    expect(mut db, rq(["HMGET", "h", "g", "z"]), 10, b"*2\r\n$1\r\nw\r\n$-1\r\n")
+    expect(mut db, rq(["HMGET", "missing", "g"]), 10, b"*1\r\n$-1\r\n")
+    expect(mut db, rq(["EXISTS", "h"]), 10, b":1\r\n")
+    expect(mut db, rq(["HSTRLEN", "h", "f"]), 10, b":1\r\n")
+    expect(mut db, rq(["HSTRLEN", "h", "z"]), 10, b":0\r\n")
+    expect(mut db, rq(["HEXISTS", "h", "f"]), 10, b":1\r\n")
+    expect(mut db, rq(["HEXISTS", "h", "z"]), 10, b":0\r\n")
+    expect(mut db, rq(["HSETNX", "h", "f", "x"]), 10, b":0\r\n")
+    expect(mut db, rq(["HSETNX", "h", "n", "x"]), 10, b":1\r\n")
+    expect(mut db, rq(["HMSET", "h", "a", "1", "b", "2"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["HDEL", "h", "a", "z"]), 10, b":1\r\n")
+    expect(mut db, rq(["HGETALL", "h"]), 10, b"*8\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n$1\r\nn\r\n$1\r\nx\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    expect(mut db, rq(["DEL", "h"]), 10, b":1\r\n")
+    expect(mut db, rq(["HSET", "h", "f", "v", "g", "w"]), 10, b":2\r\n")
+    let got3 = run_resp3(mut db, rq(["HGETALL", "h"]), 10)
+    assert std.bytes.eq(got3.view_of(), b"%2\r\n$1\r\nf\r\n$1\r\nv\r\n$1\r\ng\r\n$1\r\nw\r\n")
+    expect(mut db, rq(["SET", "s", "v"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["HGET", "s", "f"]), 10, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["HSET", "s", "f"]), 10, b"-ERR wrong number of arguments for 'hset' command\r\n")
+}
+
+test "hincrby and hincrbyfloat" {
+    let db = new_db()
+    expect(mut db, rq(["HINCRBY", "h", "n", "5"]), 10, b":5\r\n")
+    expect(mut db, rq(["HINCRBY", "h", "n", "-2"]), 10, b":3\r\n")
+    expect(mut db, rq(["HSET", "h", "max", "9223372036854775807"]), 10, b":1\r\n")
+    expect(mut db, rq(["HINCRBY", "h", "max", "1"]), 10, b"-ERR increment or decrement would overflow\r\n")
+    expect(mut db, rq(["HSET", "h", "bad", "abc"]), 10, b":1\r\n")
+    expect(mut db, rq(["HINCRBY", "h", "bad", "1"]), 10, b"-ERR hash value is not an integer\r\n")
+    expect(mut db, rq(["HINCRBY", "h", "n", "abc"]), 10, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SET", "s", "v"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["HINCRBY", "s", "f", "abc"]), 10, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["HINCRBY", "s", "f", "1"]), 10, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["HINCRBYFLOAT", "f", "x", "0.1"]), 10, b"$3\r\n0.1\r\n")
+    expect(mut db, rq(["HINCRBYFLOAT", "f", "x", "0.2"]), 10, b"$3\r\n0.3\r\n")
+    expect(mut db, rq(["HINCRBYFLOAT", "f", "x", "inf"]), 10, b"-ERR value is NaN or Infinity\r\n")
+    expect(mut db, rq(["HINCRBYFLOAT", "f", "x", "nan"]), 10, b"-ERR value is not a valid float\r\n")
+    expect(mut db, rq(["HSET", "f", "bad", "abc"]), 10, b":1\r\n")
+    expect(mut db, rq(["HINCRBYFLOAT", "f", "bad", "1"]), 10, b"-ERR hash value is not a float\r\n")
+    expect(mut db, rq(["HSET", "f", "inf", "inf"]), 10, b":1\r\n")
+    expect(mut db, rq(["HINCRBYFLOAT", "f", "inf", "1"]), 10, b"-ERR increment would produce NaN or Infinity\r\n")
+}
+
+test "hrandfield and hscan" {
+    let db = new_db()
+    expect(mut db, rq(["HSET", "h", "a", "1"]), 10, b":1\r\n")
+    expect(mut db, rq(["HRANDFIELD", "h"]), 10, b"$1\r\na\r\n")
+    expect(mut db, rq(["HRANDFIELD", "h", "0"]), 10, b"*0\r\n")
+    expect(mut db, rq(["HRANDFIELD", "h", "-2", "WITHVALUES"]), 10, b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\na\r\n$1\r\n1\r\n")
+    expect(mut db, rq(["HRANDFIELD", "h", "1", "WITHVALUES"]), 10, b"*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    expect(mut db, rq(["HRANDFIELD", "h", "-9223372036854775808"]), 10, b"-ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807\r\n")
+    expect(mut db, rq(["HRANDFIELD", "missing", "2"]), 10, b"*0\r\n")
+    expect(mut db, rq(["HRANDFIELD", "missing"]), 10, b"$-1\r\n")
+    let got3 = run_resp3(mut db, rq(["HRANDFIELD", "h", "1", "WITHVALUES"]), 10)
+    assert std.bytes.eq(got3.view_of(), b"*1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    expect(mut db, rq(["HSET", "h", "b", "2", "c", "3"]), 10, b":2\r\n")
+    expect(mut db, rq(["HSCAN", "h", "0", "MATCH", "a*"]), 10, b"*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    expect(mut db, rq(["HSCAN", "h", "0", "NOVALUES"]), 10, b"*2\r\n$1\r\n0\r\n*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n")
+    expect(mut db, rq(["HSCAN", "missing", "0", "BOGUS"]), 10, b"*2\r\n$1\r\n0\r\n*0\r\n")
+    expect(mut db, rq(["HSCAN", "h", "0", "BOGUS", "x"]), 10, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["HSCAN", "h", "0", "COUNT", "0"]), 10, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["HSCAN", "h", "0", "COUNT", "abc"]), 10, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["HSCAN", "h", "abc"]), 10, b"-ERR invalid cursor\r\n")
+}
+
+test "field expiry, conditions, lazy visibility and clearing" {
+    let db = new_db()
+    expect(mut db, rq(["HSET", "h", "a", "1", "b", "2", "c", "3"]), 1000, b":3\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "100", "FIELDS", "2", "a", "b"]), 1000, b"*2\r\n:1\r\n:1\r\n")
+    expect(mut db, rq(["HTTL", "h", "FIELDS", "3", "a", "b", "z"]), 1000, b"*3\r\n:100\r\n:100\r\n:-2\r\n")
+    expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:100000\r\n")
+    expect(mut db, rq(["HEXPIRETIME", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:101\r\n")
+    expect(mut db, rq(["HPEXPIRETIME", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:101000\r\n")
+    // Seconds are rounded up.
+    expect(mut db, rq(["HTTL", "h", "FIELDS", "1", "a"]), 1999, b"*1\r\n:100\r\n")
+    expect(mut db, rq(["HPEXPIREAT", "h", "101001", "FIELDS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["HEXPIRETIME", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:102\r\n")
+    expect(mut db, rq(["HTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:101\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "9", "FIELDS", "2147483648", "a"]), 1000, b"-ERR Parameter `numFields` should be greater than 0\r\n")
+    expect(mut db, rq(["HGETEX", "h", "FIELDS", "2147483648", "a"]), 1000, b"-ERR invalid number of fields\r\n")
+    expect(mut db, rq(["HSETEX", "h", "FIELDS", "2147483648", "a", "1"]), 1000, b"-ERR invalid number of fields\r\n")
+    expect(mut db, rq(["HPERSIST", "h", "FIELDS", "3", "a", "b", "z"]), 1000, b"*3\r\n:1\r\n:1\r\n:-2\r\n")
+    expect(mut db, rq(["HTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:-1\r\n")
+    // NX, XX, GT and LT conditions.
+    expect(mut db, rq(["HPEXPIRE", "h", "10000", "NX", "FIELDS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["HPEXPIRE", "h", "20000", "NX", "FIELDS", "1", "a"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["HPEXPIRE", "h", "20000", "XX", "FIELDS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["HPEXPIRE", "h", "5000", "GT", "FIELDS", "1", "a"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["HPEXPIRE", "h", "5000", "LT", "FIELDS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:5000\r\n")
+    // HINCRBY keeps the TTL, HSET clears it.
+    expect(mut db, rq(["HSET", "h", "n", "1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HPEXPIRE", "h", "10000", "FIELDS", "1", "n"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["HINCRBY", "h", "n", "1"]), 1000, b":2\r\n")
+    expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "n"]), 1000, b"*1\r\n:10000\r\n")
+    expect(mut db, rq(["HSET", "h", "n", "3"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "n"]), 1000, b"*1\r\n:-1\r\n")
+    // Past expiry deletes fields immediately, and hidden expired fields are invisible everywhere.
+    expect(mut db, rq(["HPEXPIRE", "h", "0", "FIELDS", "1", "a"]), 1000, b"*1\r\n:2\r\n")
+    expect(mut db, rq(["HEXISTS", "h", "a"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HPEXPIRE", "h", "50", "FIELDS", "1", "b"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["HLEN", "h"]), 1040, b":3\r\n")
+    expect(mut db, rq(["HGET", "h", "b"]), 1040, b"$1\r\n2\r\n")
+    expect(mut db, rq(["HGET", "h", "b"]), 1050, b"$-1\r\n")
+    expect(mut db, rq(["HLEN", "h"]), 1050, b":2\r\n")
+    expect(mut db, rq(["HLEN", "h", "x"]), 1050, b"-ERR wrong number of arguments for 'hlen' command\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "100", "FIELDS", "1", "a"]), 1050, b"*1\r\n:-2\r\n")
+    // Bad arguments and overflow limits.
+    expect(mut db, rq(["HEXPIRE", "h", "-1", "FIELDS", "1", "c"]), 1050, b"-ERR invalid expire time, must be >= 0\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "9223372036854775807", "FIELDS", "1", "c"]), 1050, b"-ERR invalid expire time in 'hexpire' command\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "100", "NX", "XX", "FIELDS", "1", "c"]), 1050, b"-ERR Multiple condition flags specified\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "100", "FIELDS", "2", "c"]), 1050, b"-ERR wrong number of arguments\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "100", "FIELDS", "1", "c", "BOGUS"]), 1050, b"-ERR unknown argument: BOGUS\r\n")
+    expect(mut db, rq(["HTTL", "h", "BOGUS", "1", "c"]), 1050, b"-ERR Mandatory argument FIELDS is missing or not at the right position\r\n")
+    expect(mut db, rq(["HTTL", "h", "FIELDS", "0", "c"]), 1050, b"-ERR Number of fields must be a positive integer\r\n")
+}
+
+test "setergetex getdel and himport" {
+    let db = new_db()
+    expect(mut db, rq(["HSETEX", "h", "FIELDS", "2", "a", "1", "b", "2"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HGET", "h", "a"]), 1000, b"$1\r\n1\r\n")
+    expect(mut db, rq(["HSETEX", "h", "EX", "100", "FIELDS", "1", "a", "10"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:100000\r\n")
+    expect(mut db, rq(["HSETEX", "h", "KEEPTTL", "FIELDS", "1", "a", "11"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HGET", "h", "a"]), 1000, b"$2\r\n11\r\n")
+    expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:100000\r\n")
+    expect(mut db, rq(["HSETEX", "h", "FIELDS", "1", "a", "12"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:-1\r\n")
+    expect(mut db, rq(["HSETEX", "h", "FNX", "FIELDS", "1", "a", "x"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HSETEX", "h", "FXX", "FIELDS", "1", "z", "x"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HSETEX", "h", "FNX", "FIELDS", "1", "z", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HSETEX", "h", "FNX", "FNX", "FIELDS", "1", "z", "x"]), 1000, b"-ERR Only one of FXX or FNX arguments can be specified\r\n")
+    expect(mut db, rq(["HSETEX", "h", "EX", "0", "FIELDS", "1", "z", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HEXISTS", "h", "z"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HGETEX", "h", "FIELDS", "2", "a", "missing"]), 1000, b"*2\r\n$2\r\n12\r\n$-1\r\n")
+    expect(mut db, rq(["HGETEX", "h", "PERSIST", "FIELDS", "1", "a"]), 1000, b"*1\r\n$2\r\n12\r\n")
+    expect(mut db, rq(["HGETEX", "h", "EX", "100", "FIELDS", "1", "a"]), 1000, b"*1\r\n$2\r\n12\r\n")
+    expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:100000\r\n")
+    expect(mut db, rq(["HGETEX", "missing", "FIELDS", "2", "a", "b"]), 1000, b"*2\r\n$-1\r\n$-1\r\n")
+    expect(mut db, rq(["HGETDEL", "h", "FIELDS", "2", "a", "missing"]), 1000, b"*2\r\n$2\r\n12\r\n$-1\r\n")
+    expect(mut db, rq(["HGETDEL", "h", "FIELDS", "1", "b"]), 1000, b"*1\r\n$1\r\n2\r\n")
+    expect(mut db, rq(["EXISTS", "h"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HGETDEL", "h", "FIELDS", "1", "x"]), 1000, b"*1\r\n$-1\r\n")
+}
+
+test "himport session fieldsets and sorted fields" {
+    let db = new_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let out = std.bytes.Bytes.new()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "PREPARE", "fs", "c", "a", "b"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b"+OK\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "SET", "h", "fs", "1", "2", "3"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b"+OK\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HGET", "h", "a"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b"$1\r\n2\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HGET", "h", "b"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b"$1\r\n3\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HGET", "h", "c"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b"$1\r\n1\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "SET", "h", "fs", "1", "2"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b"-ERR value count does not match fieldset field count\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "PREPARE", "dup", "a", "a"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b"-ERR duplicate field name in fieldset\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "DISCARD", "fs"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b":1\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "DISCARD", "fs"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b":0\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "PREPARE", "x", "f"]), 1000, mut out)
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "DISCARDALL"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b":1\r\n")
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "SET", "h", "missing", "v"]), 1000, mut out)
+    assert std.bytes.eq(out.view_of(), b"-ERR no such fieldset\r\n")
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+test "field expiry tick removes a bounded batch and journals HDEL" {
+    let db = new_db()
+    db.journaling = true
+    expect(mut db, rq(["HSET", "h", "f", "v"]), 1000, b":1\r\n")
+    db.journal.clear()
+    expect(mut db, rq(["HPEXPIRE", "h", "50", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*6\r\n$10\r\nHPEXPIREAT\r\n$1\r\nh\r\n$4\r\n1050\r\n$6\r\nFIELDS\r\n$1\r\n1\r\n$1\r\nf\r\n")
+    db.journal.clear()
+    db.tick(1049)
+    assert db.journal.len() == 0u64
+    db.tick(1050)
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$4\r\nHDEL\r\n$1\r\nh\r\n$1\r\nf\r\n")
+    assert db.len() == 0u64
+    // Many expired fields are removed in batches of at most 4096.
+    expect(mut db, rq(["DEL", "h"]), 1000, b":0\r\n")
+    for i in 0..5000u64 {
+        let field = "f$i"
+        expect(mut db, rq(["HSET", "m", field.clone(), "v"]), 1000, b":1\r\n")
+        expect(mut db, rq(["HPEXPIRE", "m", "50", "FIELDS", "1", field.clone()]), 1000, b"*1\r\n:1\r\n")
+    }
+    db.tick(1050)
+    // The key still exists with the fields left for later ticks.
+    assert db.len() == 1u64
+    db.tick(1050)
+    assert db.len() == 0u64
+    expect(mut db, rq(["EXISTS", "m"]), 1050, b":0\r\n")
+}
+
+test "lazy expiry purges are logged before commands and survive replay" {
+    let src = new_db()
+    src.journaling = true
+    // Six hashes with one expiring field each.
+    expect(mut src, rq(["HSET", "a", "f", "old"]), 1000, b":1\r\n")
+    expect(mut src, rq(["HSET", "b", "f", "10"]), 1000, b":1\r\n")
+    expect(mut src, rq(["HSET", "c", "f", "1.5"]), 1000, b":1\r\n")
+    expect(mut src, rq(["HSET", "d", "f", "old"]), 1000, b":1\r\n")
+    expect(mut src, rq(["HSET", "e", "f", "old"]), 1000, b":1\r\n")
+    expect(mut src, rq(["HSET", "g", "f", "old"]), 1000, b":1\r\n")
+    expect(mut src, rq(["HPEXPIRE", "a", "60", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut src, rq(["HPEXPIRE", "b", "60", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut src, rq(["HPEXPIRE", "c", "60", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut src, rq(["HPEXPIRE", "d", "60", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut src, rq(["HPEXPIRE", "e", "60", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut src, rq(["HPEXPIRE", "g", "60", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    // After 150 ms, each command triggers the lazy purge.
+    expect(mut src, rq(["HSETNX", "a", "f", "new"]), 1150, b":1\r\n")
+    expect(mut src, rq(["HINCRBY", "b", "f", "5"]), 1150, b":5\r\n")
+    expect(mut src, rq(["HINCRBYFLOAT", "c", "f", "2"]), 1150, b"$1\r\n2\r\n")
+    expect(mut src, rq(["HSETEX", "d", "FNX", "FIELDS", "1", "f", "new"]), 1150, b":1\r\n")
+    expect(mut src, rq(["HGETDEL", "e", "FIELDS", "1", "f"]), 1150, b"*1\r\n$-1\r\n")
+    expect(mut src, rq(["HGET", "g", "f"]), 1150, b"$-1\r\n")
+    expect(mut src, rq(["HGET", "a", "f"]), 1150, b"$3\r\nnew\r\n")
+    expect(mut src, rq(["HGET", "b", "f"]), 1150, b"$1\r\n5\r\n")
+    expect(mut src, rq(["HGET", "c", "f"]), 1150, b"$1\r\n2\r\n")
+    expect(mut src, rq(["HGET", "d", "f"]), 1150, b"$3\r\nnew\r\n")
+    expect(mut src, rq(["HPTTL", "a", "FIELDS", "1", "f"]), 1150, b"*1\r\n:-1\r\n")
+    expect(mut src, rq(["HPTTL", "b", "FIELDS", "1", "f"]), 1150, b"*1\r\n:-1\r\n")
+    expect(mut src, rq(["EXISTS", "e", "g"]), 1150, b":0\r\n")
+    let journal = std.bytes.Bytes.new()
+    journal.push_bytes(src.journal.view_of())
+    let dst = new_db()
+    assert replay_all(mut dst, journal.view_of())
+    // now=0 disables expiry during replay, so only the logged HDELs remove old fields.
+    expect(mut dst, rq(["HGET", "a", "f"]), 0, b"$3\r\nnew\r\n")
+    expect(mut dst, rq(["HGET", "b", "f"]), 0, b"$1\r\n5\r\n")
+    expect(mut dst, rq(["HGET", "c", "f"]), 0, b"$1\r\n2\r\n")
+    expect(mut dst, rq(["HGET", "d", "f"]), 0, b"$3\r\nnew\r\n")
+    expect(mut dst, rq(["EXISTS", "e", "g"]), 0, b":0\r\n")
+    expect(mut dst, rq(["HPTTL", "a", "FIELDS", "1", "f"]), 0, b"*1\r\n:-1\r\n")
+    expect(mut dst, rq(["HPTTL", "d", "FIELDS", "1", "f"]), 0, b"*1\r\n:-1\r\n")
+}
+
+test "events and journal replay for field expiry" {
+    let db = new_db()
+    db.journaling = true
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    ctx.notify_flags = pulse.ctx.EV_HASH | pulse.ctx.EV_GENERIC
+    ctx.db.hooked = true
+    let out = std.bytes.Bytes.new()
+    exec_ses(mut ctx, mut ses, rq(["HSET", "h", "f", "v"]), 1000, mut out)
+    ctx.event_count = 0
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HPEXPIRE", "h", "50", "FIELDS", "1", "f"]), 1000, mut out)
+    assert ctx.event_count == 1u64
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HPERSIST", "h", "FIELDS", "1", "f"]), 1000, mut out)
+    assert ctx.event_count == 2u64
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HPEXPIRE", "h", "50", "FIELDS", "1", "f"]), 1000, mut out)
+    out.clear()
+    exec_ses(mut ctx, mut ses, rq(["HGET", "h", "f"]), 1060, mut out)
+    assert std.bytes.eq(out.view_of(), b"$-1\r\n")
+    assert ctx.event_count >= 4u64
+    pulse.cmd.give_back(mut ctx, mut db)
+    // Replaying the journal reproduces the data, including absolute expiry forms.
+    let src = new_db()
+    src.journaling = true
+    expect(mut src, rq(["HSET", "a", "f", "1", "g", "2"]), 1000, b":2\r\n")
+    expect(mut src, rq(["HPEXPIRE", "a", "5000", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut src, rq(["HSETEX", "b", "EX", "100", "FIELDS", "1", "x", "7"]), 1000, b":1\r\n")
+    expect(mut src, rq(["HGETEX", "a", "EX", "50", "FIELDS", "1", "g"]), 1000, b"*1\r\n$1\r\n2\r\n")
+    expect(mut src, rq(["HGETEX", "a", "PERSIST", "FIELDS", "1", "g"]), 1000, b"*1\r\n$1\r\n2\r\n")
+    let src_ctx = pulse.cmd.lend(mut src, 1000)
+    let src_ses = pulse.ctx.Session.new()
+    src_ses.db = src_ctx.db.active
+    let out = std.bytes.Bytes.new()
+    exec_ses(mut src_ctx, mut src_ses, rq(["HIMPORT", "PREPARE", "fs", "p"]), 1000, mut out)
+    out.clear()
+    exec_ses(mut src_ctx, mut src_ses, rq(["HIMPORT", "SET", "c", "fs", "3"]), 1000, mut out)
+    pulse.cmd.give_back(mut src_ctx, mut src)
+    expect(mut src, rq(["HGETDEL", "b", "FIELDS", "1", "x"]), 1000, b"*1\r\n$1\r\n7\r\n")
+    let journal = std.bytes.Bytes.new()
+    journal.push_bytes(src.journal.view_of())
+    let dst = new_db()
+    assert replay_all(mut dst, journal.view_of())
+    expect(mut dst, rq(["HGET", "a", "f"]), 0, b"$1\r\n1\r\n")
+    expect(mut dst, rq(["HGET", "a", "g"]), 0, b"$1\r\n2\r\n")
+    expect(mut dst, rq(["HPTTL", "a", "FIELDS", "1", "f"]), 0, b"*1\r\n:6000\r\n")
+    expect(mut dst, rq(["HGET", "c", "p"]), 0, b"$1\r\n3\r\n")
+    expect(mut dst, rq(["EXISTS", "b"]), 0, b":0\r\n")
+}
+
+test "himport set replaces the hash and drops its expiry" {
+    let db = new_db()
+    expect(mut db, rq(["HSET", "h", "old", "1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["PEXPIRE", "h", "5000"]), 1000, b":1\r\n")
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    let out = std.bytes.Bytes.new()
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "PREPARE", "fs", "b", "a"]), 1000, mut out)
+    exec_ses(mut ctx, mut ses, rq(["HIMPORT", "SET", "h", "fs", "2", "1"]), 1000, mut out)
+    pulse.cmd.give_back(mut ctx, mut db)
+    expect(mut db, rq(["HGETALL", "h"]), 1000, b"*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    expect(mut db, rq(["PTTL", "h"]), 1000, b":-1\r\n")
+}
+
+test "tend expires hash fields in databases nobody is using" {
+    let db = new_db()
+    let _ = db.use_db(3)
+    expect(mut db, rq(["HSET", "h", "f", "v"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HPEXPIRE", "h", "50", "FIELDS", "1", "f"]), 1000, b"*1\r\n:1\r\n")
+    let _ = db.use_db(0)
+    assert db.expiring()
+    db.tend(1050, 1000)
+    assert db.active == 0u64
+    assert !db.expiring()
+    let _ = db.use_db(3)
+    assert db.len() == 0u64
+}
+
+test "rewriting expiring fields does not grow the expiry index" {
+    let db = new_db()
+    expect(mut db, rq(["HSET", "h", "a", "1", "b", "2"]), 1000, b":2\r\n")
+    for i in 0..5000u64 {
+        let at = "${1_000_000u64 - i}"
+        expect(mut db, rq(["HPEXPIREAT", "h", at, "FIELDS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+        expect(mut db, rq(["HSET", "h", "a", "1"]), 1000, b":0\r\n")
+    }
+    assert db.hash_heap.at.len() <= 64u64
+    // An earlier bound left by a rewritten field costs a look, not the other fields.
+    expect(mut db, rq(["HPEXPIREAT", "h", "2000", "FIELDS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["HPEXPIREAT", "h", "9000", "FIELDS", "2", "a", "b"]), 1000, b"*2\r\n:1\r\n:1\r\n")
+    db.tend(2000, 1000)
+    expect(mut db, rq(["HLEN", "h"]), 8999, b":2\r\n")
+    db.tend(9000, 1000)
+    assert db.len() == 0u64
+}

@@ -1,0 +1,378 @@
+/// Connection commands.
+namespace pulse.cmd_conn
+
+@inline(always)
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match pulse.table.TOP[id].to_u64() {
+        pulse.table.C_PING => cmd_ping(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_ECHO => cmd_echo(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_QUIT => cmd_quit(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_HELLO => cmd_hello(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_RESET => cmd_reset(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_CLIENT => cmd_client(mut ctx, mut ses, p, buf, now, mut out),
+        _ => return .None,
+    })
+}
+
+@inline(always)
+fn cmd_ping(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let argc = p.argc()
+    if ses.restricted_pubsub && argc <= 2u64 {
+        pulse.resp.array(mut out, 2)
+        pulse.resp.bulk(mut out, "pong")
+        if argc == 2u64 { pulse.resp.bulk(mut out, p.arg(buf, 1)) } else { pulse.resp.bulk(mut out, "") }
+    } else if argc == 1u64 {
+        pulse.resp.simple(mut out, "PONG")
+    } else if argc == 2u64 {
+        pulse.resp.bulk(mut out, p.arg(buf, 1))
+    } else {
+        pulse.cmd.reply_arity(mut out, "ping")
+    }
+    .Continue
+}
+
+@inline(always)
+fn cmd_echo(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.bulk(mut out, p.arg(buf, 1))
+    .Continue
+}
+
+@inline(always)
+fn cmd_quit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.simple(mut out, "OK")
+    .Close
+}
+
+fn reply_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut out: std.bytes.Bytes) {
+    let resp = ses.resp
+    pulse.resp.map(mut out, resp, 7u64)
+    pulse.resp.bulk(mut out, "server")
+    pulse.resp.bulk(mut out, "redis")
+    pulse.resp.bulk(mut out, "version")
+    pulse.resp.bulk(mut out, "8.12.2")
+    pulse.resp.bulk(mut out, "proto")
+    pulse.resp.integer(mut out, resp.to_i64())
+    pulse.resp.bulk(mut out, "id")
+    pulse.resp.integer(mut out, ses.id.to_i64())
+    pulse.resp.bulk(mut out, "mode")
+    pulse.resp.bulk(mut out, "standalone")
+    pulse.resp.bulk(mut out, "role")
+    pulse.resp.bulk(mut out, "master")
+    pulse.resp.bulk(mut out, "modules")
+    pulse.resp.array(mut out, 1u64)
+    pulse.resp.map(mut out, resp, 4u64)
+    pulse.resp.bulk(mut out, "name")
+    pulse.resp.bulk(mut out, "vectorset")
+    pulse.resp.bulk(mut out, "ver")
+    pulse.resp.integer(mut out, 1i64)
+    pulse.resp.bulk(mut out, "path")
+    pulse.resp.bulk(mut out, "")
+    pulse.resp.bulk(mut out, "args")
+    pulse.resp.array(mut out, 0u64)
+}
+
+fn valid_client_name(n: [u8]) -> bool {
+    let i: u64 = 0
+    while i < n.len() {
+        let c = n[i]
+        if c < 33u8 || c > 126u8 { return false }
+        i += 1
+    }
+    true
+}
+
+const HELLO_NOAUTH: str = "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time"
+
+fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let argc = p.argc()
+    if argc == 1u64 {
+        if ctx.password_set && !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
+        reply_hello(mut ctx, mut ses, mut out)
+        return .Continue
+    }
+    let .Some(proto_i) = pulse.cmd.parse_int(p.arg(buf, 1)) else {
+        return pulse.cmd.fail_with(mut out, "ERR Protocol version is not an integer or out of range")
+    }
+    if proto_i != 2i64 && proto_i != 3i64 {
+        return pulse.cmd.fail_with(mut out, "NOPROTO unsupported protocol version")
+    }
+    let new_name = ses.name.clone()
+    let have_name = false
+    let new_user: Vec<u8> = b"default".to_vec()
+    let have_auth = false
+    let new_pass: Vec<u8> = []
+    let i: u64 = 2
+    while i < argc {
+        let opt = p.arg(buf, i)
+        if pulse.cmd.name_is(opt, "AUTH") {
+            if i + 2u64 >= argc {
+                let b = std.bytes.Bytes.new()
+                b.push_str("ERR Syntax error in HELLO option '")
+                pulse.cmd.push_cstr(mut b, opt)
+                b.push_str("'")
+                pulse.resp.error(mut out, b.view_of())
+                return .Continue
+            }
+            new_user = p.arg(buf, i + 1u64).to_vec()
+            new_pass = p.arg(buf, i + 2u64).to_vec()
+            have_auth = true
+            i += 3u64
+        } else if pulse.cmd.name_is(opt, "SETNAME") {
+            if i + 1u64 >= argc {
+                let b = std.bytes.Bytes.new()
+                b.push_str("ERR Syntax error in HELLO option '")
+                pulse.cmd.push_cstr(mut b, opt)
+                b.push_str("'")
+                pulse.resp.error(mut out, b.view_of())
+                return .Continue
+            }
+            let nm = p.arg(buf, i + 1u64)
+            if !valid_client_name(nm) {
+                return pulse.cmd.fail_with(mut out, "ERR Client names cannot contain spaces, newlines or special characters.")
+            }
+            new_name = pulse.ctx.bytes_to_str(nm)
+            have_name = true
+            i += 2u64
+        } else {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ERR Syntax error in HELLO option '")
+            pulse.cmd.push_cstr(mut b, opt)
+            b.push_str("'")
+            pulse.resp.error(mut out, b.view_of())
+            return .Continue
+        }
+    }
+    if have_auth {
+        if !pulse.cmd_acl.may_log_in(ctx, new_user.view_of(), new_pass.view_of()) {
+            return pulse.cmd.fail_with(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
+        }
+        ses.authenticated = true
+    }
+    if ctx.password_set && !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
+    if have_name { ses.name = new_name.clone() }
+    ses.resp = proto_i.to_u8()
+    pulse.ctx.refresh_pubsub_mode(mut ses)
+    ctx.update_client(ses)
+    reply_hello(mut ctx, mut ses, mut out)
+    .Continue
+}
+
+fn client_line(mut b: std.bytes.Bytes, id: u64, addr: str, laddr: str, name: str, age: i64, idle: i64, db: u64, sub: u64, psub: u64, ssub: u64, multi: i64, watch: u64, resp: u8, lib_name: str, lib_ver: str, cmd_name: str, fd: i32, now_ms: i64, created_ms: i64, last_cmd_ms: i64) {
+    b.push_str("id="); b.push_u64(id)
+    b.push_str(" addr="); b.push_str(addr)
+    b.push_str(" laddr="); b.push_str(laddr)
+    b.push_str(" fd="); b.push_u64(if fd >= 0 { fd.to_u64() } else { 0 })
+    b.push_str(" name="); b.push_str(name)
+    b.push_str(" age="); b.push_u64(if age < 0 { 0 } else { age.to_u64() })
+    b.push_str(" idle="); b.push_u64(if idle < 0 { 0 } else { idle.to_u64() })
+    b.push_str(" flags=N db="); b.push_u64(db)
+    b.push_str(" sub="); b.push_u64(sub)
+    b.push_str(" psub="); b.push_u64(psub)
+    b.push_str(" ssub="); b.push_u64(ssub)
+    b.push_str(" multi=")
+    if multi < 0 { b.push_str("-1") } else { b.push_u64(multi.to_u64()) }
+    b.push_str(" watch="); b.push_u64(watch)
+    b.push_str(" qbuf=26 qbuf-free=16360 argv-mem=10 multi-mem=0 rbs=16392 rbp=16392 obl=0 oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem=34018 events=r cmd=")
+    b.push_str(if cmd_name.len == 0 { "NULL" } else { cmd_name })
+    b.push_str(" user=default redir=-1 resp="); b.push_u64(resp.to_u64())
+    b.push_str(" lib-name="); b.push_str(lib_name)
+    b.push_str(" lib-ver="); b.push_str(lib_ver)
+    b.push_str(" io-thread=0 tot-net-in=0 tot-net-out=0 tot-cmds=0 read-events=0 avg-pipeline-len-sum=0 avg-pipeline-len-cnt=0\n")
+    let _ = (now_ms, created_ms, last_cmd_ms)
+}
+
+fn self_line(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, cmd_name: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    let age = (ctx.now_ms - ses.created_ms) / 1000i64
+    let idle = (ctx.now_ms - ses.last_cmd_ms) / 1000i64
+    let multi: i64 = if ses.multi { ses.multi_queue.len().to_i64() } else { -1i64 }
+    let watch = ses.watched_keys.len()
+    client_line(mut b, ses.id, ses.addr, ses.laddr, ses.name, age, idle, ses.db, ses.sub_channels.len(), ses.sub_patterns.len(), 0u64, multi, watch, ses.resp, ses.lib_name, ses.lib_version, cmd_name, ses.fd, ctx.now_ms, ses.created_ms, ses.last_cmd_ms)
+    b.into_vec()
+}
+
+fn cmd_client(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let sub = p.arg(buf, 1)
+    if pulse.cmd.name_is(sub, "ID") {
+        pulse.resp.integer(mut out, ses.id.to_i64())
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "GETNAME") {
+        if ses.name.len == 0u64 {
+            pulse.resp.null_bulk_resp(mut out, ses.resp)
+        } else {
+            pulse.resp.bulk_str(mut out, ses.name)
+        }
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "SETNAME") {
+        let nm = p.arg(buf, 2)
+        if !valid_client_name(nm) {
+            return pulse.cmd.fail_with(mut out, "ERR Client names cannot contain spaces, newlines or special characters.")
+        }
+        ses.name = pulse.ctx.bytes_to_str(nm)
+        ctx.update_client(ses)
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "SETINFO") {
+        let attr = p.arg(buf, 2)
+        let val = p.arg(buf, 3)
+        if pulse.cmd.name_is(attr, "LIB-NAME") {
+            ses.lib_name = pulse.ctx.bytes_to_str(val)
+        } else if pulse.cmd.name_is(attr, "LIB-VER") {
+            ses.lib_version = pulse.ctx.bytes_to_str(val)
+        } else {
+            let b = std.bytes.Bytes.new()
+            b.push_str("ERR Unrecognized option '")
+            pulse.cmd.push_cstr(mut b, attr)
+            b.push_str("'")
+            pulse.resp.error(mut out, b.view_of())
+            return .Continue
+        }
+        ctx.update_client(ses)
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "INFO") {
+        let line = self_line(mut ctx, mut ses, "client|info")
+        pulse.resp.verbatim(mut out, ses.resp, b"txt", line.view_of())
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "LIST") {
+        let type_filter: u8 = 0
+        let ids: Vec<u64> = []
+        let i = 2u64
+        while i < p.argc() {
+            let opt = p.arg(buf, i)
+            if pulse.cmd.name_is(opt, "TYPE") {
+                if i + 1u64 >= p.argc() { return pulse.cmd.reply_syntax(mut out) }
+                let tv = p.arg(buf, i + 1u64)
+                if pulse.cmd.name_is(tv, "NORMAL") { type_filter = 1 }
+                else if pulse.cmd.name_is(tv, "MASTER") { type_filter = 2 }
+                else if pulse.cmd.name_is(tv, "REPLICA") || pulse.cmd.name_is(tv, "SLAVE") { type_filter = 3 }
+                else if pulse.cmd.name_is(tv, "PUBSUB") { type_filter = 4 }
+                else { return pulse.cmd.reply_syntax(mut out) }
+                i += 2u64
+            } else if pulse.cmd.name_is(opt, "ID") {
+                i += 1u64
+                if i >= p.argc() { return pulse.cmd.reply_syntax(mut out) }
+                while i < p.argc() {
+                    let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i)) else {
+                        return pulse.cmd.fail_with(mut out, "ERR Invalid client ID")
+                    }
+                    ids.push(v.to_u64())
+                    i += 1u64
+                }
+            } else {
+                return pulse.cmd.reply_syntax(mut out)
+            }
+        }
+        ctx.update_client(ses)
+        let body = std.bytes.Bytes.with_capacity(512u64)
+        let these = self_line(mut ctx, mut ses, "client|list")
+        let mut_self_done = false
+        let total = ctx.clients.len()
+        let idx: u64 = 0
+        while idx < total {
+            let c = ctx.clients[idx]
+            let ok_type = type_filter == 0u8 || type_filter == 1u8
+            let ok_id = ids.len() == 0u64 || contains_id(ids, c.id)
+            if ok_type && ok_id {
+                if c.id == ses.id {
+                    body.push_bytes(these.view_of())
+                    mut_self_done = true
+                } else {
+                    let line = std.bytes.Bytes.with_capacity(512u64)
+                    let age = (now - c.created_ms) / 1000i64
+                    client_line(mut line, c.id, c.addr, c.laddr, c.name, age, 0i64, c.db, c.sub_count, c.psub_count, 0u64, if c.multi { 0i64 } else { -1i64 }, 0u64, c.resp, c.lib_name, c.lib_version, c.last_cmd, -1, now, c.created_ms, c.created_ms)
+                    body.push_bytes(line.view_of())
+                }
+            }
+            idx += 1u64
+        }
+        let _ = mut_self_done
+        if ses.resp >= 3u8 {
+            pulse.resp.verbatim(mut out, ses.resp, b"txt", body.view_of())
+        } else {
+            pulse.resp.bulk(mut out, body.view_of())
+        }
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "NO-EVICT") {
+        let v = p.arg(buf, 2)
+        if pulse.cmd.name_is(v, "ON") { ses.no_evict = true }
+        else if pulse.cmd.name_is(v, "OFF") { ses.no_evict = false }
+        else { return pulse.cmd.reply_syntax(mut out) }
+        ctx.update_client(ses)
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "NO-TOUCH") {
+        let v = p.arg(buf, 2)
+        if pulse.cmd.name_is(v, "ON") { ses.no_touch = true }
+        else if pulse.cmd.name_is(v, "OFF") { ses.no_touch = false }
+        else { return pulse.cmd.reply_syntax(mut out) }
+        ctx.update_client(ses)
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "REPLY") {
+        let v = p.arg(buf, 2)
+        if pulse.cmd.name_is(v, "ON") {
+            ses.reply_mode = 0
+            ses.skip_replies = 0
+            pulse.resp.simple(mut out, "OK")
+        } else if pulse.cmd.name_is(v, "OFF") {
+            ses.reply_mode = 1
+            ses.skip_replies = 0
+        } else if pulse.cmd.name_is(v, "SKIP") {
+            if ses.reply_mode == 0u8 { ses.skip_replies = 1 }
+        } else {
+            pulse.cmd.reply_syntax(mut out)
+        }
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "HELP") {
+        pulse.resp.array(mut out, 2u64)
+        pulse.resp.simple(mut out, "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:")
+        pulse.resp.simple(mut out, "HELP")
+        return .Continue
+    }
+    pulse.cmd.unsupported(mut out, pulse.table.lookup_sub(pulse.table.C_CLIENT, sub) ?? pulse.table.C_CLIENT)
+    .Continue
+}
+
+fn contains_id(ids: Vec<u64>, id: u64) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id { return true }
+    }
+    false
+}
+
+fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    ses.resp = 2
+    ses.name = ""
+    ses.lib_name = ""
+    ses.lib_version = ""
+    ses.db = 0
+    ses.multi = false
+    ses.multi_error = false
+    ses.multi_queue.clear()
+    ses.in_exec = false
+    ses.watched_keys.clear()
+    ses.sub_channels.clear()
+    ses.sub_patterns.clear()
+    ses.no_evict = false
+    ses.no_touch = false
+    ses.reply_mode = 0
+    ses.skip_replies = 0
+    ses.authenticated = !ctx.password_set
+    let _ = ctx.db.use_db(0)
+    ctx.remove_watches(ses.id)
+    ctx.remove_subscriptions(ses.id)
+    ses.restricted_pubsub = false
+    ctx.update_client(ses)
+    pulse.resp.simple(mut out, "RESET")
+    .Continue
+}

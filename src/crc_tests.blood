@@ -1,0 +1,44 @@
+namespace pulse.crc
+
+test "crc16 xmodem vectors" {
+    assert crc16(b"123456789") == 0x31c3u16
+    assert crc16(b"") == 0u16
+    assert crc16(b"a") == 0x7c87u16
+    assert key_slot(b"foo") == 12182u16
+    assert key_slot(b"{user1000}.following") == key_slot(b"{user1000}.followers")
+    assert key_slot(b"foo{bar}zap") == key_slot(b"{bar}")
+    assert key_slot(b"{}x") == key_slot(b"{}x")
+    assert key_slot(b"x{y") == key_slot(b"x{y")
+    assert key_slot(b"a{b}c{d}e") == key_slot(b"{b}")
+}
+
+test "crc64 jones vectors" {
+    assert crc64(b"123456789") == 0xe9c6d914c4b8d9cau64
+    assert crc64(b"") == 0u64
+    // Reference DUMP for SET k hello: payload+version bytes.
+    let dump: Vec<u8> = b"\x00\x05hello\x11\x00"
+    assert crc64(dump) == 0xb6623f89e2c8c8f4u64
+}
+
+test "crc64 slicing matches bytewise" {
+    let d: Vec<u8> = Vec.with_capacity(1000u64)
+    let x: u64 = 0x1234_5678_9abc_def0u64
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        d.push_byte((x.wrapping_mul(i + 1u64) >> 9u64).to_u8())
+        i += 1u64
+    }
+    // bytewise reference
+    let c: u64 = 0u64
+    let j: u64 = 0u64
+    while j < d.len() {
+        c = c ^ d[j].to_u64()
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if (c & 1u64) != 0u64 { c = (c >> 1u64) ^ 0x95ac_9329_ac4b_c9b5u64 } else { c = c >> 1u64 }
+            k += 1u64
+        }
+        j += 1u64
+    }
+    assert crc64(d) == c
+}

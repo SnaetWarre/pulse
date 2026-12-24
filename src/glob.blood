@@ -1,0 +1,89 @@
+/// Redis KEYS/PSUBSCRIBE glob matching: `* ? [abc] [^a] [a-z] \x`, with an ASCII
+/// case-insensitive option. After a mismatch only the last `*` takes one more byte, so the time is
+/// at most the product of the two lengths.
+namespace pulse.glob
+
+@inline(always)
+priv fn fold(c: u8, nocase: bool) -> u8 {
+    if nocase && c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+/// Matches `c` against the class whose `[` is at `at`, and returns where the class ends.
+priv fn class_has(pattern: [u8], at: u64, c: u8, nocase: bool) -> (bool, u64) {
+    let n = pattern.len()
+    let i = at + 1
+    let neg = i < n && pattern[i] == '^'
+    if neg { i += 1 }
+    let x = fold(c, nocase)
+    let hit = false
+    while i < n && pattern[i] != ']' {
+        let lo = pattern[i]
+        let hi = lo
+        if lo == '\\' && i + 1 < n {
+            lo = pattern[i + 1]
+            hi = lo
+            i += 2
+        } else if i + 2 < n && pattern[i + 1] == '-' {
+            hi = pattern[i + 2]
+            if lo > hi {
+                hi = lo
+                lo = pattern[i + 2]
+            }
+            i += 3
+        } else {
+            i += 1
+        }
+        if x >= fold(lo, nocase) && x <= fold(hi, nocase) { hit = true }
+    }
+    (hit != neg, if i < n { i + 1 } else { n })
+}
+
+/// Matches `text` against a Redis glob `pattern`. `nocase` folds ASCII letters.
+pub fn matches(pattern: [u8], text: [u8], nocase: bool) -> bool {
+    let n = pattern.len()
+    // Redis has a shortcut for a lone `*`; no other pattern with a `*` matches an empty name.
+    if text.len() == 0 { return n == 0 || n == 1 && pattern[0] == '*' }
+    let i: u64 = 0
+    let t: u64 = 0
+    // What follows the last `*`, and where in `text` that is being tried. `n + 1` before any `*`.
+    let star = n + 1
+    let mark: u64 = 0
+    while t < text.len() {
+        let ok = false
+        if i < n {
+            let c = pattern[i]
+            if c == '*' {
+                i += 1
+                if i == n { return true }
+                star = i
+                mark = t
+                continue
+            }
+            if c == '[' {
+                let (hit, end) = class_has(pattern, i, text[t], nocase)
+                ok = hit
+                i = end
+            } else if c == '?' {
+                ok = true
+                i += 1
+            } else {
+                if c == '\\' && i + 1 < n {
+                    i += 1
+                    c = pattern[i]
+                }
+                ok = c == text[t] || nocase && fold(c, true) == fold(text[t], true)
+                i += 1
+            }
+        }
+        if ok {
+            t += 1
+        } else {
+            if star > n { return false }
+            mark += 1
+            t = mark
+            i = star
+        }
+    }
+    while i < n && pattern[i] == '*' { i += 1 }
+    i == n
+}

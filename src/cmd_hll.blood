@@ -1,0 +1,6 @@
+/// HyperLogLog commands. None exists yet.
+namespace pulse.cmd_hll
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .None
+}

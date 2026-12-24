@@ -1,0 +1,70 @@
+/// Pub/sub commands.
+namespace pulse.cmd_pubsub
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_SUBSCRIBE => cmd_subscribe(mut ctx, mut ses, p, buf, now, mut out, false),
+        pulse.table.C_PSUBSCRIBE => cmd_subscribe(mut ctx, mut ses, p, buf, now, mut out, true),
+        pulse.table.C_UNSUBSCRIBE => cmd_unsubscribe(mut ctx, mut ses, p, buf, now, mut out, false),
+        pulse.table.C_PUNSUBSCRIBE => cmd_unsubscribe(mut ctx, mut ses, p, buf, now, mut out, true),
+        pulse.table.C_PUBLISH => cmd_publish(mut ctx, mut ses, p, buf, now, mut out),
+        _ => return .None,
+    })
+}
+
+fn cmd_subscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, pattern: bool) -> pulse.cmd.Action {
+    let i: u64 = 1
+    while i < p.argc() {
+        let ch = p.arg(buf, i)
+        let count = ctx.subscribe(mut ses, ch, pattern)
+        ctx.update_client(ses)
+        pulse.resp.push(mut out, ses.resp, 3u64)
+        pulse.resp.bulk(mut out, if pattern { "psubscribe" } else { "subscribe" })
+        pulse.resp.bulk(mut out, ch)
+        pulse.resp.integer(mut out, count.to_i64())
+        i += 1
+    }
+    .Continue
+}
+
+fn cmd_unsubscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, pattern: bool) -> pulse.cmd.Action {
+    let argc = p.argc()
+    if argc == 1u64 {
+        let names = ctx.sub_names(ses, pattern)
+        if names.len() == 0u64 {
+            pulse.resp.push(mut out, ses.resp, 3u64)
+            pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
+            pulse.resp.null_bulk_resp(mut out, ses.resp)
+            pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
+            return .Continue
+        }
+        for i in 0..names.len() {
+            let nm = names[i]
+            let _ = ctx.unsubscribe(mut ses, nm.view_of(), pattern)
+            ctx.update_client(ses)
+            pulse.resp.push(mut out, ses.resp, 3u64)
+            pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
+            pulse.resp.bulk(mut out, nm.view_of())
+            pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
+        }
+        return .Continue
+    }
+    let i: u64 = 1
+    while i < argc {
+        let ch = p.arg(buf, i)
+        let _ = ctx.unsubscribe(mut ses, ch, pattern)
+        ctx.update_client(ses)
+        pulse.resp.push(mut out, ses.resp, 3u64)
+        pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
+        pulse.resp.bulk(mut out, ch)
+        pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
+        i += 1
+    }
+    .Continue
+}
+
+fn cmd_publish(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let n = ctx.publish(p.arg(buf, 1), p.arg(buf, 2))
+    pulse.resp.integer(mut out, n.to_i64())
+    .Continue
+}

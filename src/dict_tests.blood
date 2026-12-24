@@ -1,0 +1,970 @@
+/// Tests for the byte dictionary, model-checked against std.Map.
+namespace pulse.dict
+
+priv fn fresh() -> Dict {
+    Dict.new(std.crypto.SipKey.from_bytes([7; 16]))
+}
+
+priv fn key8(i: u64) -> [u8; 8] {
+    [
+        (i & 0xff).to_u8(),
+        ((i >> 8) & 0xff).to_u8(),
+        ((i >> 16) & 0xff).to_u8(),
+        ((i >> 24) & 0xff).to_u8(),
+        ((i >> 32) & 0xff).to_u8(),
+        ((i >> 40) & 0xff).to_u8(),
+        ((i >> 48) & 0xff).to_u8(),
+        ((i >> 56) & 0xff).to_u8(),
+    ]
+}
+
+priv fn val8(i: u64) -> [u8; 8] {
+    let x = i ^ 0x55aa_55aa_55aa_55aa
+    [
+        (x & 0xff).to_u8(),
+        ((x >> 8) & 0xff).to_u8(),
+        ((x >> 16) & 0xff).to_u8(),
+        ((x >> 24) & 0xff).to_u8(),
+        ((x >> 32) & 0xff).to_u8(),
+        ((x >> 40) & 0xff).to_u8(),
+        ((x >> 48) & 0xff).to_u8(),
+        ((x >> 56) & 0xff).to_u8(),
+    ]
+}
+
+priv fn has(d: Dict, k: [u8], want: [u8]) -> bool {
+    if d.get(k) is .Some(v) { v.eq(want) } else { false }
+}
+
+priv fn key_id(k: [u8]) -> u64 {
+    if k.len() == 8 { std.bytes.load_u64_le(k, 0) } else { 0 }
+}
+
+test "basic operations: empty, binary, overwrite, take, at, clear, hashed" {
+    let d = fresh()
+    assert d.len() == 0
+    assert d.get(b"missing") is .None
+    assert !d.contains(b"missing")
+    assert !d.remove(b"missing")
+    assert d.take(b"missing") is .None
+    assert d.expiry(b"missing") is .None
+    assert !d.clear_expiry(b"missing")
+    assert !d.set_expiry(b"missing", 1000)
+
+    let empty: [u8] = []
+    assert d.set(empty, b"empty-value")
+    assert has(d, empty, b"empty-value")
+    assert d.contains(empty)
+    assert d.len() == 1
+    assert !d.set(empty, empty)
+    assert has(d, empty, empty)
+    assert d.len() == 1
+
+    let binary_key: [u8] = b"\x00\xff\x01\x00\x80"
+    let binary_val: [u8] = b"\xff\x00\xfe"
+    assert d.set(binary_key, binary_val)
+    assert has(d, binary_key, binary_val)
+    assert d.len() == 2
+
+    assert d.set(b"a", b"1")
+    assert !d.set(b"a", b"22222")
+    assert has(d, b"a", b"22222")
+    assert d.len() == 3
+
+    // at returns the key and value of each entry.
+    let i = 0u64
+    let seen_a = false
+    let seen_e = false
+    let seen_b = false
+    while i < d.len() {
+        let (k, v) = d.at(i)
+        if k.eq(b"a") {
+            assert v.eq(b"22222")
+            seen_a = true
+        } else if k.eq(empty) {
+            assert v.eq(empty)
+            seen_e = true
+        } else if k.eq(binary_key) {
+            assert v.eq(binary_val)
+            seen_b = true
+        } else {
+            assert false
+        }
+        i += 1
+    }
+    assert seen_a && seen_e && seen_b
+
+    // Hash reuse across the *_hashed operations.
+    let ha = d.hash(b"a")
+    assert d.contains_hashed(b"a", ha)
+    if d.get_hashed(b"a", ha) is .Some(v) { assert v.eq(b"22222") } else { assert false }
+    assert d.get_hashed(b"a", ha ^ 1) is .None
+    let hh = d.hash(b"hashed")
+    assert d.set_hashed(b"hashed", b"hv", hh)
+    assert !d.set_hashed(b"hashed", b"hv2", hh)
+    assert has(d, b"hashed", b"hv2")
+    let hv = d.take_hashed(b"hashed", hh)
+    if hv is .Some(v) { assert v.eq(b"hv2") } else { assert false }
+    assert d.take_hashed(b"hashed", hh) is .None
+
+    // take returns an owned value and removes the key.
+    let taken = d.take(b"a")
+    if taken is .Some(v) {
+        assert v.eq(b"22222")
+    } else {
+        assert false
+    }
+    assert !d.contains(b"a")
+    assert d.len() == 2
+
+    assert d.remove(binary_key)
+    assert !d.remove(binary_key)
+    assert d.len() == 1
+
+    d.clear()
+    assert d.len() == 0
+    assert d.get(empty) is .None
+    assert d.slots.len() == 0
+    assert d.volatile == 0
+    assert d.expiries.len() == 0
+    // The key survives clear.
+    assert d.set(b"after-clear", b"ok")
+    assert has(d, b"after-clear", b"ok")
+}
+
+test "0, 1, 16, 17 entries and compact form" {
+    let d = fresh()
+    assert d.len() == 0
+    assert d.slots.len() == 0
+
+    let k0 = key8(0)
+    assert d.set(k0, val8(0))
+    assert d.len() == 1
+    assert d.slots.len() == 0
+    assert has(d, k0, val8(0))
+    assert d.remove(k0)
+    assert d.len() == 0
+
+    for i in 0..16u64 {
+        let k = key8(i)
+        assert d.set(k, val8(i))
+    }
+    assert d.len() == 16
+    assert d.slots.len() == 0
+    for i in 0..16u64 {
+        let k = key8(i)
+        assert has(d, k, val8(i))
+    }
+
+    let k16 = key8(16)
+    assert d.set(k16, val8(16))
+    assert d.len() == 17
+    assert d.slots.len() == 32
+    assert has(d, k16, val8(16))
+    for i in 0..17u64 {
+        let k = key8(i)
+        assert has(d, k, val8(i))
+    }
+
+    // At 16 the slot table stays, so going back and forth here doesn't rebuild it.
+    assert d.remove(key8(3))
+    assert d.len() == 16
+    assert d.slots.len() == 32
+    assert d.get(key8(3)) is .None
+    for i in 0..17u64 {
+        if i != 3 {
+            let k = key8(i)
+            assert has(d, k, val8(i))
+        }
+    }
+    // Re-expanding rebuilds the table correctly.
+    assert d.set(key8(3), val8(99))
+    assert d.slots.len() == 32
+    assert has(d, key8(3), val8(99))
+
+    // At 8 it goes, and lookups still work.
+    for i in 0..8u64 { assert d.remove(key8(i)) }
+    assert d.len() == 9 && d.slots.len() == 32
+    assert d.remove(key8(8))
+    assert d.len() == 8 && d.slots.len() == 0
+    for i in 9..17u64 { assert has(d, key8(i), val8(i)) }
+    assert d.get(key8(8)) is .None
+}
+
+test "reserve and capacity" {
+    let d = fresh()
+    d.reserve(0)
+    assert d.len() == 0
+    assert d.slots.len() == 0
+    d.reserve(100)
+    assert d.len() == 0
+    assert d.slots.len() >= 128
+    assert d.entries.cap() >= 100
+    for i in 0..100u64 {
+        let k = key8(i)
+        assert d.set(k, val8(i))
+    }
+    assert d.len() == 100
+    for i in 0..100u64 {
+        let k = key8(i)
+        assert has(d, k, val8(i))
+    }
+    // Reserve after expiry storage exists grows that array too.
+    assert d.set_expiry(key8(0), 1234)
+    d.reserve(50)
+    assert d.expiries.cap() >= 150
+    assert d.expiry(key8(0)) is .Some(1234)
+}
+
+test "random_index" {
+    let d = fresh()
+    assert d.random_index(0) is .None
+    assert d.random_index(0xffff_ffff_ffff_ffffu64) is .None
+
+    assert d.set(b"only", b"")
+    assert d.random_index(0) is .Some(0)
+    assert d.random_index(0xffff_ffff_ffff_ffffu64) is .Some(0)
+
+    for i in 1..37u64 {
+        let k = key8(i)
+        assert d.set(k, val8(i))
+    }
+    assert d.len() == 37
+    let r = 0x1234_5678_9abc_def0u64
+    let seen = false
+    let first: u64 = 0
+    let j = 0u64
+    while j < 200u64 {
+        let r2 = r.wrapping_add(j.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        let idx = d.random_index(r2)
+        let .Some(x) = idx else { assert false; break }
+        assert x < d.len()
+        if j == 0 { first = x }
+        if x != first { seen = true }
+        j += 1
+    }
+    assert seen
+    assert d.random_index(0xffff_ffff_ffff_ffffu64) is .Some(36)
+}
+
+test "value_mut and in-place replacement" {
+    let d = fresh()
+    assert d.value_mut(b"missing") is .None
+    assert d.set(b"k", b"abcdef")
+    assert d.len() == 1
+    let before_cap = d.entries[0].blob.cap()
+    let before_alloc = std.perf.heap_allocs()
+    if d.value_mut(b"k") is .Some(v) {
+        assert v.len() == 6
+        v[0] = 88u8
+        v[5] = 89u8
+    } else {
+        assert false
+    }
+    assert std.perf.heap_allocs() == before_alloc
+    assert has(d, b"k", b"XbcdeY")
+    let hk = d.hash(b"k")
+    if d.value_mut_hashed(b"k", hk) is .Some(v) {
+        v[1] = 90u8
+    } else {
+        assert false
+    }
+    assert has(d, b"k", b"XZcdeY")
+
+    // Same-length set reuses the blob allocation.
+    let allocs_before = std.perf.heap_allocs()
+    assert !d.set(b"k", b"123456")
+    assert std.perf.heap_allocs() == allocs_before
+    assert d.entries[0].blob.cap() == before_cap
+    assert has(d, b"k", b"123456")
+
+    // Longer value still reuses capacity when it fits, and shrink recovers memory.
+    assert !d.set(b"k", b"a-much-longer-value-here")
+    assert has(d, b"k", b"a-much-longer-value-here")
+    assert !d.set(b"k", b"tiny")
+    assert has(d, b"k", b"tiny")
+}
+
+test "hash is keyed SipHash-1-3 matching std.SipHash for every short shape" {
+    let skey = std.crypto.SipKey.from_bytes([7; 16])
+    let d = Dict.new(skey)
+    let other = Dict.new(std.crypto.SipKey.from_bytes([8; 16]))
+    let changed = false
+    for len in 0..33u64 {
+        let key: Vec<u8> = Vec.with_capacity(len)
+        for j in 0..len { key.push_byte((j * 37 + len * 11).to_u8()) }
+        let h = d.hash(key)
+        assert h == std.SipHash.sip_hash(key.view_of(), skey)
+        assert d.hash(key) == h
+        if d.hash(key) != other.hash(key) { changed = true }
+    }
+    assert changed
+}
+
+test "inline boundary: 16 bytes inline, 17 on heap, and back" {
+    let d = fresh()
+    let k: [u8] = b"key4"
+    let v16: [u8] = b"123456789012"
+    let v17: [u8] = b"1234567890123"
+    assert d.set(k, v16)
+    assert d.len() == 1
+    assert d.entries[0].blob.len() == 0
+    assert (d.entries[0].meta >> 56) == 16
+    assert has(d, k, v16)
+    let (ak, av) = d.at(0)
+    assert ak.eq(k) && av.eq(v16)
+    if d.value_mut(k) is .Some(mv) {
+        mv[11] = 88u8
+    } else {
+        assert false
+    }
+    assert has(d, k, b"12345678901X")
+
+    assert !d.set(k, v17)
+    assert d.entries[0].blob.len() == 17
+    assert (d.entries[0].meta >> 56) == 0
+    assert has(d, k, v17)
+    let (ak2, av2) = d.at(0)
+    assert ak2.eq(k) && av2.eq(v17)
+    assert d.bytes_used() > std.mem.size_of<Dict>()
+
+    assert !d.set(k, v16)
+    assert d.entries[0].blob.len() == 0
+    assert (d.entries[0].meta >> 56) == 16
+    assert has(d, k, v16)
+
+    // Empty key and empty value are inline with a zero-byte payload.
+    let d2 = fresh()
+    let empty: [u8] = []
+    assert d2.set(empty, empty)
+    assert d2.entries[0].blob.len() == 0
+    assert (d2.entries[0].meta >> 56) == 0
+    assert d2.len() == 1
+    assert d2.contains(empty)
+    if d2.get(empty) is .Some(v) { assert v.len() == 0 } else { assert false }
+    let huge_val: Vec<u8> = Vec.filled(17u64, 65u8)
+    assert !d2.set(empty, huge_val)
+    assert d2.entries[0].blob.len() == 17
+    if d2.get(empty) is .Some(v) { assert v.len() == 17 } else { assert false }
+    assert !d2.set(empty, empty)
+    assert d2.entries[0].blob.len() == 0
+    assert d2.entries[0].meta >> 56 == 0
+}
+
+test "bytes_used accounts for arrays, slots, expiry and blobs" {
+    let d = fresh()
+    assert d.bytes_used() == std.mem.size_of<Dict>()
+    for i in 0..17u64 {
+        let k = key8(i)
+        assert d.set(k, val8(i))
+    }
+    let after_insert = d.bytes_used()
+    assert after_insert >= std.mem.size_of<Dict>()
+        + d.entries.cap() * std.mem.size_of<Entry>()
+    assert d.set_expiry(key8(0), 1234)
+    let after_expiry = d.bytes_used()
+    assert after_expiry >= after_insert + 17 * std.mem.size_of<i64>()
+    d.clear()
+    assert d.bytes_used() == std.mem.size_of<Dict>()
+}
+
+test "one megabyte value" {
+    let d = fresh()
+    let big: Vec<u8> = Vec.filled(1_048_576u64, 0xabu8)
+    assert d.set(b"huge", big)
+    let got = d.get(b"huge")
+    if got is .Some(v) {
+        assert v.len() == 1_048_576
+        assert v[0] == 0xab
+        assert v[1_048_575] == 0xab
+    } else {
+        assert false
+    }
+    assert d.bytes_used() >= 1_048_576
+    if d.value_mut(b"huge") is .Some(v) {
+        v[500] = 0x11
+        v[1_048_575] = 0x22
+    } else {
+        assert false
+    }
+    let got2 = d.get(b"huge")
+    if got2 is .Some(v) {
+        assert v[500] == 0x11
+        assert v[1_048_575] == 0x22
+    } else {
+        assert false
+    }
+    let taken = d.take(b"huge")
+    if taken is .Some(v) {
+        assert v.len() == 1_048_576
+        assert v[0] == 0xab
+        assert v[500] == 0x11
+    } else {
+        assert false
+    }
+    assert d.len() == 0
+}
+
+priv fn sweep(mut d: Dict, now: i64, budget: u64) -> u64 {
+    let gone: Vec<Vec<u8>> = []
+    d.expire_collect(now, budget, mut gone)
+}
+
+test "expiry storage, swap removal, budget sweep, next expiry" {
+    let d = fresh()
+    assert d.volatile == 0
+    assert d.expiries.len() == 0
+    assert d.next_expiry() is .None
+
+    assert d.set(b"a", b"1")
+    assert d.set(b"b", b"2")
+    assert d.set(b"c", b"3")
+    assert d.expiry(b"a") is .Some(0)
+    assert d.next_expiry() is .None
+    assert !d.clear_expiry(b"a")
+
+    assert d.set_expiry(b"a", 100)
+    assert d.set_expiry(b"b", 300)
+    assert d.set_expiry(b"c", 200)
+    assert d.volatile == 3
+    assert d.expiries.len() == 3
+    assert d.expiry(b"a") is .Some(100)
+    assert d.expiry(b"b") is .Some(300)
+    assert d.expiry(b"c") is .Some(200)
+    assert d.next_expiry() is .Some(100)
+    let hb = d.hash(b"b")
+    assert d.expiry_hashed(b"b", hb) is .Some(300)
+
+    // Overwriting a value keeps its expiry.
+    assert !d.set(b"a", b"new")
+    assert d.expiry(b"a") is .Some(100)
+    // Updating an existing expiry.
+    assert d.set_expiry(b"a", 50)
+    assert d.expiry(b"a") is .Some(50)
+    assert d.next_expiry() is .Some(50)
+
+    // Removing the middle entry moves the last entry's expiry with it.
+    assert d.remove(b"b")
+    assert d.len() == 2
+    assert d.volatile == 2
+    assert d.expiry(b"b") is .None
+    assert d.expiry(b"c") is .Some(200)
+    assert d.expiry(b"a") is .Some(50)
+    assert d.next_expiry() is .Some(50)
+
+    // clear_expiry on an existing key.
+    assert d.clear_expiry(b"c")
+    assert d.expiry(b"c") is .Some(0)
+    assert d.volatile == 1
+    assert d.next_expiry() is .Some(50)
+    assert d.clear_expiry(b"a")
+    assert d.volatile == 0
+    assert d.expiries.len() == 0
+    assert d.next_expiry() is .None
+
+    // now == 0 and budget == 0 do nothing.
+    assert d.set_expiry(b"a", 50)
+    assert d.set_expiry(b"c", 200)
+    assert sweep(mut d, 0, 100) == 0
+    assert sweep(mut d, 1000, 0) == 0
+    assert d.len() == 2
+
+    // Remove only what is due, and expire swaps the last entry's expiry too.
+    assert sweep(mut d, 60, 100) == 1
+    assert d.len() == 1
+    assert d.get(b"a") is .None
+    assert has(d, b"c", b"3")
+    assert d.expiry(b"c") is .Some(200)
+    assert d.volatile == 1
+    assert d.next_expiry() is .Some(200)
+    assert sweep(mut d, 199, 100) == 0
+    assert sweep(mut d, 200, 100) == 1
+    assert d.len() == 0
+    assert d.volatile == 0
+    assert d.expiries.len() == 0
+    assert d.next_expiry() is .None
+
+    // The budget limits a call; repeated calls finish the job.
+    let d2 = fresh()
+    for i in 0..8u64 {
+        let k = key8(i)
+        assert d2.set(k, val8(i))
+        assert d2.set_expiry(k, 10 + i.to_i64())
+    }
+    let removed_first = sweep(mut d2, 1000, 3)
+    assert removed_first <= 3
+    let calls = 0u64
+    while d2.len() != 0 && calls < 100 {
+        let r = sweep(mut d2, 1000, 2)
+        assert r <= 2
+        calls += 1
+    }
+    assert d2.len() == 0
+    assert d2.volatile == 0
+    assert calls < 100
+
+    // A busy dict with one due entry obeys the budget and wraps around.
+    let d3 = fresh()
+    for i in 0..20u64 {
+        let k = key8(i)
+        assert d3.set(k, val8(i))
+        if i == 17 { assert d3.set_expiry(k, 5) }
+    }
+    let steps = 0u64
+    while d3.len() == 20 && steps < 100 {
+        let _ = sweep(mut d3, 10, 1)
+        steps += 1
+    }
+    assert d3.len() == 19
+    assert d3.get(key8(17)) is .None
+}
+
+test "expiry times that keep changing" {
+    // Checked against a plain scan, with and without a slot table.
+    for size in [5u64, 400u64] {
+        let d = fresh()
+        let want: Vec<i64> = Vec.filled(size, 0)
+        for i in 0..size { assert d.set(key8(i), val8(i)) }
+        let r: u64 = 12345
+        for _ in 0..6000 {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let i = (r >> 33) % size
+            let at = ((r >> 20) % 50).to_i64()
+            assert d.set_expiry(key8(i), at)
+            want[i] = at
+            let first: i64 = 0
+            for w in want { if w != 0 && (first == 0 || w < first) { first = w } }
+            assert (d.next_expiry() ?? 0) == first
+            assert d.due.len() <= 64 + 2 * size
+        }
+        let gone: u64 = 0
+        for w in want { if w != 0 && w <= 25 { gone += 1 } }
+        assert sweep(mut d, 25, 1000) == gone
+        assert d.len() == size - gone
+        for i in 0..size { assert d.contains(key8(i)) == (want[i] == 0 || want[i] > 25) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn expiry_zero_cost(mut d: Dict) -> bool {
+    d.next_expiry() is .None && sweep(mut d, 1000, 100) == 0 && d.expiry(b"a") is .Some(0)
+}
+
+test "zero expiry path allocates nothing" {
+    let d = fresh()
+    assert d.set(b"a", b"1")
+    assert d.set(b"b", b"2")
+    assert d.volatile == 0
+    assert expiry_zero_cost(mut d)
+}
+
+test "scan downward cursor contract" {
+    let empty = fresh()
+    let (c0, xs0) = empty.scan(0, 10)
+    assert c0 == 0
+    assert xs0.len() == 0
+
+    let one = fresh()
+    assert one.set(b"k", b"v")
+    let (c1, xs1) = one.scan(0, 10)
+    assert c1 == 0
+    assert xs1.len() == 1
+    assert xs1[0] == 0
+    let (c1b, xs1b) = one.scan(0, 1)
+    assert c1b == 0
+    assert xs1b[0] == 0
+    // count 0 makes no progress.
+    let (c1z, xs1z) = one.scan(7, 0)
+    assert c1z == 7 && xs1z.len() == 0
+
+    let d = fresh()
+    for i in 0..17u64 {
+        let k = key8(i)
+        assert d.set(k, val8(i))
+    }
+    let seen = Vec.filled(17u64, 0u8)
+    let cursor = 0u64
+    let calls = 0u64
+    let expected = 17u64
+    let want_len = 5u64
+    while cursor != 0 || calls == 0 {
+        let (next, xs) = d.scan(cursor, want_len)
+        cursor = next
+        calls += 1
+        for idx in xs {
+            assert idx < 17
+            assert seen[idx] == 0
+            seen[idx] = 1
+        }
+        if calls > 10 { assert false; break }
+    }
+    assert calls == 4
+    for i in 0..17u64 { assert seen[i] == 1 }
+    assert expected == 17
+
+    // A cursor past the current end clamps to the end rather than trapping.
+    let (cx, xsx) = d.scan(1000, 1)
+    assert xsx.len() == 1
+    assert xsx[0] == 16
+    assert cx == 16
+
+    // scan_into clears and fills a caller buffer with the same cursor.
+    let out: Vec<u64> = [99, 99, 99, 99, 99, 99, 99]
+    let next = d.scan_into(0, 3, mut out)
+    assert next == 14
+    assert out.len() == 3
+    assert out[0] == 16 && out[1] == 15 && out[2] == 14
+}
+
+@derive(Copy)
+priv struct Rng {
+    s: u64
+}
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.s
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    r.s = x
+    x * 2685821657736338717u64
+}
+
+priv fn rng_of(seed: u64) -> Rng {
+    let s = (seed ^ 0x9e37_79b9_7f4a_7c15)
+    if s == 0 { Rng { s: 1 } } else { Rng { s } }
+}
+
+test "scan guarantee with concurrent inserts and removes" (seed: u64) {
+    let rng = rng_of(seed ^ 0xabcdef0123456789)
+    let d = fresh()
+    let initial: u64 = 40
+    let expected: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    for i in 0..initial {
+        let k = key8(i)
+        assert d.set(k, b"")
+        assert expected.insert(i)
+    }
+    let next_id = initial
+    let cursor = 0u64
+    let calls = 0u64
+    loop {
+        let count = 1 + (Rng.next(mut rng) % 12)
+        let (next, idxs) = d.scan(cursor, count)
+        for idx in idxs {
+            let (k, _v) = d.at(idx)
+            assert k.len() == 8
+            let id = key_id(k)
+            let _ = seen.insert(id)
+        }
+        cursor = next
+        calls += 1
+        let action = Rng.next(mut rng) % 4
+        if action == 0 {
+            let id = Rng.next(mut rng) % next_id
+            let k = key8(id)
+            if d.remove(k) {
+                assert expected.remove(id)
+            }
+        } else if action == 1 {
+            let id = next_id
+            next_id += 1
+            let k = key8(id)
+            let _ = d.set(k, b"new")
+        } else if action == 2 {
+            let id = Rng.next(mut rng) % (next_id + 25)
+            let k = key8(id)
+            if d.remove(k) {
+                let _ = expected.remove(id)
+            }
+        } else {
+            let id = Rng.next(mut rng) % next_id
+            let k = key8(id)
+            let _ = d.set(k, b"upd")
+        }
+        if cursor == 0 { break }
+        assert calls < 100000
+    }
+    // Every entry present for the entire scan (initial and never removed) was returned.
+    let checked = 0u64
+    for id in 0..initial {
+        if expected.contains(id) {
+            assert seen.contains(id)
+            checked += 1
+        }
+    }
+    assert checked > 0
+    assert calls < 100000
+}
+
+priv fn model_key(id: u64) -> Vec<u8> {
+    let x = id % 80
+    let out: Vec<u8> = Vec.with_capacity(9)
+    if x == 0 { return out }
+    if x == 1 {
+        out.push_byte(0)
+        out.push_byte(255)
+        return out
+    }
+    if x < 10 {
+        out.push_byte((x + 32) .to_u8())
+        return out
+    }
+    out.push_u64_le(x)
+    out
+}
+
+priv fn make_val(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push_byte((seed.wrapping_add(i.wrapping_mul(37)) & 0xff).to_u8())
+    }
+    out
+}
+
+priv fn model_value(m: Map<Vec<u8>, Vec<u8>>, k: [u8]) -> Option<Vec<u8>> {
+    let .Some(i) = std.Map.index_of_slice_opt(m, k) else { return .None }
+    .Some(std.Map.values_view(m)[i].clone())
+}
+
+priv fn model_eq(m: Map<Vec<u8>, Vec<u8>>, k: [u8], v: [u8]) -> bool {
+    let .Some(i) = std.Map.index_of_slice_opt(m, k) else { return false }
+    std.Map.values_view(m)[i].view_of().eq(v)
+}
+
+priv fn model_remove(mut m: Map<Vec<u8>, Vec<u8>>, k: [u8]) {
+    let .Some(i) = std.Map.index_of_slice_opt(m, k) else { return }
+    let mk = std.Map.keys_view(m)[i].clone()
+    let _ = std.Map.remove(mut m, mk)
+}
+
+priv fn dict_matches(d: Dict, m: Map<Vec<u8>, Vec<u8>>) -> bool {
+    if d.len() != std.Map.len(m) { return false }
+    for i in 0..d.len() {
+        let (k, v) = d.at(i)
+        if !model_eq(m, k, v) { return false }
+    }
+    for mk in std.Map.keys_view(m) {
+        let .Some(v) = d.get(mk.view_of()) else { return false }
+        if !model_eq(m, mk.view_of(), v) { return false }
+    }
+    true
+}
+
+priv fn model_run_ok(seed: u64, steps: u64) -> bool {
+    let d = fresh()
+    let m: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let rng = rng_of(seed)
+    for step in 0..steps {
+        let r = Rng.next(mut rng)
+        let op = r % 16
+        let id = Rng.next(mut rng) % 80
+        let key = model_key(id)
+        let vlen = Rng.next(mut rng) % 48
+        let val = make_val(vlen, Rng.next(mut rng))
+        if op < 5 {
+            let existed = std.Map.index_of_slice_opt(m, key) is .Some(_)
+            let added = false
+            if op == 0 {
+                let h = d.hash(key)
+                added = d.set_hashed(key, val, h)
+                let g = d.get_hashed(key, h)
+                if g is .Some(gv) {
+                    if !gv.eq(val) { return false }
+                } else {
+                    return false
+                }
+            } else {
+                added = d.set(key, val)
+            }
+            if added == existed { return false }
+            std.Map.insert(mut m, key.clone(), val.clone())
+        } else if op < 7 {
+            let got = d.get(key)
+            let want = model_value(m, key)
+            match got {
+                .None => if want is .Some(_) { return false },
+                .Some(gv) => {
+                    let .Some(wv) = want else { return false }
+                    if !gv.eq(wv.view_of()) { return false }
+                }
+            }
+        } else if op < 9 {
+            let want = std.Map.index_of_slice_opt(m, key) is .Some(_)
+            if d.contains(key) != want { return false }
+            let h = d.hash(key)
+            if d.contains_hashed(key, h) != want { return false }
+        } else if op < 11 {
+            let existed = std.Map.index_of_slice_opt(m, key) is .Some(_)
+            let removed = false
+            if op == 9 {
+                removed = d.remove(key)
+            } else {
+                let h = d.hash(key)
+                removed = d.remove_hashed(key, h)
+            }
+            if removed != existed { return false }
+            if existed { model_remove(mut m, key) }
+        } else if op < 13 {
+            let had = std.Map.index_of_slice_opt(m, key) is .Some(_)
+            let want = model_value(m, key)
+            let got: Option<Vec<u8>> = .None
+            if op == 11 {
+                got = d.take(key)
+            } else {
+                let h = d.hash(key)
+                got = d.take_hashed(key, h)
+            }
+            match got {
+                .None => if had { return false },
+                .Some(gv) => {
+                    let .Some(wv) = want else { return false }
+                    if !gv.view_of().eq(wv.view_of()) { return false }
+                }
+            }
+            if had { model_remove(mut m, key) }
+        } else if op == 13 {
+            let want = model_value(m, key)
+            if want is .Some(wv) {
+                if wv.len() > 0 {
+                    let vs = d.value_mut(key)
+                    if vs is .Some(mv) {
+                        if mv.len() != wv.len() { return false }
+                        mv[0] = mv[0] ^ 1u8
+                    } else {
+                        return false
+                    }
+                    let nw = wv.clone()
+                    nw[0] = nw[0] ^ 1u8
+                    std.Map.insert(mut m, key.clone(), move nw)
+                }
+            } else if d.value_mut(key) is .Some(_) {
+                return false
+            }
+        } else if op == 14 {
+            d.reserve(r % 8)
+            if d.len() != std.Map.len(m) { return false }
+        } else {
+            if step % 400 == 399 {
+                d.clear()
+                std.Map.clear(mut m)
+            }
+        }
+        if step % 250 == 249 && !dict_matches(d, m) { return false }
+    }
+    dict_matches(d, m)
+}
+
+test "model against std.Map with thousands of mixed operations" (seed: u64) {
+    assert model_run_ok(seed ^ 0x1234_5678_9abc_def0u64, 4000)
+}
+
+test "model property shrinks seeds on failure" {
+    verify.property(seed: 494, trials: 8, shrink_replays: 64) { mut t =>
+        let s: u64 = t.draw<u64>()
+        model_run_ok(s, 1000)
+    }
+}
+
+test "one million entries" {
+    let d = fresh()
+    d.reserve(1_000_000)
+    let n: u64 = 1_000_000
+    for i in 0..n {
+        let k = key8(i)
+        assert d.set(k, b"v")
+    }
+    assert d.len() == n
+    assert d.slots.len() >= 1_000_000
+    // Spot checks across the whole range.
+    let probes: [u64; 7] = [0, 1, 16, 17, 123_456, 999_998, 999_999]
+    for p in probes {
+        let k = key8(p)
+        assert has(d, k, b"v")
+    }
+    assert d.get(key8(1_000_000)) is .None
+    assert d.remove(key8(123_456))
+    assert !d.remove(key8(123_456))
+    assert d.len() == n - 1
+    assert d.get(key8(123_456)) is .None
+    assert has(d, key8(999_999), b"v")
+
+    // SCAN walks all remaining entries without losing or duplicating any.
+    let out_seen: Vec<u8> = Vec.filled(n, 0u8)
+    let cursor = 0u64
+    let calls = 0u64
+    while cursor != 0 || calls == 0 {
+        let (next, xs) = d.scan(cursor, 1000)
+        cursor = next
+        calls += 1
+        for idx in xs {
+            let (k, _v) = d.at(idx)
+            let id = key_id(k)
+            assert id < n
+            assert out_seen[id] == 0
+            out_seen[id] = 1
+        }
+        assert calls < 5000
+    }
+    let count = 0u64
+    for i in 0..n {
+        if i != 123_456 {
+            assert out_seen[i] == 1
+            count += 1
+        }
+    }
+    assert count == n - 1
+    d.clear()
+    assert d.len() == 0
+}
+
+test "a dict that loses its entries gives the memory back" {
+    let d = Dict.new(std.crypto.SipKey.from_bytes([3; 16]))
+    for i in 0..20000 {
+        let _ = d.set("key-$i-with-a-long-name", "v$i")
+        if i % 2 == 0 { let _ = d.set_expiry("key-$i-with-a-long-name", 5) }
+    }
+    let full = d.bytes_used()
+    for i in 20..20000 { assert d.remove("key-$i-with-a-long-name") }
+    assert d.len() == 20
+    assert d.bytes_used() < full / 100
+    for i in 0..20 {
+        assert d.get("key-$i-with-a-long-name") is .Some(v) && v.eq("v$i")
+        assert d.expiry("key-$i-with-a-long-name") == .Some(if i % 2 == 0 { 5 } else { 0 })
+    }
+}
+
+test "expiries follow fields that are removed, added again and moved" {
+    let d = fresh()
+    let want: Vec<i64> = []
+    for _ in 0..64u64 { want.push(-1) }
+    let x: u64 = 1
+    for step in 0..20000u64 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let k = (x >> 40) & 63
+        let at = ((x >> 20) & 1023).to_i64() + 1
+        match (x >> 50) & 7 {
+            0 | 1 => { let _ = d.remove(key8(k)); want[k] = -1 },
+            2 => if want[k] >= 0 { let _ = d.clear_expiry(key8(k)); want[k] = 0 },
+            3 | 4 => { let _ = d.set(key8(k), val8(k)); if want[k] < 0 { want[k] = 0 } },
+            _ => if want[k] >= 0 { let _ = d.set_expiry(key8(k), at); want[k] = at },
+        }
+        if step % 500 == 499 {
+            let gone: Vec<Vec<u8>> = []
+            d.expire_collect(at, 1000, mut gone)
+            let due: u64 = 0
+            for i in 0..64u64 { if want[i] > 0 && want[i] <= at { due += 1; want[i] = -1 } }
+            assert gone.len() == due
+        }
+        let first: i64 = 0
+        let n: u64 = 0
+        for i in 0..64u64 {
+            if want[i] >= 0 { n += 1 }
+            if want[i] > 0 && (first == 0 || want[i] < first) { first = want[i] }
+        }
+        assert d.len() == n
+        assert (d.next_expiry() ?? 0) == first
+    }
+}

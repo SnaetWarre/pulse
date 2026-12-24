@@ -1,0 +1,253 @@
+namespace pulse.cmd_zset
+
+// The expected replies were recorded from Redis 8.12.2.
+
+/// Runs `line`, whose words are the arguments (`""` is an empty one), and returns the raw reply.
+priv fn said(mut db: pulse.db.Db, line: str) -> Vec<u8> needs { std.test.Asserts } {
+    let req = std.bytes.Bytes.new()
+    let words: Vec<str> = []
+    for w in line.split(" ") { words.push(if w == "\"\"" { "" } else { w.clone() }) }
+    req.push_byte('*')
+    req.push_u64(words.len())
+    req.push_str("\r\n")
+    for w in words {
+        req.push_byte('$')
+        req.push_u64(w.len())
+        req.push_str("\r\n")
+        req.push_str(w)
+        req.push_str("\r\n")
+    }
+    let p = pulse.resp.Parser.new()
+    assert p.next(req.view_of()) is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec(mut db, p, req.view_of(), 1000, mut out)
+    out.view_of().to_vec()
+}
+
+priv fn says(mut db: pulse.db.Db, line: str, want: [u8]) needs { std.test.Asserts } {
+    assert said(mut db, line).view_of().eq(want)
+}
+
+test "zadd options and replies" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD z 1 a 2 b 3 c", b":3\r\n")
+    says(mut db, "ZADD z NX 9 a 4 d", b":1\r\n")
+    says(mut db, "ZADD z XX CH 5 a 7 q", b":1\r\n")
+    says(mut db, "ZADD z GT CH 4 a 6 b", b":1\r\n")
+    says(mut db, "ZADD z LT INCR 1 b", b"$-1\r\n")
+    says(mut db, "ZADD z GT INCR 1 b", b"$1\r\n7\r\n")
+    says(mut db, "ZADD z NX XX 1 a", b"-ERR XX and NX options at the same time are not compatible\r\n")
+    says(mut db, "ZADD z GT LT 1 a", b"-ERR GT, LT, and/or NX options at the same time are not compatible\r\n")
+    says(mut db, "ZADD z INCR 1 a 2 b", b"-ERR INCR option supports a single increment-element pair\r\n")
+    says(mut db, "ZADD z 1", b"-ERR wrong number of arguments for 'zadd' command\r\n")
+    says(mut db, "ZADD z x a", b"-ERR value is not a valid float\r\n")
+    says(mut db, "ZADD z nan a", b"-ERR value is not a valid float\r\n")
+    says(mut db, "ZADD z inf i", b":1\r\n")
+    says(mut db, "ZINCRBY z -inf i", b"-ERR resulting score is not a number (NaN)\r\n")
+    says(mut db, "ZRANGE z 0 -1 WITHSCORES", b"*10\r\n$1\r\nc\r\n$1\r\n3\r\n$1\r\nd\r\n$1\r\n4\r\n$1\r\na\r\n$1\r\n5\r\n$1\r\nb\r\n$1\r\n7\r\n$1\r\ni\r\n$3\r\ninf\r\n")
+}
+
+test "negative zero survives only in the reply of a small set" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZINCRBY z -0 a", b"$2\r\n-0\r\n")
+    says(mut db, "ZSCORE z a", b"$1\r\n0\r\n")
+    says(mut db, "ZADD z INCR -0 b", b"$2\r\n-0\r\n")
+    says(mut db, "ZUNION 1 z WEIGHTS -1 WITHSCORES", b"*4\r\n$1\r\na\r\n$2\r\n-0\r\n$1\r\nb\r\n$2\r\n-0\r\n")
+}
+
+test "score bounds are looser than scores" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD z -1 a 0 b 1 c", b":3\r\n")
+    says(mut db, "ZCOUNT z ( 1", b":1\r\n")
+    says(mut db, "ZCOUNT z \"\" 1", b":2\r\n")
+    says(mut db, "ZCOUNT z -1e999 (1e999", b":3\r\n")
+    says(mut db, "ZCOUNT z 0x0 1", b":2\r\n")
+    says(mut db, "ZCOUNT z x 1", b"-ERR min or max is not a float\r\n")
+    says(mut db, "ZCOUNT z ((1 2", b"-ERR min or max is not a float\r\n")
+    says(mut db, "ZRANGEBYSCORE z (-1 1 WITHSCORES LIMIT 1 5", b"*2\r\n$1\r\nc\r\n$1\r\n1\r\n")
+    says(mut db, "ZRANGE z 1 (-1 BYSCORE REV LIMIT 0 -1", b"*2\r\n$1\r\nc\r\n$1\r\nb\r\n")
+    says(mut db, "ZREMRANGEBYSCORE z (-1 (1", b":1\r\n")
+    says(mut db, "ZRANGE z 0 -1", b"*2\r\n$1\r\na\r\n$1\r\nc\r\n")
+}
+
+test "lex ranges" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD z 0 a 0 b 0 c 0 d", b":4\r\n")
+    says(mut db, "ZRANGEBYLEX z [b +", b"*3\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n")
+    says(mut db, "ZRANGEBYLEX z (b (d", b"*1\r\n$1\r\nc\r\n")
+    says(mut db, "ZREVRANGEBYLEX z + (b LIMIT 1 1", b"*1\r\n$1\r\nc\r\n")
+    says(mut db, "ZLEXCOUNT z - +", b":4\r\n")
+    says(mut db, "ZLEXCOUNT z b +", b"-ERR min or max not valid string range item\r\n")
+    says(mut db, "ZRANGE z [c - BYLEX REV", b"*3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n")
+    says(mut db, "ZREMRANGEBYLEX z [a (c", b":2\r\n")
+    says(mut db, "ZCARD z", b":2\r\n")
+}
+
+test "rank" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD z 1 a 2 b", b":2\r\n")
+    says(mut db, "ZRANK z b", b":1\r\n")
+    says(mut db, "ZREVRANK z b WITHSCORE", b"*2\r\n:0\r\n$1\r\n2\r\n")
+    says(mut db, "ZRANK z q", b"$-1\r\n")
+    says(mut db, "ZRANK z q WITHSCORE", b"*-1\r\n")
+    says(mut db, "ZRANK z a X", b"-ERR syntax error\r\n")
+}
+
+test "union, intersection and difference" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD x 1 a 2 b 3 c", b":3\r\n")
+    says(mut db, "ZADD y 10 b 20 c 30 d", b":3\r\n")
+    says(mut db, "ZUNION 2 x y WITHSCORES", b"*8\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$2\r\n12\r\n$1\r\nc\r\n$2\r\n23\r\n$1\r\nd\r\n$2\r\n30\r\n")
+    says(mut db, "ZINTER 2 x y WEIGHTS 2 0.5 WITHSCORES", b"*4\r\n$1\r\nb\r\n$1\r\n9\r\n$1\r\nc\r\n$2\r\n16\r\n")
+    says(mut db, "ZINTER 2 x y AGGREGATE MIN WITHSCORES", b"*4\r\n$1\r\nb\r\n$1\r\n2\r\n$1\r\nc\r\n$1\r\n3\r\n")
+    says(mut db, "ZINTER 2 x y AGGREGATE MAX WITHSCORES", b"*4\r\n$1\r\nb\r\n$2\r\n10\r\n$1\r\nc\r\n$2\r\n20\r\n")
+    says(mut db, "ZDIFF 2 x y WITHSCORES", b"*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    says(mut db, "ZUNIONSTORE x 2 x y", b":4\r\n")
+    says(mut db, "ZRANGE x 0 -1 WITHSCORES", b"*8\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$2\r\n12\r\n$1\r\nc\r\n$2\r\n23\r\n$1\r\nd\r\n$2\r\n30\r\n")
+    says(mut db, "ZINTERCARD 2 x y LIMIT 2", b":2\r\n")
+    says(mut db, "ZINTERCARD 2 x y LIMIT -1", b"-ERR LIMIT can't be negative\r\n")
+    says(mut db, "ZDIFFSTORE x 2 y y", b":0\r\n")
+    says(mut db, "EXISTS x", b":0\r\n")
+    says(mut db, "ZUNION 0 x", b"-ERR at least 1 input key is needed for 'zunion' command\r\n")
+    says(mut db, "ZUNION 3 x y", b"-ERR syntax error\r\n")
+    says(mut db, "ZINTER 1 y WEIGHTS q", b"-ERR weight value is not a float\r\n")
+    says(mut db, "ZUNIONSTORE x 1 y WITHSCORES", b"-ERR syntax error\r\n")
+}
+
+test "infinite weights" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD v 5 m", b":1\r\n")
+    says(mut db, "ZADD n 0 m 1 p", b":2\r\n")
+    says(mut db, "ZUNION 2 v n WEIGHTS 1 inf AGGREGATE MIN WITHSCORES", b"*4\r\n$1\r\nm\r\n$1\r\n0\r\n$1\r\np\r\n$3\r\ninf\r\n")
+    says(mut db, "ZINTER 2 v n WEIGHTS 1 inf AGGREGATE MIN WITHSCORES", b"*2\r\n$1\r\nm\r\n$1\r\n5\r\n")
+    says(mut db, "ZINTER 2 v n WEIGHTS 1 inf WITHSCORES", b"*2\r\n$1\r\nm\r\n$1\r\n0\r\n")
+    says(mut db, "ZINTER 1 n WEIGHTS inf WITHSCORES", b"*4\r\n$1\r\nm\r\n$1\r\n0\r\n$1\r\np\r\n$3\r\ninf\r\n")
+}
+
+test "pops" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD z 1 a 2 b 3 c 4 d", b":4\r\n")
+    says(mut db, "ZPOPMIN z", b"*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    says(mut db, "ZPOPMAX z 2", b"*4\r\n$1\r\nd\r\n$1\r\n4\r\n$1\r\nc\r\n$1\r\n3\r\n")
+    says(mut db, "ZPOPMIN z 0", b"*0\r\n")
+    says(mut db, "ZPOPMIN z -1", b"-ERR value is out of range, must be positive\r\n")
+    says(mut db, "ZMPOP 2 none z MIN COUNT 5", b"*2\r\n$1\r\nz\r\n*1\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    says(mut db, "EXISTS z", b":0\r\n")
+    says(mut db, "ZMPOP 1 z MIN", b"*-1\r\n")
+    says(mut db, "ZMPOP 0 z MIN", b"-ERR numkeys should be greater than 0\r\n")
+    says(mut db, "ZMPOP 1 z x", b"-ERR syntax error\r\n")
+    says(mut db, "ZMPOP 1 z MIN COUNT 0", b"-ERR count should be greater than 0\r\n")
+    says(mut db, "BZMPOP x 1 z x", b"-ERR syntax error\r\n")
+    says(mut db, "BZMPOP -1 1 z MIN", b"-ERR timeout is negative\r\n")
+    says(mut db, "BZMPOP x 0 z MIN", b"-ERR numkeys should be greater than 0\r\n")
+}
+
+test "zmove" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD s 1 a 2 b 3 c 4 d 5 e", b":5\r\n")
+    says(mut db, "ZADD t 9 a", b":1\r\n")
+    says(mut db, "ZMOVE s t MIN", b"*1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    says(mut db, "ZMOVE s t MAX COUNT 2", b"*2\r\n*2\r\n$1\r\ne\r\n$1\r\n5\r\n*2\r\n$1\r\nd\r\n$1\r\n4\r\n")
+    says(mut db, "ZMOVE s t BYSCORE (2 +inf COUNT 5", b"*1\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n")
+    says(mut db, "ZMOVE s s MIN", b"*-1\r\n")
+    says(mut db, "ZMOVE s t BYSCORE 1", b"-ERR wrong number of arguments for 'zmove' command\r\n")
+    says(mut db, "ZMOVE s t BYSCORE x 1", b"-ERR min or max is not a float\r\n")
+    says(mut db, "ZMOVE s t MIN COUNT 0", b"-ERR count should be greater than 0\r\n")
+    says(mut db, "ZMOVE s t MIN X 1", b"-ERR syntax error\r\n")
+    says(mut db, "ZMOVE s new BYSCORE -inf +inf", b"*1\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    says(mut db, "EXISTS s", b":0\r\n")
+    says(mut db, "ZRANGE t 0 -1 WITHSCORES", b"*8\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nc\r\n$1\r\n3\r\n$1\r\nd\r\n$1\r\n4\r\n$1\r\ne\r\n$1\r\n5\r\n")
+    says(mut db, "ZRANGE new 0 -1", b"*1\r\n$1\r\nb\r\n")
+    says(mut db, "ZMOVE s t MIN", b"*-1\r\n")
+}
+
+test "zmovemember" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD s 1 a 2 b 3 c 4 d", b":4\r\n")
+    says(mut db, "ZADD t 9 a", b":1\r\n")
+    says(mut db, "ZMOVEMEMBER s t NX MEMBERS 2 a b", b"*1\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    says(mut db, "ZMOVEMEMBER s t XX MEMBERS 2 a c", b"*1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    says(mut db, "ZMOVEMEMBER s t NX XX MEMBERS 1 a b", b"-ERR syntax error\r\n")
+    says(mut db, "ZMOVEMEMBER s t NX XX MEMBERS 1 a", b"-ERR XX and NX options at the same time are not compatible\r\n")
+    says(mut db, "ZMOVEMEMBER s t MEMBERS 0 a", b"-ERR Number of members must be a positive integer\r\n")
+    says(mut db, "ZMOVEMEMBER s t MEMBERS 3 a", b"-ERR The `num-members` parameter must match the number of arguments\r\n")
+    says(mut db, "ZMOVEMEMBER s t MEMBERS 3 c c d", b"*2\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n*2\r\n$1\r\nd\r\n$1\r\n4\r\n")
+    says(mut db, "EXISTS s", b":0\r\n")
+    says(mut db, "ZRANGE t 0 -1 WITHSCORES", b"*8\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n$1\r\nc\r\n$1\r\n3\r\n$1\r\nd\r\n$1\r\n4\r\n")
+}
+
+test "bzmove with something to move" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD s 1 a 2 b", b":2\r\n")
+    says(mut db, "BZMOVE s t MAX 0", b"*1\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    says(mut db, "BZMOVE s t MIN x", b"-ERR timeout is not a float or out of range\r\n")
+    says(mut db, "BZMOVE s t MIN 0 COUNT 4", b"*1\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    says(mut db, "EXISTS s", b":0\r\n")
+    says(mut db, "ZRANGE t 0 -1", b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+}
+
+test "scan cursors" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "ZADD z 1 a 2 b", b":2\r\n")
+    says(mut db, "ZSCAN z 0", b"*2\r\n$1\r\n0\r\n*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    says(mut db, "ZSCAN z -1", b"-ERR invalid cursor\r\n")
+    says(mut db, "ZSCAN z x", b"-ERR invalid cursor\r\n")
+    says(mut db, "ZSCAN none -1", b"-ERR invalid cursor\r\n")
+    says(mut db, "ZSCAN z 0 COUNT 0", b"-ERR syntax error\r\n")
+    says(mut db, "ZSCAN z 0 MATCH a*", b"*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$1\r\n1\r\n")
+    says(mut db, "ZSCAN z 0 NOSCORES", b"-ERR syntax error\r\n")
+}
+
+test "wrong types" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "SET s v", b"+OK\r\n")
+    says(mut db, "ZADD s 1 a", b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    says(mut db, "ZCOUNT s ( 1", b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    says(mut db, "ZUNION 1 s", b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    says(mut db, "ZRANGESTORE d s 0 -1", b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    says(mut db, "ZMOVE s d MIN", b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    says(mut db, "ZADD z 1 a", b":1\r\n")
+    says(mut db, "ZMOVE z s MIN", b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    says(mut db, "ZRANGESTORE s z 0 -1", b":1\r\n")
+    says(mut db, "ZRANGE s 0 -1", b"*1\r\n$1\r\na\r\n")
+}
+
+/// `head`, then `n` times `each` with its `#` replaced by the number of the turn.
+fn repeated(head: str, each: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(head)
+    for i in 0..n {
+        for j in 0..each.len {
+            if each.byte(j) == '#' { b.push_u64(1000 + i) } else { b.push_byte(each.byte(j)) }
+        }
+    }
+    b.to_str() ?? ""
+}
+
+test "more members at once than the compact form holds make it the large form from the first one" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    // The compact form drops the sign of a negative zero and the large one keeps it.
+    says(mut db, repeated("ZADD few", " -0 m#", 128), b":128\r\n")
+    says(mut db, "ZSCORE few m1000", b"$1\r\n0\r\n")
+    says(mut db, repeated("ZADD s", " -0 m#", 129), b":129\r\n")
+    says(mut db, "ZSCORE s m1000", b"$2\r\n-0\r\n")
+    says(mut db, "ZRANGESTORE d s 0 -1", b":129\r\n")
+    says(mut db, "ZSCORE d m1000", b"$2\r\n-0\r\n")
+    says(mut db, "ZRANGESTORE d s 0 127", b":128\r\n")
+    says(mut db, "ZSCORE d m1000", b"$1\r\n0\r\n")
+    says(mut db, "ZADD same 1 m", b":1\r\n")
+    says(mut db, repeated("ZADD same XX", " 1 m", 129), b":0\r\n")
+    says(mut db, "OBJECT ENCODING same", b"$5\r\nbtree\r\n")
+    let _ = said(mut db, "ZMOVE s moved BYSCORE -1 1")
+    says(mut db, "ZSCORE moved m1000", b"$2\r\n-0\r\n")
+}
+
+test "a hash request with more fields than the compact form holds, repeated ones included" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, repeated("HSET few", " f v", 512), b":1\r\n")
+    says(mut db, "OBJECT ENCODING few", b"$8\r\nlistpack\r\n")
+    says(mut db, repeated("HSET h", " f v", 513), b":1\r\n")
+    says(mut db, "OBJECT ENCODING h", b"$9\r\nhashtable\r\n")
+    says(mut db, repeated("HSETEX x FIELDS 513", " f v", 513), b":1\r\n")
+    says(mut db, "OBJECT ENCODING x", b"$9\r\nhashtable\r\n")
+}

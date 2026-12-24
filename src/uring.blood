@@ -19,32 +19,22 @@ priv fn op_data(op: u64, fd: i32) -> u64 {
     (op << 32) | fd.to_u64()
 }
 
-/// A client and the operations the kernel holds for it. The socket stays open until both finish.
-priv struct RingConn {
-    c: Conn
-    receiving: bool = false
-    cancelling: bool = false
-    /// The ring owns the replies being sent. No commands run meanwhile, so `c.outbox` stays empty.
-    sending: bool = false
-    /// Where in those replies the send started.
-    sent_from: u64 = 0
-}
-
 /// Serves until SIGINT or SIGTERM. Returns false if this kernel can't run it, before serving anyone.
 priv fn serve_uring(
     cfg: Config,
     listener: std.os.Fd,
     sig: std.sys.SignalWatcher,
-    mut db: pulse.db.Db,
+    mut ctx: pulse.ctx.Ctx,
     mut aof: Option<pulse.aof.Aof>,
     port: u16,
+    laddr: str,
 ) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(lnat) = std.sys.Net.native_fd(listener) else { return false }
     let .Some(sig_fd) = std.sys.Signals.poll_fd(sig) else { return false }
     let sig_raw = std.os.BorrowedFd.raw_fd(sig_fd)
     let .Some(ring) = std.sys.Uring.open(lnat) else { return false }
 
-    let conns: Vec<RingConn> = Vec.with_capacity(64)
+    let conns: Vec<Conn> = Vec.with_capacity(64)
     defer close_ring_conns(mut conns)
     // Defers run last to first: the ring lets go of the sockets before they close.
     defer std.sys.Uring.close(move ring)
@@ -69,7 +59,12 @@ priv fn serve_uring(
     while !stopped {
         let wait_for: u32 = if touched.len() > 0 { 0 } else { 1 }
         if !timer_set {
-            match next_timeout(aof.is_some(), db.volatile, accept_failed, next_sweep, next_sync, std.sys.Clock.now()) {
+            let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, accept_failed, next_sweep, next_sync, std.sys.Clock.now())
+            let capped = if ctx.blocked.len() > 0u64 {
+                let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+                cap_blocked_timeout(base, ctx, wall_ms)
+            } else { base }
+            match capped {
                 .None => {},
                 .Some(0) => wait_for = 0,
                 // A completion can come before the timer starts and make something due earlier. The cap
@@ -82,16 +77,19 @@ priv fn serve_uring(
             fail std.sys.io_of(-rc, "io_uring")
         }
         let now_ns = std.sys.Clock.now()
-        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        let wall_ns = std.sys.Clock.wall().ns
+        let now_ms = wall_ns / 1_000_000
+        ctx.now_ms = now_ms
+        ctx.db.set_clock(now_ms)
+        ctx.now_us = wall_ns / 1000
 
         if now_ns >= next_sweep {
-            if db.volatile > 0 {
-                let _ = db.sweep(now_ms, 20000)
-            }
+            ctx.db.tend(now_ms, 20000)
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             accept_failed = false
         }
 
+        serve_timeouts(mut ctx, mut conns, mut touched, now_ms, lim)
         loop {
             let done = ring.pop_cqe()
             if !done.ok {
@@ -101,11 +99,13 @@ priv fn serve_uring(
             let idx = done.user_data & FD_MASK
             let more = (done.flags & std.sys.URING_CQE_F_MORE) != 0
             if op == OP_RECV {
-                on_recv(mut ring, mut conns[idx], done, more, mut db, now_ms, lim)
-                queue_send(mut touched, mut conns[idx].c)
+                on_recv(mut ring, mut conns[idx], done, more, mut ctx, now_ms, lim)
+                queue_send(mut touched, mut conns[idx])
+                if ctx.db.news { settle(mut ctx, mut conns, mut touched, idx, now_ms, lim) }
             } else if op == OP_SEND {
-                on_send(mut ring, mut conns[idx], done.res, mut db, now_ms, lim)
-                queue_send(mut touched, mut conns[idx].c)
+                on_send(mut ring, mut conns[idx], done.res, mut ctx, now_ms, lim)
+                queue_send(mut touched, mut conns[idx])
+                if ctx.db.news { settle(mut ctx, mut conns, mut touched, idx, now_ms, lim) }
             } else if op == OP_ACCEPT {
                 accepting = false
                 if done.res < 0 {
@@ -116,11 +116,15 @@ priv fn serve_uring(
                     let fd = done.res
                     tune(ring, fd)
                     while conns.len() <= fd.to_u64() {
-                        conns.push(RingConn { c: conn_dead() })
+                        conns.push(conn_dead())
                     }
-                    conns[fd.to_u64()] = RingConn { c: conn_new(fd) }
+                    let nc = conn_new(fd)
+                    let sess = ctx.new_session("127.0.0.1:0", laddr)
+                    sess.fd = fd
+                    nc.session = sess
+                    conns[fd.to_u64()] = move nc
                     client_count += 1
-                    queue_send(mut touched, mut conns[fd.to_u64()].c)
+                    queue_send(mut touched, mut conns[fd.to_u64()])
                 }
             } else if op == OP_SIGNAL {
                 watching_signals = more
@@ -132,8 +136,9 @@ priv fn serve_uring(
             }
         }
 
+        if ctx.shutdown { stopped = true }
         if aof.is_some() {
-            append_aof(mut aof, mut db)?
+            append_aof(mut aof, mut ctx)?
             if now_ns >= next_sync {
                 sync_aof(mut aof)?
                 next_sync = advance(next_sync, now_ns, SYNC_NS)
@@ -155,10 +160,11 @@ priv fn serve_uring(
                 left += 1
                 continue
             }
-            conns[idx].c.queued = false
+            conns[idx].queued = false
             if finished(conns[idx]) {
+                ctx.remove_session(conns[idx].session.id)
                 close_raw(fd)
-                conns[idx] = RingConn { c: conn_dead() }
+                conns[idx] = conn_dead()
                 client_count -= 1
             }
         }
@@ -176,27 +182,27 @@ priv fn serve_uring(
         sync_aof(mut aof)?
     }
     for i in 0..conns.len() {
-        if conns[i].c.fd >= 0 && !conns[i].sending {
-            let _ = flush(mut conns[i].c, lim)
+        if conns[i].fd >= 0 && !conns[i].sending {
+            let _ = flush(mut conns[i], lim)
         }
     }
     true
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut r: RingConn, done: std.sys.UringCqe, more: bool, mut db: pulse.db.Db, now: i64, lim: Limits) {
+priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     if !more {
         r.receiving = false
         r.cancelling = false
     }
     if (done.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
         let buf = (done.flags >> 16).to_u16()
-        if done.res > 0 && !r.c.closing {
-            ring.copy_buf_into(buf, done.res.to_u32(), mut r.c.inbox)
+        if done.res > 0 && !r.closing {
+            ring.copy_buf_into(buf, done.res.to_u32(), mut r.inbox)
         }
         ring.recycle_buf(buf)
     }
     if done.res == 0 {
-        r.c.eof = true
+        r.eof = true
     } else if done.res < 0 {
         // Out of buffers or cancelled: settle_client receives again if it should.
         if done.res != -ENOBUFS && done.res != -ECANCELED && done.res != -std.os.EINTR && done.res != -std.os.EAGAIN {
@@ -204,71 +210,77 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: RingConn, done: std.sys.UringCqe
         }
         return
     }
-    run_client(mut r, mut db, now, lim)
+    run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn on_send(mut ring: std.sys.Uring, mut r: RingConn, res: i32, mut db: pulse.db.Db, now: i64, lim: Limits) {
+priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     let buf = ring.take_send_buf()
     r.sending = false
+    r.in_flight = 0
     if res <= 0 {
         drop_client(mut r)
         return
     }
+    if r.dropped { return }
     let at = r.sent_from + res.to_u64()
     if at < buf.len() {
-        r.c.outbox = move buf
-        r.c.out_at = at
+        if at > buf.len() / 2 {
+            buf.consume(at)
+            at = 0
+        }
+        // Messages may have come in during the send. They go after the rest of it.
+        buf.push_bytes(r.outbox.view_of())
+        r.outbox = move buf
+        r.out_at = at
         return
     }
-    if buf.cap() <= lim.output {
+    if r.outbox.len() == 0 && buf.cap() <= lim.output {
         buf.clear()
-        r.c.outbox = move buf
+        r.outbox = move buf
     }
-    r.c.paused = false
-    run_client(mut r, mut db, now, lim)
+    r.paused = false
+    run_client(mut r, mut ctx, now, lim)
 }
 
-/// The connection is broken, so nobody will read its replies.
-priv fn drop_client(mut r: RingConn) {
-    r.c.closing = true
-    r.c.outbox = std.bytes.Bytes.new()
-    r.c.out_at = 0
-}
-
-priv fn run_client(mut r: RingConn, mut db: pulse.db.Db, now: i64, lim: Limits) {
+priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     // Unsent replies from a short send must go first, or they could grow without limit.
-    if r.sending || r.c.paused || r.c.closing || r.c.out_at > 0 {
+    if r.sending || r.paused || r.closing || r.out_at > 0 {
         return
     }
-    process(mut r.c, mut db, now, lim)
-    if r.c.eof && !r.c.paused {
-        r.c.closing = true
+    if r.session.blocked && r.inbox.len() >= lim.input {
+        drop_client(mut r)
+        return
     }
+    process(mut r, mut ctx, now, lim)
 }
 
 /// Queues what the client needs next. Returns false if the ring had no room, to try again next turn.
-priv fn settle_client(mut ring: std.sys.Uring, mut r: RingConn, lim: Limits) -> bool needs { std.sys.Net } {
-    let fd = r.c.fd
+priv fn settle_client(mut ring: std.sys.Uring, mut r: Conn, lim: Limits) -> bool needs { std.sys.Net } {
+    let fd = r.fd
     let f = std.os.from_raw(fd)
     let ok = true
     if std.sys.Net.native_fd(f) is .Some(nat) {
-        if !r.sending && unsent(r.c) > 0 {
-            let from = r.c.out_at
-            let out = std.mem.replace(mut r.c.outbox, std.bytes.Bytes.new())
+        if !r.sending && unsent(r) > 0 {
+            let from = r.out_at
+            let size = unsent(r)
+            let out = std.mem.replace(mut r.outbox, std.bytes.Bytes.new())
             match ring.push_send(nat, move out, from, op_data(OP_SEND, fd)) {
                 .Queued => {
                     r.sending = true
+                    r.in_flight = size
                     r.sent_from = from
-                    r.c.out_at = 0
+                    r.out_at = 0
                 },
                 .Empty { buf } | .Full { buf } => {
-                    r.c.outbox = move buf
+                    r.outbox = move buf
                     ok = false
                 },
             }
         }
-        let busy = r.sending || r.c.paused
-        let want = !r.c.closing && !r.c.eof && (!busy || r.c.inbox.len() < lim.input)
+        // A client that doesn't read could keep a send waiting for ever.
+        if r.dropped && r.sending { ring.shutdown_rdwr(nat) }
+        let busy = r.sending || r.paused
+        let want = !r.closing && !r.eof && (!busy || r.inbox.len() < lim.input)
         if want && !r.receiving {
             if ring.push_recv_mshot(nat, op_data(OP_RECV, fd)) { r.receiving = true } else { ok = false }
         } else if !want && r.receiving && !r.cancelling {
@@ -279,8 +291,8 @@ priv fn settle_client(mut ring: std.sys.Uring, mut r: RingConn, lim: Limits) -> 
     ok
 }
 
-priv fn finished(r: RingConn) -> bool {
-    r.c.closing && !r.sending && !r.receiving && unsent(r.c) == 0
+priv fn finished(r: Conn) -> bool {
+    r.closing && !r.sending && !r.receiving && unsent(r) == 0
 }
 
 priv fn push_signal(mut ring: std.sys.Uring, raw: i32) -> bool needs { std.sys.Net } {
@@ -301,10 +313,10 @@ priv fn tune(ring: std.sys.Uring, fd: i32) needs { std.sys.Net } {
     let _ = std.os.into_raw(move f)
 }
 
-priv fn close_ring_conns(mut conns: Vec<RingConn>) needs { std.sys.Net } {
+priv fn close_ring_conns(mut conns: Vec<Conn>) needs { std.sys.Net } {
     for i in 0..conns.len() {
-        if conns[i].c.fd >= 0 {
-            close_raw(conns[i].c.fd)
+        if conns[i].fd >= 0 {
+            close_raw(conns[i].fd)
         }
     }
 }

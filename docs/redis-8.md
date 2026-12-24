@@ -1,0 +1,135 @@
+# Redis 8 compatibility: design contract
+
+Goal: a client can't tell Pulse from Redis 8.12.2, and Pulse is faster. Every worker reads this file and `NOTES.md` first. Change a shared interface only here and everywhere it is used, in one commit.
+
+## Rules
+
+- **Never open, search for or copy Redis source code or its test suite.** That includes Valkey, KeyDB and Lua's C source. Use redis.io documentation, `COMMAND DOCS`, public papers and format descriptions, and the behaviour of the running reference server.
+- The reference server decides. If the docs and `$REDIS8/redis-server` disagree, match the server, including error texts, reply types in RESP2 and RESP3, and argument-check order.
+- Never weaken or skip a test. Report what does not work.
+- Don't guess Blood syntax. Use `blood guide`, `blood show`, `blood map` and real code in the Blood repository.
+- Client input must never trap: no unchecked `+ - *`, narrowing conversion or index on a value a client controls. Bound memory and recursion.
+- Speed is a feature. No allocation per request on hot paths (`GET SET INCR LPUSH RPUSH LPOP RPOP HSET SADD ZADD MSET LRANGE XADD`), no copy that a view can replace, no linear scan where the structure can avoid it.
+- One owner per file. Tests live beside the module as `<module>_tests.blood`.
+
+## Layers
+
+1. Pure modules: data structures and codecs. No I/O, no clock, no knowledge of commands or replies.
+2. `db.blood`: the keyspace. It owns entries, expiry, and the hooks for watched keys, blocked clients, keyspace events and the change log.
+3. `cmd_<family>.blood`: one file per command family. It parses arguments, calls the keyspace and writes replies.
+4. `server.blood` and `uring.blood`: sockets. They know nothing about commands except that one can block, close or push.
+
+## Pure modules
+
+`Dict` in `dict.blood` (hashes, sets, the member index of sorted sets, and later the keyspace):
+
+- An `entries` array and an open-addressing `slots` table, like `db.blood` today. The key and the value share one `blob`. Keyed SipHash.
+- Remove swaps the last entry into the hole. Scan walks indexes **downwards**: cursor 0 starts at the end, and the returned cursor is the next index to visit plus one, 0 when done. An entry that moves was already visited or will be, so SCAN's guarantee holds with no extra state.
+- Random pick is an array index. Optional expiry per entry, with a count so that dicts without any pay nothing.
+- Compact form for small dicts: no slot table up to 16 entries, compare hashes linearly.
+
+`ZSet` in `zset.blood`: order by (score, member bytes), with rank, range by rank, score and lex, from both ends, all O(log n). Prefer a B+ tree with counts over a skip list, for the cache. Scores are doubles: `-0.0` equals `0.0`, no NaN.
+
+`Stream` in `stream.blood`: entries by 128-bit ID, consumer groups, pending lists, trimming.
+
+`lua/`: a Lua 5.1 interpreter with a step budget and a memory limit, and a host-function hook for `redis.call`.
+
+`glob`, `num`, `sha1`, `crc`, `hll`, `lzf`: one file each.
+
+## Command table
+
+`table.blood` lists every command of the reference: name, arity, flags, key positions, ACL categories, and a numeric id. `COMMAND`, `COMMAND INFO`, `COMMAND GETKEYS`, ACL checks, cluster key checks and arity errors all read it. Hot commands keep the direct `u64` name match.
+
+## Command context
+
+A handler gets the server state, the client session, the arguments as views, and the reply buffer. Through the context it can:
+
+- reply with functions that choose RESP2 or RESP3 from the session (`null`, `map`, `set`, `double`, `bool`, `push`, `verbatim`, `big_number`);
+- record a change. The default is the command as received. A handler with a random or time-based result records the deterministic form instead. The append-only file and replicas get the same bytes;
+- say that a key changed, which marks watching clients, wakes blocked ones and emits the keyspace event;
+- block the client on keys until a deadline, with a retry when one of them changes.
+
+The same handler runs for a socket, `EXEC`, a script, replay and a replica link. It must not care which.
+
+## How to add a command
+
+`src/table.blood` holds every Redis 8.12.2 command and subcommand. `tools/gen_table.py` generates it from the reference's own dumps. `cmd.blood` has already checked the name, argument count, subcommand, login, loading state and MULTI before it calls `dispatch` in `cmd_<family>.blood`. That function matches on the command's number:
+
+```blood
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_STRLEN => strlen(mut ctx, mut ses, p, buf, now, mut out)?,
+        _ => return .None,
+    })
+}
+
+fn strlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let n: u64 = if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) { v.len() } else { 0 }
+    pulse.resp.integer(mut out, n.to_i64())
+    .Continue
+}
+```
+
+- A subcommand has its own number: `C_OBJECT_ENCODING`, `C_CLIENT_NO_EVICT`. Returning `.None` replies that Pulse doesn't support the command yet.
+- Don't check the argument count again when the table's arity already covers it. Don't look at the command's name.
+- `WrongType` propagates with `?`. Dispatch drops whatever the handler wrote to `out` and replies `WRONGTYPE`. For any other error, `return pulse.cmd.fail_with(mut out, "ERR ...")` or one of the `reply_*` functions, before changing anything.
+- `p.arg(buf, i)` is a view. Copy it only to store it.
+
+### Values
+
+A key's value lives in the pool of its type: `ctx.db.lists`, `hashes`, `sets`, `zsets`, `streams`. A new type adds a pool and an arm in `release` and `new_value` in `db.blood`.
+
+- `ctx.db.look(k, .Set, now)?` finds a value and returns `Option<Found>`. Its `id` is the position in the pool: `ctx.db.sets.at[f.id].map`.
+- `ctx.db.make(k, .Set, now)?` also creates an empty value when there is no such key.
+- `ctx.db.replace(k, .Set)` drops what was there, for `STORE` commands.
+- `ctx.db.drop_found(f)` removes a key whose value became empty. An empty list, hash, set or sorted set never stays.
+- A `Found` is good until the keyspace changes. Creating or removing any other key can move entries, so look again after that; `id` stays right.
+
+### Changes
+
+After a change, in this order:
+
+```blood
+ctx.changed(k)                                   // logs the request, wakes blocked clients, marks watchers
+ctx.event(pulse.ctx.EV_SET, "sadd", k)           // keyspace event
+if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
+```
+
+`ctx.touched()` instead of `ctx.changed(k)` only logs the request. It is for changes that Redis does not count for `WATCH`, such as what a consumer group has read.
+
+The log gets the request as received. When the result depends on time, chance or the state of the key, log the outcome instead: `ctx.prop_start()`, `ctx.prop_array(3)`, `ctx.prop_bulk(...)`, `ctx.prop_i64(...)`. Several requests in a row are fine.
+
+Loading the log calls the same handler with `now` at 0 and `ctx.replay` true, and stops at an error reply. So a logged request never fails, never holds a relative time, and needs no other special case.
+
+### Blocking
+
+Try the command first. With nothing to return, and outside `ses.in_exec`, call `pulse.cmd.wait_for`, which reads the timeout and registers the client, and return without a reply. `kind` is the type of value the command waits for, or `.None` to try again after any change. The server runs the same request again when `ctx.changed` names one of the keys and it holds a value of that type. The first deadline stays. A wait that runs out gets a null array.
+
+Messages, expired-key events and waiting clients are served between two commands: `ctx.db.news` tells the server loop that there is something to do, and it returns to the client whose command caused it afterwards. This keeps the order that Redis has.
+
+### Replies
+
+`pulse.resp` has `array`, `bulk`, `integer`, `simple` and `error`, and functions that follow `ses.resp`: `null`, `null_bulk_resp`, `null_array_resp`, `map`, `set`, `bool`, `double`, `push`, `verbatim`, `big_number`.
+
+### Done means
+
+1. `blood check && blood lint && blood test && blood test --release`, and `tests/integration.py` with both `--network io_uring` and `--network epoll`.
+2. Every case of the family passes in `python3 tests/compat/run.py --pulse BIN --score --family F`, and a run with `--fuzz`.
+3. Unit tests beside the module in `cmd_<family>_tests.blood`. Plant a bug in each branch and see a test fail.
+4. The hot commands of the family are measured against the reference server, and the numbers are in the report.
+
+## What differs from Redis
+
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, sorted set, stream and key commands.
+
+- `DUMP`, `RESTORE`, `RESTORE-ASKING` and `MIGRATE` are missing. So is the set type, and with it the options of `SORT` and `ZUNIONSTORE` that read a set.
+- `SCAN`, `HSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
+- `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed.
+- `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.
+- With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
+- The largest negative count of `HRANDFIELD` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
+- `CONFIG SET` accepts only UTF-8 text, also for `requirepass`.
+- `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.
+- A floating-point argument of more than about 5,000 characters is refused.
+- `LSET` and `LINSERT` move the items between that place and the nearer end. In the middle of a list of 100,000 items, `LSET` takes 0.7 ms, and 0.01 ms in Redis.
+- `COPY` of a list with 1,000 short items takes about 12 times as long as in Redis, because Pulse allocates every item.

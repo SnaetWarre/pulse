@@ -1,0 +1,2247 @@
+/// Tests for streams: IDs, blocks, trimming, groups, pending lists and IDMP.
+namespace pulse.stream
+
+priv fn fresh() -> Stream {
+    let key = std.crypto.SipKey.from_bytes([7; 16])
+    Stream.new(key)
+}
+
+priv fn fa(name: [u8], value: [u8]) -> FieldArg {
+    FieldArg { name, value }
+}
+
+priv fn add_one(mut s: Stream, mode: IdMode, name: [u8], value: [u8], now: i64) -> Id fails {
+    MustBeGreaterThanZero, EqualOrSmaller, Exhausted, EmptyProducerId, EmptyIdempotentId, IdmpNeedsAutoId
+} {
+    let fs: Vec<FieldArg> = [fa(name, value)]
+    s.add(mode, fs.view_of(), AddOpts.new(), now)?
+}
+
+priv fn lag_of(s: Stream, name: [u8]) -> Option<i64> {
+    let .Some(g) = s.group_info(name) else { return .None }
+    g.lag
+}
+
+priv fn er_of(s: Stream, name: [u8]) -> Option<i64> {
+    let .Some(g) = s.group_info(name) else { return .None }
+    g.entries_read
+}
+
+priv fn field_eq(e: Entry, idx: u64, name: [u8], value: [u8]) -> bool {
+    if idx >= e.fields.len() { return false }
+    e.fields[idx].name.view_of().eq(name) && e.fields[idx].value.view_of().eq(value)
+}
+
+test "id parsing, ordering, increment and decrement" {
+    assert Id.parse(b"1-2") == .Some(Id { ms: 1, seq: 2 })
+    assert Id.parse(b"1") == .Some(Id { ms: 1, seq: 0 })
+    assert Id.parse(b" 1-2") == .Some(Id { ms: 1, seq: 2 })
+    assert Id.parse(b"+1-+2") == .Some(Id { ms: 1, seq: 2 })
+    assert Id.parse(b"01-002") == .Some(Id { ms: 1, seq: 2 })
+    assert Id.parse(b"18446744073709551615-18446744073709551615") == .Some(Id.max())
+    assert Id.parse(b"18446744073709551616-0") is .None
+    assert Id.parse(b"1-") is .None
+    assert Id.parse(b"-1") is .None
+    assert Id.parse(b"1-2-3") is .None
+    assert Id.parse(b"1-2 ") is .None
+    assert Id.parse(b"") is .None
+    assert Id.parse_incomplete(b"3", true) == .Some(Id { ms: 3, seq: 18446744073709551615 })
+    assert Id.parse_incomplete(b"3", false) == .Some(Id { ms: 3, seq: 0 })
+    assert Id.min() < Id { ms: 0, seq: 1 }
+    assert Id { ms: 1, seq: 0 } < Id { ms: 1, seq: 1 }
+    assert Id { ms: 0, seq: 18446744073709551615 } < Id { ms: 1, seq: 0 }
+    assert Id { ms: 1, seq: 18446744073709551615 }.increment() == .Some(Id { ms: 2, seq: 0 })
+    assert Id.max().increment() is .None
+    assert Id { ms: 2, seq: 0 }.decrement() == .Some(Id { ms: 1, seq: 18446744073709551615 })
+    assert Id.min().decrement() is .None
+    assert Id.to_str(Id { ms: 12, seq: 34 }) == "12-34"
+    assert Id.to_str(Id.max()) == "18446744073709551615-18446744073709551615"
+}
+
+test "range bound parsing, exclusive and special endpoints" {
+    assert Id.parse_bound(b"-", false)? == Id.min()
+    assert Id.parse_bound(b"+", false)? == Id.max()
+    assert Id.parse_bound(b"1", true)? == Id { ms: 1, seq: 18446744073709551615 }
+    assert Id.parse_bound(b"1", false)? == Id { ms: 1, seq: 0 }
+    assert Id.parse_bound(b"(1", false)? == Id { ms: 1, seq: 1 }
+    assert Id.parse_bound(b"(1", true)? == Id { ms: 1, seq: 18446744073709551614 }
+    assert Id.parse_bound(b"(0-0", false)? == Id { ms: 0, seq: 1 }
+    let bad_end = try { let _ = Id.parse_bound(b"(0-0", true)?; false } catch { InvalidEndId { .. } => true, _ => ? }
+    assert bad_end
+    let bad_start = try { let _ = Id.parse_bound(b"(18446744073709551615-18446744073709551615", false)?; false } catch { InvalidStartId { .. } => true, _ => ? }
+    assert bad_start
+    let bad = try { let _ = Id.parse_bound(b"((1", false)?; false } catch { InvalidId { .. } => true, _ => ? }
+    assert bad
+}
+
+test "add modes, failure cases, lookup and ordering" {
+    let s = fresh()
+    let id1 = add_one(mut s, .Auto, b"f", b"a", 1000)?
+    assert id1 == Id { ms: 1000, seq: 0 }
+    let id2 = add_one(mut s, .Auto, b"f", b"b", 1000)?
+    assert id2 == Id { ms: 1000, seq: 1 }
+    let id3 = add_one(mut s, .AutoSeq { ms: 1000 }, b"f", b"c", 1000)?
+    assert id3 == Id { ms: 1000, seq: 2 }
+    let id4 = add_one(mut s, .AutoSeq { ms: 2000 }, b"f", b"d", 1000)?
+    assert id4 == Id { ms: 2000, seq: 0 }
+    let lower = try { let _ = add_one(mut s, .AutoSeq { ms: 1500 }, b"f", b"x", 1000)?; false } catch { EqualOrSmaller { .. } => true, _ => ? }
+    assert lower
+    let zero = try { let _ = add_one(mut s, .Explicit { id: Id.min() }, b"f", b"x", 1000)?; false } catch { MustBeGreaterThanZero { .. } => true, _ => ? }
+    assert zero
+    let eq = try { let _ = add_one(mut s, .Explicit { id: Id { ms: 2000, seq: 0 } }, b"f", b"x", 1000)?; false } catch { EqualOrSmaller { .. } => true, _ => ? }
+    assert eq
+    assert s.entry(Id { ms: 2000, seq: 0 }) is .Some(_)
+    assert s.entry(Id { ms: 3, seq: 0 }) is .None
+    let last = s.last_entry()
+    assert last is .Some(_)
+    let got = s.read_after(Id { ms: 1000, seq: 1 }, 10)
+    assert got.len() == 2
+    assert got[0].id == Id { ms: 1000, seq: 2 }
+    // Future last ID carries into the next millisecond for auto IDs.
+    let s2 = fresh()
+    let _ = add_one(mut s2, .Explicit { id: Id { ms: 5000, seq: 18446744073709551615 } }, b"f", b"v", 1000)?
+    let carried = add_one(mut s2, .Auto, b"f", b"w", 1000)?
+    assert carried == Id { ms: 5001, seq: 0 }
+    // At the maximum ID no append is possible.
+    let s3 = fresh()
+    let _ = add_one(mut s3, .Explicit { id: Id.max() }, b"f", b"v", 0)?
+    let exhausted = try { let _ = add_one(mut s3, .Auto, b"f", b"x", 0)?; false } catch { Exhausted { .. } => true, _ => ? }
+    assert exhausted
+    let exhausted2 = try { let _ = add_one(mut s3, .Explicit { id: Id { ms: 1, seq: 1 } }, b"f", b"x", 0)?; false } catch { Exhausted { .. } => true, _ => ? }
+    assert exhausted2
+    let zero_after_max = try { let _ = add_one(mut s3, .Explicit { id: Id.min() }, b"f", b"x", 0)?; false } catch { MustBeGreaterThanZero { .. } => true, _ => ? }
+    assert zero_after_max
+}
+
+test "range forwards and backwards with count and binary fields" {
+    let s = fresh()
+    let empty: [u8] = []
+    let binary: [u8] = b"\x00\xff\x01"
+    let fs: Vec<FieldArg> = [fa(b"a", empty), fa(b"a", binary), fa(b"", b"empty-name")]
+    let _ = s.add(.Explicit { id: Id { ms: 1, seq: 0 } }, fs.view_of(), AddOpts.new(), 0)?
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 2, seq: 5 } }, b"f", b"v", 0)?
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 3, seq: 0 } }, b"f", b"z", 0)?
+    assert s.len() == 3
+    let all = s.range(Id.min(), Id.max(), false, 0)
+    assert all.len() == 3
+    assert all[0].id == Id { ms: 1, seq: 0 }
+    assert field_eq(all[0], 0, b"a", empty)
+    assert field_eq(all[0], 1, b"a", binary)
+    assert field_eq(all[0], 2, b"", b"empty-name")
+    assert s.first_id() == .Some(Id { ms: 1, seq: 0 })
+    assert s.last_entry_id() == .Some(Id { ms: 3, seq: 0 })
+    let two = s.range(Id.min(), Id.max(), false, 2)
+    assert two.len() == 2
+    let rev = s.range(Id.min(), Id.max(), true, 0)
+    assert rev.len() == 3
+    assert rev[0].id == Id { ms: 3, seq: 0 }
+    assert rev[2].id == Id { ms: 1, seq: 0 }
+    let mid = s.range(Id { ms: 1, seq: 1 }, Id { ms: 2, seq: 5 }, false, 0)
+    assert mid.len() == 1
+    assert mid[0].id == Id { ms: 2, seq: 5 }
+}
+
+test "delete, trim exact, truncate whole blocks and max deleted" {
+    let s = fresh()
+    for i in 1..251 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    assert s.len() == 250
+    assert s.block_count() == 3
+    assert s.bytes_used() > 0
+    assert s.del([Id { ms: 1, seq: 0 }, Id { ms: 1, seq: 0 }, Id { ms: 999, seq: 0 }]) == 1
+    assert s.max_deleted_id() == Id { ms: 1, seq: 0 }
+    assert s.first_id() == .Some(Id { ms: 2, seq: 0 })
+    let tr = s.trim(TrimSpec { kind: .MaxLen { max: 50 }, approx: false }, .KeepRef)
+    assert tr == 199
+    assert s.len() == 50
+    assert s.first_id() == .Some(Id { ms: 201, seq: 0 })
+    // Trimming does not advance max-deleted-entry-id in Redis 8.12.2.
+    assert s.max_deleted_id() == Id { ms: 1, seq: 0 }
+    let tr2 = s.trim(TrimSpec { kind: .MinId { min: Id { ms: 240, seq: 0 } }, approx: false }, .KeepRef)
+    assert tr2 == 39
+    assert s.len() == 11
+    assert s.first_id() == .Some(Id { ms: 240, seq: 0 })
+    assert s.del([Id { ms: 240, seq: 0 }]) == 1
+    assert s.max_deleted_id() == Id { ms: 240, seq: 0 }
+    let approx = s.trim(TrimSpec { kind: .MaxLen { max: 10 }, approx: true }, .KeepRef)
+    assert approx == 0
+    let last = s.last_entry()
+    assert last is .Some(_)
+}
+
+test "blocks split at 100 entries and 4 KiB, and whole blocks disappear" {
+    let s = fresh()
+    let fields: Vec<FieldArg> = [fa(b"f", b"v")]
+    for i in 1..=205 {
+        let _ = s.add(.Explicit { id: Id { ms: i, seq: 0 } }, fields.view_of(), AddOpts.new(), 0)?
+    }
+    assert s.block_count() == 3
+    assert s.len() == 205
+    // Deleting every entry of the first block removes it and advances the first ID.
+    for i in 1..=100 {
+        assert s.del([Id { ms: i, seq: 0 }]) == 1
+    }
+    assert s.block_count() == 2
+    assert s.first_id() == .Some(Id { ms: 101, seq: 0 })
+    // Big values each get their own block once the 4 KiB threshold is crossed.
+    let big: Vec<u8> = Vec.filled(3000, 65u8)
+    let s2 = fresh()
+    let f2: Vec<FieldArg> = [fa(b"f", big.view_of())]
+    let _ = s2.add(.Explicit { id: Id { ms: 1, seq: 0 } }, f2.view_of(), AddOpts.new(), 0)?
+    let _ = s2.add(.Explicit { id: Id { ms: 2, seq: 0 } }, f2.view_of(), AddOpts.new(), 0)?
+    assert s2.len() == 2
+    assert s2.block_count() == 2
+    let got = s2.range(Id.min(), Id.max(), false, 0)
+    assert got.len() == 2
+    assert got[0].fields[0].value.len() == 3000
+    assert got[1].fields[0].value[0] == 65u8
+}
+
+test "xsetid validation and idmp upgrade" {
+    let s = fresh()
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 1, seq: 1 } }, b"f", b"v", 0)?
+    let too_small_max = try { s.set_id(Id.min(), .None, .None)?; false } catch { SetIdTooSmallTop { .. } => true, _ => ? }
+    assert too_small_max
+    s.set_id(Id { ms: 5, seq: 5 }, .None, .None)?
+    assert s.last_id() == Id { ms: 5, seq: 5 }
+    assert s.entries_added() == 1
+    s.set_id(Id { ms: 5, seq: 5 }, .Some(10), .Some(Id { ms: 2, seq: 2 }))?
+    assert s.entries_added() == 10
+    assert s.max_deleted_id() == Id { ms: 2, seq: 2 }
+    // Omitting max-deleted preserves it; setting a lower ID below max-deleted fails.
+    s.set_id(Id { ms: 6, seq: 0 }, .None, .None)?
+    assert s.max_deleted_id() == Id { ms: 2, seq: 2 }
+    let small_md = try { s.set_id(Id { ms: 0, seq: 0 }, .None, .None)?; false } catch { SetIdTooSmallMaxDeleted { .. } => true, _ => ? }
+    assert small_md
+    let above = try { s.set_id(Id { ms: 7, seq: 0 }, .None, .Some(Id { ms: 8, seq: 0 }))?; false } catch { SetIdMaxDeletedAboveLast { .. } => true, _ => ? }
+    assert above
+    let small_entries = try { s.set_id(Id { ms: 7, seq: 0 }, .Some(0), .None)?; false } catch { SetIdEntriesTooSmall { .. } => true, _ => ? }
+    assert small_entries
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 7, seq: 1 } }, b"f", b"w", 0)?
+    assert s.last_id() == Id { ms: 7, seq: 1 }
+}
+
+test "groups: create, setid, consumers, lag and read new" {
+    let s = fresh()
+    for i in 1..=5u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s.group_create(b"g", Id.min(), .None)?
+    assert s.group_exists(b"g")
+    let dup = try { s.group_create(b"g", Id.min(), .None)?; false } catch { GroupExists { .. } => true }
+    assert dup
+    let gi = s.group_info(b"g") ?? GroupSummaryInfo { name: [], consumers: 0, pending: 0, last_delivered: Id.min(), entries_read: .None, lag: .None }
+    assert gi.entries_read is .None
+    assert gi.lag == .Some(5)
+    // Reading two entries advances last-delivered and the logical read counter.
+    let got = s.read_group_new(b"g", b"c1", 2, false, 100)?
+    assert got.len() == 2
+    assert got[0].id == Id { ms: 1, seq: 0 }
+    assert s.group_last_id(b"g") == .Some(Id { ms: 2, seq: 0 })
+    let gi2 = s.group_info(b"g") ?? gi
+    assert gi2.entries_read == .Some(2)
+    assert gi2.lag == .Some(3)
+    assert gi2.pending == 2
+    assert gi2.consumers == 1
+    let sum = s.xpending_summary(b"g")?
+    assert sum.count == 2
+    assert sum.min == .Some(Id { ms: 1, seq: 0 })
+    assert sum.max == .Some(Id { ms: 2, seq: 0 })
+    assert sum.consumers.len() == 1
+    assert sum.consumers[0].name.view_of().eq(b"c1")
+    assert sum.consumers[0].count == 2
+    let det = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 100)?
+    assert det.len() == 2
+    assert det[0].id == Id { ms: 1, seq: 0 }
+    assert det[0].owner.view_of().eq(b"c1")
+    assert det[0].idle == 0
+    assert det[0].count == 1
+    // A new consumer reads the rest and lag reaches zero.
+    let got2 = s.read_group_new(b"g", b"c2", 10, false, 200)?
+    assert got2.len() == 3
+    let gi3 = s.group_info(b"g") ?? gi
+    assert gi3.entries_read == .Some(5)
+    assert gi3.lag == .Some(0)
+}
+
+test "group history, NOACK, pending read, ack and delconsumer" {
+    let s = fresh()
+    for i in 1..=3u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    // NOACK advances the group without creating PEL entries.
+    s.group_create(b"g", Id.min(), .None)?
+    let got = s.read_group_new(b"g", b"c", 2, true, 50)?
+    assert got.len() == 2
+    assert s.group_last_id(b"g") == .Some(Id { ms: 2, seq: 0 })
+    assert s.xpending_summary(b"g")?.count == 0
+    // Normal read puts 3 in the PEL, history returns it and bumps count/time.
+    let got2 = s.read_group_new(b"g", b"c", 10, false, 100)?
+    assert got2.len() == 1
+    let hist = s.read_group_history(b"g", b"c", Id.min(), 10, 200)?
+    assert hist.len() == 1
+    assert hist[0].id == Id { ms: 3, seq: 0 }
+    assert hist[0].claimed == false
+    let entry = hist[0].entry ?? Entry { id: Id.min(), fields: [] }
+    assert field_eq(entry, 0, b"f", b"v")
+    let det = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 200)?
+    assert det.len() == 1
+    assert det[1 - 1].count == 2
+    assert det[0].idle == 0
+    // History with an ID at or above the pending ID returns nothing for that consumer.
+    let hist_none = s.read_group_history(b"g", b"c", Id { ms: 3, seq: 0 }, 10, 300)?
+    assert hist_none.len() == 0
+    // Delete the stream entry; history still returns the PEL entry with a missing payload.
+    assert s.del([Id { ms: 3, seq: 0 }]) == 1
+    let hist2 = s.read_group_history(b"g", b"c", Id.min(), 10, 400)?
+    assert hist2.len() == 1
+    assert hist2[0].entry is .None
+    // A consumer with no pending history is created and returns empty.
+    let hist_c2 = s.read_group_history(b"g", b"c2", Id.min(), 10, 500)?
+    assert hist_c2.len() == 0
+    let cins = s.consumers_info(b"g")?
+    assert cins.len() == 2
+    assert cins[1].name.view_of().eq(b"c2")
+    assert cins[1].active == 0
+    assert cins[1].seen == 500
+    // Ack removes PEL entries; a missing group yields 0.
+    assert s.xack(b"g", [Id { ms: 3, seq: 0 }]) == 1
+    assert s.xack(b"g", [Id { ms: 3, seq: 0 }]) == 0
+    assert s.xack(b"nope", [Id { ms: 3, seq: 0 }]) == 0
+    // DELCONSUMER removes its pending entries from the group PEL and returns the count.
+    let s2 = fresh()
+    for i in 1..=3u64 {
+        let _ = add_one(mut s2, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s2.group_create(b"g", Id.min(), .None)?
+    let _ = s2.read_group_new(b"g", b"c1", 2, false, 10)?
+    let _ = s2.read_group_new(b"g", b"c2", 1, false, 10)?
+    assert s2.group_delconsumer(b"g", b"c1")? == 2
+    assert s2.group_delconsumer(b"g", b"c1")? == 0
+    let sum = s2.xpending_summary(b"g")?
+    assert sum.count == 1
+    assert sum.consumers.len() == 1
+    assert sum.consumers[0].name.view_of().eq(b"c2")
+    assert s2.group_createconsumer(b"g", b"c3", 90)?
+    assert !s2.group_createconsumer(b"g", b"c3", 100)?
+    // Missing group errors are typed.
+    let no_g = try { let _ = s2.group_delconsumer(b"nope", b"c")?; false } catch { NoSuchGroup { .. } => true }
+    assert no_g
+    assert s2.group_destroy(b"g")
+    assert !s2.group_destroy(b"g")
+}
+
+test "lag and entries_read follow the reference special cases" {
+    let s = fresh()
+    for i in 1..=5u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    // Arbitrary start has no lag; zero, first and last are special.
+    s.group_create(b"a", Id { ms: 2, seq: 0 }, .None)?
+    s.group_create(b"z", Id.min(), .None)?
+    s.group_create(b"f", Id { ms: 1, seq: 0 }, .None)?
+    s.group_create(b"l", Id { ms: 5, seq: 0 }, .None)?
+    assert lag_of(s, b"a") is .None
+    assert lag_of(s, b"z") == .Some(5)
+    assert lag_of(s, b"f") == .Some(4)
+    assert lag_of(s, b"l") == .Some(0)
+    // Explicit entries-read is clamped to entries-added and drives lag (except at 0-0).
+    s.group_create(b"e", Id.min(), .Some(2))?
+    assert er_of(s, b"e") == .Some(2)
+    assert lag_of(s, b"e") == .Some(5)
+    s.group_create(b"x", Id { ms: 2, seq: 0 }, .Some(100))?
+    assert er_of(s, b"x") == .Some(5)
+    assert lag_of(s, b"x") == .Some(0)
+    // SETID with omitted entries-read makes it unknown again; arbitrary IDs lose lag.
+    s.group_setid(b"x", Id { ms: 3, seq: 0 }, .None)?
+    assert er_of(s, b"x") is .None
+    assert lag_of(s, b"x") is .None
+    s.group_setid(b"x", Id { ms: 3, seq: 0 }, .Some(3))?
+    assert lag_of(s, b"x") == .Some(2)
+    // Reading from 0-0 starts the counter at zero and increments; reaching the end restores it.
+    s.group_create(b"r", Id.min(), .None)?
+    let _ = s.read_group_new(b"r", b"c", 2, false, 10)?
+    assert er_of(s, b"r") == .Some(2)
+    assert lag_of(s, b"r") == .Some(3)
+    // Deleting an entry after last-delivered invalidates lag; reaching the end restores it.
+    assert s.del([Id { ms: 4, seq: 0 }]) == 1
+    assert lag_of(s, b"r") is .None
+    let _ = s.read_group_new(b"r", b"c", 10, false, 20)?
+    assert er_of(s, b"r") == .Some(5)
+    assert lag_of(s, b"r") == .Some(0)
+    // Group created at an arbitrary ID stays unknown until the last entry is delivered.
+    s.group_create(b"q", Id { ms: 1, seq: 0 }, .None)?
+    let _ = s.read_group_new(b"q", b"c", 1, false, 30)?
+    assert er_of(s, b"q") is .None
+    assert lag_of(s, b"q") is .None
+    let _ = s.read_group_new(b"q", b"c", 10, false, 40)?
+    assert er_of(s, b"q") == .Some(5)
+    assert lag_of(s, b"q") == .Some(0)
+    // A group at 0-0 with explicit entries-read still restarts the counter at delivered count.
+    let s2 = fresh()
+    for i in 1..=5u64 { let _ = add_one(mut s2, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)? }
+    s2.group_create(b"g", Id.min(), .Some(2))?
+    let _ = s2.read_group_new(b"g", b"c", 1, false, 10)?
+    assert er_of(s2, b"g") == .Some(1)
+    assert lag_of(s2, b"g") == .Some(4)
+    let _ = s2.read_group_new(b"g", b"c", 1, false, 20)?
+    assert er_of(s2, b"g") == .Some(2)
+    assert lag_of(s2, b"g") == .Some(3)
+}
+
+test "xpending filters, nacked entries and consumer scope" {
+    let s = fresh()
+    for i in 1..=5u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s.group_create(b"g", Id.min(), .None)?
+    let _ = s.read_group_new(b"g", b"c1", 3, false, 100)?
+    let _ = s.read_group_new(b"g", b"c2", 2, false, 100)?
+    // Give c1's first entry a larger idle time, and NACK one entry.
+    let _ = s.xclaim(b"g", b"c1", [Id { ms: 1, seq: 0 }], ClaimOpts { min_idle: 0, delivery_time: .Some(10), retrycount: .Some(5), force: false, justid: false, lastid: .None }, 110)?
+    let nacked = s.xnack(b"g", .Fail, [Id { ms: 4, seq: 0 }], .None, false)?
+    assert nacked == 1
+    // Detail ordering, nacked display, idle filter and consumer filter.
+    let all = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 200)?
+    assert all.len() == 5
+    assert all[0].id == Id { ms: 1, seq: 0 }
+    assert all[0].idle == 190
+    assert all[0].count == 5
+    assert all[3].id == Id { ms: 4, seq: 0 }
+    assert all[3].owner.len() == 0
+    assert all[3].idle == -1
+    let idle_100 = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .Some(101), .None, 200)?
+    assert idle_100.len() == 2
+    assert idle_100[0].id == Id { ms: 1, seq: 0 }
+    assert idle_100[1].id == Id { ms: 4, seq: 0 }
+    let cname: [u8] = b"c1"
+    let only_c1 = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .Some(cname), 200)?
+    assert only_c1.len() == 3
+    let empty_name: [u8] = []
+    let only_none = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .Some(empty_name), 200)?
+    assert only_none.len() == 0
+    let limited = s.xpending_detail(b"g", Id { ms: 2, seq: 0 }, Id { ms: 4, seq: 5 }, 2, .None, .None, 200)?
+    assert limited.len() == 2
+    assert limited[0].id == Id { ms: 2, seq: 0 }
+    assert limited[1].id == Id { ms: 3, seq: 0 }
+    assert s.xpending_detail(b"g", Id.min(), Id.max(), 0, .None, .None, 200)?.len() == 0
+    // Summary excludes zero-pending consumers and lists only owners with pending entries.
+    let sum = s.xpending_summary(b"g")?
+    assert sum.count == 5
+    assert sum.consumers.len() == 2
+    let _ = s.group_createconsumer(b"g", b"c3", 200)?
+    let sum2 = s.xpending_summary(b"g")?
+    assert sum2.consumers.len() == 2
+    // Missing group is an error.
+    let missing = try { let _ = s.xpending_summary(b"nope")?; false } catch { NoSuchGroup { .. } => true }
+    assert missing
+}
+
+test "xnack modes, force, FIFO ordering and claim" {
+    let s = fresh()
+    for i in 1..=5u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s.group_create(b"g", Id.min(), .None)?
+    let _ = s.read_group_new(b"g", b"c1", 5, false, 100)?
+    // FAIL leaves the counter, SILENT decrements it (floored at 0), FATAL sets i64::MAX.
+    let xn1 = s.xnack(b"g", .Fail, [Id { ms: 1, seq: 0 }], .None, false)?
+    let xn2 = s.xnack(b"g", .Silent, [Id { ms: 1, seq: 0 }], .None, false)?
+    let xn3 = s.xnack(b"g", .Fatal, [Id { ms: 2, seq: 0 }], .None, false)?
+    let xn4 = s.xnack(b"g", .Fail, [Id { ms: 3, seq: 0 }], .Some(50), false)?
+    assert xn1 == 1 && xn2 == 1 && xn3 == 1 && xn4 == 1
+    let bad_rc = try { let _ = s.xnack(b"g", .Fail, [Id { ms: 3, seq: 0 }], .Some(-1), false)?; false } catch { InvalidRetryCount { .. } => true, NoSuchGroup { .. } => false }
+    assert bad_rc
+    // Force creates an unowned PEL entry only for an existing stream entry.
+    let xn = s.xnack(b"g", .Fail, [Id { ms: 5, seq: 0 }], .None, true)?
+    assert xn == 1 // already pending is released again
+    let s2 = fresh()
+    let _ = add_one(mut s2, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    let _ = add_one(mut s2, .Explicit { id: Id { ms: 2, seq: 0 } }, b"f", b"w", 0)?
+    s2.group_create(b"g", Id.min(), .None)?
+    let xn = s2.xnack(b"g", .Fail, [Id { ms: 99, seq: 0 }], .None, true)?
+    assert xn == 0
+    let xn = s2.xnack(b"g", .Fail, [Id { ms: 2, seq: 0 }], .None, true)?
+    assert xn == 1
+    let det = s2.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 0)?
+    assert det.len() == 1
+    assert det[0].owner.len() == 0
+    assert det[0].count == 0
+    let xn = s2.xnack(b"g", .Silent, [Id { ms: 2, seq: 0 }], .None, false)?
+    assert xn == 1
+    let d2 = s2.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 0)?
+    assert d2[0].count == 0
+    let xn = s2.xnack(b"g", .Fatal, [Id { ms: 2, seq: 0 }], .None, false)?
+    assert xn == 1
+    let d3 = s2.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 0)?
+    assert d3[0].count == 9223372036854775807
+    // Pending detail checks NACKed FIFO/increment ordering in read_group_claim.
+    let s3 = fresh()
+    for i in 1..=4u64 {
+        let _ = add_one(mut s3, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s3.group_create(b"g", Id.min(), .None)?
+    let _ = s3.read_group_new(b"g", b"c1", 4, false, 100)?
+    let _ = s3.xclaim(b"g", b"c1", [Id { ms: 1, seq: 0 }], ClaimOpts { min_idle: 0, delivery_time: .Some(10), retrycount: .None, force: false, justid: false, lastid: .None }, 500)?
+    let _ = s3.xclaim(b"g", b"c1", [Id { ms: 2, seq: 0 }], ClaimOpts { min_idle: 0, delivery_time: .Some(20), retrycount: .None, force: false, justid: false, lastid: .None }, 500)?
+    let _ = s3.xnack(b"g", .Fail, [Id { ms: 4, seq: 0 }], .None, false)?
+    let _ = s3.xnack(b"g", .Fail, [Id { ms: 3, seq: 0 }], .None, false)?
+    let claimed = s3.read_group_claim(b"g", b"c2", 100, 10, false, 600)?
+    assert claimed.len() == 4
+    // NACKed FIFO (4 then 3), then idle longest first (2 then 1).
+    assert claimed[0].id == Id { ms: 4, seq: 0 }
+    assert claimed[0].claimed
+    assert claimed[1].id == Id { ms: 3, seq: 0 }
+    assert claimed[2].id == Id { ms: 1, seq: 0 }
+    assert claimed[2].idle == 590
+    assert claimed[3].id == Id { ms: 2, seq: 0 }
+    assert claimed[3].idle == 580
+    // Count limits total claimed entries; incoming follow when budget remains.
+    let s4 = fresh()
+    for i in 1..=6u64 {
+        let _ = add_one(mut s4, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s4.group_create(b"g", Id.min(), .None)?
+    let _ = s4.read_group_new(b"g", b"c1", 2, false, 100)?
+    let acked4 = s4.xack(b"g", [Id { ms: 1, seq: 0 }, Id { ms: 2, seq: 0 }])
+    assert acked4 == 2
+    let _ = s4.read_group_claim(b"g", b"c2", 1000, 2, false, 200)?
+    let got = s4.read_group_claim(b"g", b"c2", 50, 3, false, 300)?
+    assert got.len() == 3
+    assert got[0].claimed
+    assert got[1].claimed
+    assert got[0].id == Id { ms: 3, seq: 0 }
+    assert got[1].id == Id { ms: 4, seq: 0 }
+    assert !got[2].claimed
+    assert got[2].id == Id { ms: 5, seq: 0 }
+    // NOACK does not drop claimed pending entries, but skips incoming ones.
+    let s5 = fresh()
+    let _ = add_one(mut s5, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    let _ = add_one(mut s5, .Explicit { id: Id { ms: 2, seq: 0 } }, b"f", b"w", 0)?
+    s5.group_create(b"g", Id.min(), .None)?
+    let _ = s5.read_group_new(b"g", b"c1", 1, false, 10)?
+    let _ = s5.read_group_claim(b"g", b"c2", 0, 10, true, 20)?
+    assert s5.xpending_summary(b"g")?.count == 1
+    assert s5.group_last_id(b"g") == .Some(Id { ms: 2, seq: 0 })
+}
+
+test "xclaim force, justid, retrycount, dangling and lastid" {
+    let s = fresh()
+    for i in 1..=4u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s.group_create(b"g", Id.min(), .None)?
+    let _ = s.read_group_new(b"g", b"c1", 2, false, 100)?
+    // Force on an existing but undelivered entry: count starts as a delivery then increments.
+    let o = ClaimOpts { min_idle: 0, delivery_time: .Some(50), retrycount: .None, force: true, justid: false, lastid: .None }
+    let out = s.xclaim(b"g", b"c2", [Id { ms: 4, seq: 0 }], o, 100)?
+    assert out.len() == 1
+    let det = s.xpending_detail(b"g", Id { ms: 4, seq: 0 }, Id { ms: 4, seq: 0 }, 10, .None, .None, 100)?
+    assert det[0].owner.view_of().eq(b"c2")
+    assert det[0].count == 2
+    let oj = ClaimOpts { min_idle: 0, delivery_time: .None, retrycount: .Some(7), force: true, justid: true, lastid: .None }
+    let outj = s.xclaim(b"g", b"c3", [Id { ms: 3, seq: 0 }], oj, 100)?
+    assert outj.len() == 1
+    assert outj[0].fields.len() == 0
+    let detj = s.xpending_detail(b"g", Id { ms: 3, seq: 0 }, Id { ms: 3, seq: 0 }, 10, .None, .None, 100)?
+    assert detj[0].owner.view_of().eq(b"c3")
+    assert detj[0].count == 7
+    // JUSTID on an existing pending entry keeps the count and resets delivery time.
+    let ok = ClaimOpts { min_idle: 0, delivery_time: .Some(20), retrycount: .None, force: false, justid: true, lastid: .None }
+    let _ = s.xclaim(b"g", b"c4", [Id { ms: 1, seq: 0 }], ok, 100)?
+    let det1 = s.xpending_detail(b"g", Id { ms: 1, seq: 0 }, Id { ms: 1, seq: 0 }, 10, .None, .None, 100)?
+    assert det1[0].owner.view_of().eq(b"c4")
+    assert det1[0].count == 1
+    assert det1[0].idle == 80
+    // LASTID advances the group's last delivered ID, never lowering it.
+    let ol = ClaimOpts { min_idle: 0, delivery_time: .None, retrycount: .None, force: false, justid: false, lastid: .Some(Id { ms: 9, seq: 0 }) }
+    let _ = s.xclaim(b"g", b"c4", [Id { ms: 2, seq: 0 }], ol, 100)?
+    assert s.group_last_id(b"g") == .Some(Id { ms: 9, seq: 0 })
+    let ol2 = ClaimOpts { min_idle: 0, delivery_time: .None, retrycount: .None, force: false, justid: false, lastid: .Some(Id { ms: 1, seq: 0 }) }
+    let _ = s.xclaim(b"g", b"c4", [Id { ms: 2, seq: 0 }], ol2, 100)?
+    assert s.group_last_id(b"g") == .Some(Id { ms: 9, seq: 0 })
+    // Dangling PEL entries are removed and omitted from the reply.
+    let s2 = fresh()
+    let _ = add_one(mut s2, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    s2.group_create(b"g", Id.min(), .None)?
+    let _ = s2.read_group_new(b"g", b"c1", 1, false, 10)?
+    assert s2.xdelex([Id { ms: 1, seq: 0 }], .KeepRef)[0] == 1
+    let oc = ClaimOpts { min_idle: 100000, delivery_time: .None, retrycount: .None, force: false, justid: false, lastid: .None }
+    let dang = s2.xclaim(b"g", b"c2", [Id { ms: 1, seq: 0 }], oc, 20)?
+    assert dang.len() == 0
+    assert s2.xpending_summary(b"g")?.count == 0
+    // A claim with no matching IDs still creates the consumer with seen=now, active=0.
+    let cinfo = s2.consumers_info(b"g")?
+    assert cinfo.len() == 2
+    assert cinfo[1].seen == 20
+    assert cinfo[1].active == 0
+}
+
+test "xautoclaim cursor, scan budget, deleted entries and justid" {
+    let s = fresh()
+    for i in 1..=10u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s.group_create(b"g", Id.min(), .None)?
+    let _ = s.read_group_new(b"g", b"c1", 10, false, 100)?
+    // Delete one stream entry (KEEPREF) so autoclaim finds a dangling PEL entry.
+    assert s.xdelex([Id { ms: 3, seq: 0 }], .KeepRef)[0] == 1
+    let o = AutoClaimOpts { count: 2, justid: false }
+    let r1 = s.xautoclaim(b"g", b"c2", 0, Id.min(), o, 200)?
+    assert r1.cursor == Id { ms: 3, seq: 0 }
+    assert r1.claimed.len() == 2
+    assert r1.claimed[0].id == Id { ms: 1, seq: 0 }
+    assert r1.claimed[1].id == Id { ms: 2, seq: 0 }
+    assert r1.deleted.len() == 0
+    let r2 = s.xautoclaim(b"g", b"c2", 0, r1.cursor, o, 200)?
+    // The deleted entry counts towards COUNT, as Redis 8.12.2 does it.
+    assert r2.cursor == Id { ms: 5, seq: 0 }
+    assert r2.claimed.len() == 1
+    assert r2.claimed[0].id == Id { ms: 4, seq: 0 }
+    assert r2.deleted.len() == 1
+    assert r2.deleted[0] == Id { ms: 3, seq: 0 }
+    assert s.xpending_summary(b"g")?.count == 9
+    // JUSTID with retry counts unchanged.
+    let rj = s.xautoclaim(b"g", b"c3", 99, Id { ms: 4, seq: 0 }, AutoClaimOpts { count: 1, justid: true }, 300)?
+    assert rj.claimed.len() == 1
+    assert rj.claimed[0].id == Id { ms: 4, seq: 0 }
+    assert rj.claimed[0].fields.len() == 0
+    // Scan budget is count * 10 when nothing is idle enough. Set delivery times to now first.
+    let s2 = fresh()
+    for i in 1..=30u64 {
+        let _ = add_one(mut s2, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s2.group_create(b"g", Id.min(), .None)?
+    let _ = s2.read_group_new(b"g", b"c1", 30, false, 1000)?
+    let none = s2.xautoclaim(b"g", b"c2", 100000, Id.min(), AutoClaimOpts { count: 2, justid: false }, 1001)?
+    assert none.claimed.len() == 0
+    assert none.deleted.len() == 0
+    assert none.cursor == Id { ms: 21, seq: 0 }
+    // Starting past the end returns 0-0.
+    let endr = s2.xautoclaim(b"g", b"c2", 0, Id { ms: 99, seq: 0 }, AutoClaimOpts.new(), 1001)?
+    assert endr.cursor == Id.min()
+    assert endr.claimed.len() == 0
+    // A dangling PEL entry is removed and reported even when its idle time is below min-idle.
+    let s3 = fresh()
+    let _ = add_one(mut s3, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    let _ = add_one(mut s3, .Explicit { id: Id { ms: 2, seq: 0 } }, b"f", b"v", 0)?
+    s3.group_create(b"g", Id.min(), .None)?
+    let _ = s3.read_group_new(b"g", b"c1", 2, false, 10)?
+    let _ = s3.xdelex([Id { ms: 1, seq: 0 }], .KeepRef)
+    let rdel = s3.xautoclaim(b"g", b"c2", 100000, Id.min(), AutoClaimOpts { count: 5, justid: false }, 20)?
+    assert rdel.claimed.len() == 0
+    assert rdel.deleted.len() == 1 && rdel.deleted[0] == Id { ms: 1, seq: 0 }
+    assert s3.xpending_summary(b"g")?.count == 1
+}
+
+priv fn ref_base() -> Stream fails {
+    MustBeGreaterThanZero, EqualOrSmaller, Exhausted, EmptyProducerId, EmptyIdempotentId, IdmpNeedsAutoId, GroupExists, NoSuchGroup
+} {
+    let s = fresh()
+    for i in 1..=6u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s.group_create(b"g1", Id.min(), .None)?
+    s.group_create(b"g2", Id.min(), .None)?
+    let _ = s.read_group_new(b"g1", b"c1", 4, false, 10)?
+    let _ = s.read_group_new(b"g2", b"c2", 2, false, 10)?
+    let _ = s.xack(b"g1", [Id { ms: 1, seq: 0 }, Id { ms: 3, seq: 0 }])
+    s
+}
+
+test "xdelex, xackdel, trim reference policies and acked" {
+    // XDELEX KEEPREF leaves PEL references dangling and updates max-deleted.
+    let s = ref_base()?
+    let r = s.xdelex([Id { ms: 1, seq: 0 }, Id { ms: 5, seq: 0 }, Id { ms: 6, seq: 0 }, Id { ms: 99, seq: 0 }], .KeepRef)
+    assert r.len() == 4 && r[0] == 1 && r[1] == 1 && r[2] == 1 && r[3] == -1
+    assert s.len() == 3
+    assert s.max_deleted_id() == Id { ms: 6, seq: 0 }
+    let g1p = s.xpending_detail(b"g1", Id.min(), Id.max(), 10, .None, .None, 20)?
+    assert g1p.len() == 2
+    assert g1p[0].id == Id { ms: 2, seq: 0 }
+    assert g1p[1].id == Id { ms: 4, seq: 0 }
+    let g2p = s.xpending_detail(b"g2", Id.min(), Id.max(), 10, .None, .None, 20)?
+    assert g2p.len() == 2
+    assert g2p[0].id == Id { ms: 1, seq: 0 }
+    // DELREF clears dangling PEL references even when the entry is already gone.
+    let r2 = s.xdelex([Id { ms: 1, seq: 0 }, Id { ms: 2, seq: 0 }, Id { ms: 99, seq: 0 }], .DelRef)
+    assert r2[0] == -1 && r2[1] == 1 && r2[2] == -1
+    assert s.xpending_detail(b"g2", Id.min(), Id.max(), 10, .None, .None, 20)?.len() == 0
+    assert s.xpending_detail(b"g1", Id.min(), Id.max(), 10, .None, .None, 20)?.len() == 1
+    // Duplicate IDs in XDELEX: the second is gone.
+    let sdup = fresh()
+    let _ = add_one(mut sdup, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    let rd = sdup.xdelex([Id { ms: 1, seq: 0 }, Id { ms: 1, seq: 0 }], .KeepRef)
+    assert rd[0] == 1 && rd[1] == -1
+    // ACKED requires every group to have delivered past the entry and not have it pending.
+    let sa = fresh()
+    for i in 1..=3u64 {
+        let _ = add_one(mut sa, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    sa.group_create(b"g1", Id.min(), .None)?
+    sa.group_create(b"g2", Id.min(), .None)?
+    let _ = sa.read_group_new(b"g1", b"c1", 3, false, 10)?
+    let _ = sa.read_group_new(b"g2", b"c2", 3, false, 10)?
+    let _ = sa.xack(b"g1", [Id { ms: 1, seq: 0 }, Id { ms: 2, seq: 0 }, Id { ms: 3, seq: 0 }])
+    let _ = sa.xack(b"g2", [Id { ms: 1, seq: 0 }])
+    // Entry 1 is acked by both; 2 and 3 are still pending in g2.
+    let ra = sa.xdelex([Id { ms: 1, seq: 0 }, Id { ms: 2, seq: 0 }, Id { ms: 3, seq: 0 }], .Acked)
+    assert ra[0] == 1 && ra[1] == 2 && ra[2] == 2
+    assert sa.len() == 2
+    // With no groups, every existing entry passes ACKED.
+    let sn = fresh()
+    let _ = add_one(mut sn, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    let rn = sn.xdelex([Id { ms: 1, seq: 0 }], .Acked)
+    assert rn[0] == 1
+    // XACKDEL only processes IDs pending in the named group.
+    let x1 = ref_base()?
+    let d1 = x1.xackdel(b"g1", [Id { ms: 1, seq: 0 }, Id { ms: 2, seq: 0 }, Id { ms: 4, seq: 0 }, Id { ms: 5, seq: 0 }, Id { ms: 99, seq: 0 }], .KeepRef)
+    assert d1[0] == -1 && d1[1] == 1 && d1[2] == 1 && d1[3] == -1 && d1[4] == -1
+    assert x1.len() == 4
+    assert x1.xpending_detail(b"g1", Id.min(), Id.max(), 10, .None, .None, 20)?.len() == 0
+    // g2 keeps its dangling references to 1 and 2.
+    assert x1.xpending_detail(b"g2", Id.min(), Id.max(), 10, .None, .None, 20)?.len() == 2
+    // DELREF on xackdel removes the other group's references too.
+    let x2 = ref_base()?
+    let d2 = x2.xackdel(b"g1", [Id { ms: 2, seq: 0 }], .DelRef)
+    assert d2[0] == 1
+    let g2d = x2.xpending_detail(b"g2", Id.min(), Id.max(), 10, .None, .None, 20)?
+    assert g2d.len() == 1
+    assert g2d[0].id == Id { ms: 1, seq: 0 }
+    // XACKDEL ACKED returns 2 while other groups still reference, then 1 after they ack.
+    let x3 = fresh()
+    for i in 1..=3u64 {
+        let _ = add_one(mut x3, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    x3.group_create(b"g1", Id.min(), .None)?
+    x3.group_create(b"g2", Id.min(), .None)?
+    let _ = x3.read_group_new(b"g1", b"c1", 3, false, 10)?
+    let _ = x3.read_group_new(b"g2", b"c2", 3, false, 10)?
+    let _ = x3.xack(b"g1", [Id { ms: 1, seq: 0 }])
+    let _ = x3.xack(b"g2", [Id { ms: 1, seq: 0 }])
+    let da = x3.xackdel(b"g1", [Id { ms: 2, seq: 0 }, Id { ms: 3, seq: 0 }], .Acked)
+    assert da[0] == 2 && da[1] == 2
+    assert x3.len() == 3
+    // g2 still has 2,3 pending; acknowledging through g2 now deletes them.
+    let db = x3.xackdel(b"g2", [Id { ms: 2, seq: 0 }, Id { ms: 3, seq: 0 }], .Acked)
+    assert db[0] == 1 && db[1] == 1
+    assert x3.len() == 1
+    // Missing group returns -1s; duplicates yield -1 after the first.
+    let dmiss = x1.xackdel(b"nope", [Id { ms: 3, seq: 0 }], .KeepRef)
+    assert dmiss[0] == -1
+    let x4 = fresh()
+    let _ = add_one(mut x4, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    x4.group_create(b"g", Id.min(), .None)?
+    let _ = x4.read_group_new(b"g", b"c", 1, false, 10)?
+    let dup = x4.xackdel(b"g", [Id { ms: 1, seq: 0 }, Id { ms: 1, seq: 0 }], .KeepRef)
+    assert dup[0] == 1 && dup[1] == -1
+    // Dangling pending entry with ACKED: 2 while another group still has it, then 1.
+    let x5 = fresh()
+    let _ = add_one(mut x5, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    x5.group_create(b"g", Id.min(), .None)?
+    x5.group_create(b"h", Id.min(), .None)?
+    let _ = x5.read_group_new(b"g", b"c", 1, false, 10)?
+    let _ = x5.read_group_new(b"h", b"c", 1, false, 10)?
+    let _ = x5.xdelex([Id { ms: 1, seq: 0 }], .KeepRef)
+    let ac1 = x5.xackdel(b"g", [Id { ms: 1, seq: 0 }], .Acked)
+    assert ac1[0] == 2
+    let ac2 = x5.xackdel(b"h", [Id { ms: 1, seq: 0 }], .Acked)
+    assert ac2[0] == 1
+
+    // Trim policies.
+    let t1 = ref_base()?
+    let tr1 = t1.trim(TrimSpec { kind: .MaxLen { max: 2 }, approx: false }, .KeepRef)
+    assert tr1 == 4
+    assert t1.len() == 2
+    assert t1.max_deleted_id() == Id.min()
+    assert t1.xpending_summary(b"g1")?.count == 2
+    assert t1.xpending_summary(b"g2")?.count == 2
+    let t2 = ref_base()?
+    let tr2 = t2.trim(TrimSpec { kind: .MaxLen { max: 2 }, approx: false }, .DelRef)
+    assert tr2 == 4
+    assert t2.xpending_summary(b"g1")?.count == 0
+    assert t2.xpending_summary(b"g2")?.count == 0
+    let t3 = ref_base()?
+    let tr3 = t3.trim(TrimSpec { kind: .MaxLen { max: 4 }, approx: false }, .Acked)
+    assert tr3 == 0
+    // ACKED trim removes eligible entries in the window and can leave gaps.
+    let t4 = fresh()
+    for i in 1..=6u64 {
+        let _ = add_one(mut t4, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    t4.group_create(b"g", Id.min(), .None)?
+    let _ = t4.read_group_new(b"g", b"c", 6, false, 10)?
+    let _ = t4.xack(b"g", [Id { ms: 1, seq: 0 }, Id { ms: 3, seq: 0 }, Id { ms: 5, seq: 0 }])
+    let tr4 = t4.trim(TrimSpec { kind: .MinId { min: Id { ms: 6, seq: 0 } }, approx: false }, .Acked)
+    assert tr4 == 3
+    let kept = t4.range(Id.min(), Id.max(), false, 0)
+    assert kept.len() == 3
+    assert kept[0].id == Id { ms: 2, seq: 0 } && kept[2].id == Id { ms: 6, seq: 0 }
+    // LIMIT counts all entries of a block, also those that ACKED passes over.
+    let t5 = fresh()
+    for i in 1..=10u64 {
+        let _ = add_one(mut t5, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    t5.group_create(b"g", Id.min(), .None)?
+    let _ = t5.read_group_new(b"g", b"c", 10, false, 10)?
+    let _ = t5.xack(b"g", [Id { ms: 1, seq: 0 }, Id { ms: 3, seq: 0 }, Id { ms: 5, seq: 0 }, Id { ms: 7, seq: 0 }, Id { ms: 9, seq: 0 }])
+    let tr5 = t5.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: true, limit: 9 }, .Acked)
+    assert tr5 == 0
+    let tr6 = t5.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: true, limit: 10 }, .Acked)
+    assert tr6 == 5
+    assert t5.len() == 5
+
+    // Approximate trim removes whole blocks only, honouring the LIMIT examination budget.
+    let a1 = fresh()
+    let fields: Vec<FieldArg> = [fa(b"f", b"v")]
+    for i in 1..=350u64 {
+        let _ = a1.add(.Explicit { id: Id { ms: i, seq: 0 } }, fields.view_of(), AddOpts.new(), 0)?
+    }
+    assert a1.block_count() == 4
+    let a_none = a1.trim(TrimSpec { kind: .MaxLen { max: 300 }, approx: true }, .KeepRef)
+    assert a_none == 0
+    let a_lim = a1.trim(TrimSpec { kind: .MaxLen { max: 50 }, approx: true, limit: 99 }, .KeepRef)
+    assert a_lim == 0
+    let a_lim2 = a1.trim(TrimSpec { kind: .MaxLen { max: 50 }, approx: true, limit: 100 }, .KeepRef)
+    assert a_lim2 == 100
+    assert a1.len() == 250
+    assert a1.first_id() == .Some(Id { ms: 101, seq: 0 })
+    assert a1.max_deleted_id() == Id.min()
+    let a_min = a1.trim(TrimSpec { kind: .MinId { min: Id { ms: 201, seq: 0 } }, approx: true }, .KeepRef)
+    assert a_min == 100
+    assert a1.len() == 150
+    assert a1.first_id() == .Some(Id { ms: 201, seq: 0 })
+    let a_max = a1.trim(TrimSpec { kind: .MaxLen { max: 250 }, approx: true }, .KeepRef)
+    assert a_max == 0
+    let a_max2 = a1.trim(TrimSpec { kind: .MaxLen { max: 50 }, approx: true }, .KeepRef)
+    assert a_max2 == 100
+    assert a1.len() == 50
+    assert a1.first_id() == .Some(Id { ms: 301, seq: 0 })
+    // XADD with a trim option trims after appending and leaves max-deleted alone.
+    let at = fresh()
+    let f1: Vec<FieldArg> = [fa(b"f", b"v")]
+    let _ = at.add(.Explicit { id: Id { ms: 1, seq: 0 } }, f1.view_of(), AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg.none() }, 0)?
+    let opts_t = AddOpts { trim: .Some(TrimSpec { kind: .MaxLen { max: 1 }, approx: false }), refs: .KeepRef, idmp: IdmpArg.none() }
+    let ta = at.add(.Explicit { id: Id { ms: 2, seq: 0 } }, f1.view_of(), opts_t, 0)?
+    assert ta == Id { ms: 2, seq: 0 }
+    assert at.len() == 1
+    assert at.first_id() == .Some(Id { ms: 2, seq: 0 })
+    assert at.max_deleted_id() == Id.min()
+    // Approximate ACKED trimming still scans entries individually.
+    let ak = fresh()
+    for i in 1..=6u64 { let _ = add_one(mut ak, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)? }
+    ak.group_create(b"g", Id.min(), .None)?
+    let _ = ak.read_group_new(b"g", b"c", 6, false, 10)?
+    let _ = ak.xack(b"g", [Id { ms: 1, seq: 0 }, Id { ms: 3, seq: 0 }])
+    let akr = ak.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: true }, .Acked)
+    assert akr == 2
+    assert ak.len() == 4
+}
+
+priv fn idmp_manual(pid: [u8], iid: [u8]) -> AddOpts {
+    AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg { kind: .Manual, pid, iid } }
+}
+
+priv fn idmp_auto(pid: [u8]) -> AddOpts {
+    AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg { kind: .Auto, pid, iid: [] } }
+}
+
+priv fn one_field(v: [u8]) -> Vec<FieldArg> {
+    let fs: Vec<FieldArg> = [fa(b"f", v)]
+    fs
+}
+
+test "idmp manual, auto, eviction, expiry and config" {
+    let s = fresh()
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 1, seq: 1 } }, b"f", b"v", 0)?
+    let fs_a = one_field(b"a")
+    let fs_b = one_field(b"b")
+    let manual = idmp_manual(b"p1", b"i1")
+    let id1 = s.add(.Auto, fs_a.view_of(), manual, 1000)?
+    assert id1 == Id { ms: 1000, seq: 0 }
+    assert s.len() == 2
+    assert s.entries_added() == 2
+    let st = s.idmp_stats(1000)
+    assert st.pids == 1 && st.iids == 1 && st.added == 1 && st.duplicates == 0
+    // Duplicate returns the original ID without adding, moving last ID, or trimming.
+    let dup_opts = AddOpts { trim: .Some(TrimSpec { kind: .MaxLen { max: 0 }, approx: false }), refs: .KeepRef, idmp: IdmpArg { kind: .Manual, pid: b"p1", iid: b"i1" } }
+    let id_dup = s.add(.Auto, fs_b.view_of(), dup_opts, 1100)?
+    assert id_dup == id1
+    assert s.len() == 2
+    assert s.entries_added() == 2
+    assert s.last_id() == id1
+    let st2 = s.idmp_stats(1100)
+    assert st2.added == 1 && st2.duplicates == 1
+    // A second producer with the same iid is independent.
+    let man2 = idmp_manual(b"p2", b"i1")
+    let id2 = s.add(.Auto, fs_a.view_of(), man2, 1200)?
+    assert id2 != id1
+    let st3 = s.idmp_stats(1200)
+    assert st3.pids == 2 && st3.iids == 2 && st3.added == 2
+    // Empty pid/iid and non-auto IDs are rejected with typed errors.
+    let no_auto = try {
+        let _ = s.add(.Explicit { id: Id { ms: 5, seq: 0 } }, fs_a.view_of(), idmp_manual(b"p", b"i"), 1300)?; false
+    } catch { IdmpNeedsAutoId { .. } => true, _ => ? }
+    assert no_auto
+    let no_pid = try {
+        let _ = s.add(.Auto, fs_a.view_of(), idmp_manual([], b"i"), 1300)?; false
+    } catch { EmptyProducerId { .. } => true, _ => ? }
+    assert no_pid
+    let no_iid = try {
+        let _ = s.add(.Auto, fs_a.view_of(), idmp_manual(b"p", []), 1300)?; false
+    } catch { EmptyIdempotentId { .. } => true, _ => ? }
+    assert no_iid
+    let auto_no_pid = try {
+        let _ = s.add(.Auto, fs_a.view_of(), idmp_auto([]), 1300)?; false
+    } catch { EmptyProducerId { .. } => true, _ => ? }
+    assert auto_no_pid
+    // IDMPAUTO is order-independent, repeats matter, and different content is new.
+    let s2 = fresh()
+    let f1: Vec<FieldArg> = [fa(b"a", b"1"), fa(b"b", b"2")]
+    let f1s: Vec<FieldArg> = [fa(b"b", b"2"), fa(b"a", b"1")]
+    let f2: Vec<FieldArg> = [fa(b"a", b"2"), fa(b"b", b"1")]
+    let f3: Vec<FieldArg> = [fa(b"a", b"1"), fa(b"a", b"1")]
+    let f4: Vec<FieldArg> = [fa(b"a", b"1")]
+    let auto = idmp_auto(b"p")
+    let a1 = s2.add(.Auto, f1.view_of(), auto, 100)?
+    let a1b = s2.add(.Auto, f1s.view_of(), auto, 200)?
+    assert a1 == a1b
+    let a2 = s2.add(.Auto, f2.view_of(), auto, 300)?
+    let a3 = s2.add(.Auto, f3.view_of(), auto, 400)?
+    let a4 = s2.add(.Auto, f4.view_of(), auto, 500)?
+    assert a2 != a1 && a3 != a2 && a4 != a3 && a3 != a4
+    assert s2.len() == 4
+    let ast = s2.idmp_stats(500)
+    assert ast.added == 4 && ast.duplicates == 1
+    // maxsize FIFO eviction: duplicates do not refresh recency.
+    let s3 = fresh()
+    let _ = add_one(mut s3, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    let _ = s3.xcfgset(.None, .Some(3))?
+    let o1 = idmp_manual(b"p", [1u8])
+    let o2 = idmp_manual(b"p", [2u8])
+    let o3 = idmp_manual(b"p", [3u8])
+    let o4 = idmp_manual(b"p", [4u8])
+    let f1v = one_field(b"1")
+    let f2v = one_field(b"2")
+    let f3v = one_field(b"3")
+    let f4v = one_field(b"4")
+    let _ = s3.add(.Auto, f1v.view_of(), o1, 10)?
+    let _ = s3.add(.Auto, f2v.view_of(), o2, 11)?
+    let _ = s3.add(.Auto, f3v.view_of(), o3, 12)?
+    let old1 = s3.add(.Auto, f1v.view_of(), o1, 13)?
+    let old1b = s3.add(.Auto, f1v.view_of(), o1, 14)?
+    assert old1 == old1b
+    let _i4 = s3.add(.Auto, f4v.view_of(), o4, 15)?
+    let evicted = s3.add(.Auto, f1v.view_of(), o1, 16)?
+    assert evicted != old1
+    let st4 = s3.idmp_stats(16)
+    assert st4.iids == 3 && st4.added == 5 && st4.duplicates == 2
+    // Expiry uses whole seconds: 1 second duration survives a 1.5s difference, expires after >2.
+    let s4 = fresh()
+    let _ = add_one(mut s4, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    let _ = s4.xcfgset(.Some(1), .None)?
+    let o4x = idmp_manual(b"p", b"x")
+    let fx = one_field(b"v")
+    let xid = s4.add(.Auto, fx.view_of(), o4x, 1000)?
+    assert s4.idmp_stats(2500).iids == 1
+    let xdup = s4.add(.Auto, fx.view_of(), o4x, 2500)?
+    assert xdup == xid
+    assert s4.idmp_stats(2500).duplicates == 1
+    assert s4.idmp_stats(3000).iids == 0 && s4.idmp_stats(3000).pids == 0
+    let xnew = s4.add(.Auto, fx.view_of(), o4x, 3000)?
+    assert xnew != xid
+    // Binary pid/iid bytes are allowed.
+    let s5 = fresh()
+    let _ = add_one(mut s5, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    let bin_pid: [u8] = b"\x00\xff"
+    let bin_iid: [u8] = b"\x00\xfe\xff"
+    let bo = idmp_manual(bin_pid, bin_iid)
+    let bid = s5.add(.Auto, fx.view_of(), bo, 10)?
+    let bid2 = s5.add(.Auto, fx.view_of(), bo, 20)?
+    assert bid == bid2
+}
+
+test "xcfgset and xidmprecord" {
+    let s = fresh()
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 1, seq: 1 } }, b"f", b"v", 0)?
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 2, seq: 2 } }, b"f", b"w", 0)?
+    let no_param = try { s.xcfgset(.None, .None)?; false } catch { AtLeastOneParam { .. } => true, _ => ? }
+    assert no_param
+    let bad_d1 = try { s.xcfgset(.Some(0), .None)?; false } catch { InvalidDuration { .. } => true, _ => ? }
+    assert bad_d1
+    let bad_d2 = try { s.xcfgset(.Some(86401), .None)?; false } catch { InvalidDuration { .. } => true, _ => ? }
+    assert bad_d2
+    let bad_m1 = try { s.xcfgset(.None, .Some(0))?; false } catch { InvalidMaxsize { .. } => true, _ => ? }
+    assert bad_m1
+    let bad_m2 = try { s.xcfgset(.None, .Some(10001))?; false } catch { InvalidMaxsize { .. } => true, _ => ? }
+    assert bad_m2
+    s.xcfgset(.Some(300), .Some(1000))?
+    let st = s.idmp_stats(0)
+    assert st.duration == 300 && st.maxsize == 1000
+    // XCFGSET clears the producer map even when the values are unchanged.
+    let fv = one_field(b"v")
+    let _ = s.add(.Auto, fv.view_of(), idmp_manual(b"p", b"i"), 10)?
+    assert s.idmp_stats(10).iids == 1
+    s.xcfgset(.Some(300), .Some(1000))?
+    let st2 = s.idmp_stats(10)
+    assert st2.iids == 0 && st2.pids == 0 && st2.added == 1
+    // XIDMPRECORD is idempotent for the same pair/ID and rejects conflicts.
+    let s2 = fresh()
+    let _ = add_one(mut s2, .Explicit { id: Id { ms: 1, seq: 1 } }, b"f", b"v", 0)?
+    let _ = add_one(mut s2, .Explicit { id: Id { ms: 2, seq: 2 } }, b"f", b"w", 0)?
+    s2.idmp_record(b"p", b"i1", Id { ms: 1, seq: 1 }, 10)?
+    assert s2.idmp_stats(10).added == 1
+    assert s2.idmp_stats(10).iids == 1
+    s2.idmp_record(b"p", b"i1", Id { ms: 1, seq: 1 }, 11)?
+    assert s2.idmp_stats(11).added == 1
+    let conflict = try { s2.idmp_record(b"p", b"i1", Id { ms: 2, seq: 2 }, 12)?; false } catch { IidConflict { .. } => true, _ => ? }
+    assert conflict
+    let missing = try { s2.idmp_record(b"p", b"i2", Id { ms: 9, seq: 9 }, 12)?; false } catch { NoSuchEntry { .. } => true, _ => ? }
+    assert missing
+    let emp = try { s2.idmp_record([], b"i2", Id { ms: 1, seq: 1 }, 12)?; false } catch { EmptyProducerId { .. } => true, _ => ? }
+    assert emp
+    let emi = try { s2.idmp_record(b"p", [], Id { ms: 1, seq: 1 }, 12)?; false } catch { EmptyIdempotentId { .. } => true, _ => ? }
+    assert emi
+    // Maxsize applies to records added by XIDMPRECORD too.
+    let _ = s2.xcfgset(.None, .Some(1))?
+    s2.idmp_record(b"p", b"a", Id { ms: 1, seq: 1 }, 20)?
+    s2.idmp_record(b"p", b"b", Id { ms: 2, seq: 2 }, 21)?
+    let st3 = s2.idmp_stats(21)
+    assert st3.iids == 1 && st3.added == 3
+    // The evicted mapping is accepted again with the same pair and new ID.
+    s2.idmp_record(b"p", b"a", Id { ms: 1, seq: 1 }, 22)?
+    assert s2.idmp_stats(22).added == 4
+}
+
+test "info, group full info, iterators and remaining helpers" {
+    let s = fresh()
+    assert s.is_empty()
+    let empty_info = s.info(0)
+    assert empty_info.length == 0 && empty_info.blocks == 0
+    assert empty_info.first is .None && empty_info.last is .None
+    assert empty_info.recorded_first_id == Id.min()
+    for i in 1..=4u64 {
+        let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
+    }
+    s.group_create(b"g", Id.min(), .None)?
+    let _ = s.read_group_new(b"g", b"c1", 2, false, 100)?
+    let _ = s.xnack(b"g", .Fail, [Id { ms: 2, seq: 0 }], .None, false)?
+    let _ = s.xclaim(b"g", b"c2", [Id { ms: 1, seq: 0 }], ClaimOpts { min_idle: 0, delivery_time: .Some(50), retrycount: .Some(4), force: false, justid: false, lastid: .None }, 100)?
+    let inf = s.info(100)
+    assert inf.length == 4
+    assert inf.blocks == 1
+    assert inf.last_id == Id { ms: 4, seq: 0 }
+    assert inf.entries_added == 4
+    assert inf.groups == 1
+    assert inf.first is .Some(_) && inf.last is .Some(_)
+    let fi = inf.first ?? Entry { id: Id.min(), fields: [] }
+    assert fi.id == Id { ms: 1, seq: 0 }
+    let li = inf.last ?? fi
+    assert li.id == Id { ms: 4, seq: 0 }
+    let gs = s.groups_info()
+    assert gs.len() == 1
+    assert gs[0].name.view_of().eq(b"g")
+    assert gs[0].pending == 2
+    assert gs[0].consumers == 2
+    let pf = s.group_pending_full(b"g", 10)?
+    assert pf.len() == 2
+    assert pf[0].id == Id { ms: 1, seq: 0 }
+    assert pf[0].owner.view_of().eq(b"c2")
+    assert pf[0].delivery_time == 50
+    assert pf[0].count == 4
+    assert pf[1].id == Id { ms: 2, seq: 0 }
+    assert pf[1].owner.len() == 0
+    assert pf[1].delivery_time == 0
+    let cf = s.consumers_full(b"g", 1)?
+    assert cf.len() == 2
+    assert cf[0].name.view_of().eq(b"c1")
+    assert cf[0].pending.len() == 0
+    assert cf[1].name.view_of().eq(b"c2")
+    assert cf[1].pending.len() == 1
+    assert cf[1].pending[0].id == Id { ms: 1, seq: 0 }
+    let gf = s.group_full_info(b"g", 0)?
+    assert gf.pel_count == 2
+    assert gf.nacked_count == 1
+    assert gf.pending.len() == 2
+    assert gf.consumers.len() == 2
+    let gf1 = s.group_full_info(b"g", 1)?
+    assert gf1.pending.len() == 1 && gf1.consumers[1].pending.len() == 1
+    let cf0 = s.consumers_full(b"g", 0)?
+    assert cf0[1].pending.len() == 1
+    // for_each_entry/for_each_after callbacks and EntryView field walking.
+    let seen: u64 = 0
+    let field_bytes: u64 = 0
+    s.for_each_entry(Id { ms: 2, seq: 0 }, Id { ms: 4, seq: 0 }, false, 0, |v: EntryView| {
+        seen += 1
+        assert v.field_count() == 1
+        v.for_each_field(|name: [u8], value: [u8]| {
+            field_bytes += name.len() + value.len()
+        })
+    })
+    assert seen == 3 && field_bytes == 6
+    let after_seen: u64 = 0
+    s.for_each_after(Id { ms: 2, seq: 0 }, 1, |_v: EntryView| { after_seen += 1 })
+    assert after_seen == 1
+    let after_entries = s.read_after(Id { ms: 2, seq: 0 }, 0)
+    assert after_entries.len() == 2
+    assert s.contains(Id { ms: 3, seq: 0 })
+    assert !s.contains(Id { ms: 9, seq: 0 })
+    // Id.write into a reply buffer and parse_add_mode forms.
+    let b = std.bytes.Bytes.with_capacity(42)
+    Id { ms: 12, seq: 34 }.write(mut b)
+    assert b.view_of().eq(b"12-34")
+    assert parse_add_mode(b"*")? is .Auto
+    assert parse_add_mode(b"5-*")? is .AutoSeq { ms: 5 }
+    assert parse_add_mode(b"7-8")? is .Explicit { id: Id { ms: 7, seq: 8 } }
+    assert parse_add_mode(b"7")? is .Explicit { id: Id { ms: 7, seq: 0 } }
+    let bad_mode = try { let _ = parse_add_mode(b"x")?; false } catch { InvalidId { .. } => true }
+    assert bad_mode
+    assert Id.new(1, 2) == Id { ms: 1, seq: 2 }
+    assert Id.is_zero(Id.min()) && !Id.is_zero(Id { ms: 0, seq: 1 })
+    assert Id.is_max(Id.max()) && !Id.is_max(Id { ms: 1, seq: 0 })
+    let key = std.crypto.SipKey.from_bytes([9; 16])
+    let s6 = Stream.new(key)
+    assert s6.len() == 0 && s6.block_count() == 0
+}
+
+@derive(Copy)
+priv struct MEntry {
+    id: Id
+    val: u8
+}
+
+@overflow(wrap)
+priv fn rnd_step(x: u64) -> u64 {
+    x * 6364136223846793005 + 1442695040888963407
+}
+
+priv fn m_index(model: Vec<MEntry>, id: Id) -> Option<u64> {
+    let n = model.len()
+    let i: u64 = 0
+    while i < n {
+        if model[i].id == id { return .Some(i) }
+        if model[i].id > id { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn entry_val(e: Entry) -> u8 {
+    if e.fields.len() == 0 { return 0 }
+    if e.fields[0].value.len() != 1 { return 0 }
+    e.fields[0].value[0]
+}
+
+priv fn verify_matches(s: Stream, model: Vec<MEntry>) {
+    let got = s.range(Id.min(), Id.max(), false, 0)
+    assert got.len() == model.len()
+    let i: u64 = 0
+    while i < model.len() {
+        assert got[i].id == model[i].id
+        assert entry_val(got[i]) == model[i].val
+        i += 1
+    }
+}
+
+priv fn model_auto(last: Id, now: i64) -> Option<Id> {
+    let now_ms: u64 = if now <= 0 { 0 } else { now.to_u64() }
+    if last.ms >= now_ms {
+        if last.seq < 18446744073709551615 { return .Some(Id { ms: last.ms, seq: last.seq + 1 }) }
+        if last.ms < 18446744073709551615 { return .Some(Id { ms: last.ms + 1, seq: 0 }) }
+        return .None
+    }
+    .Some(Id { ms: now_ms, seq: 0 })
+}
+
+test "entry model: thousands of mixed block, trim, delete and range operations" (seed: u64) {
+    let s = fresh()
+    let model: Vec<MEntry> = []
+    let rng = seed * 17 + 3
+    let max_del = Id.min()
+    let fields = one_field(b"v")
+    let i: u64 = 0
+    while i < 3000 {
+        rng = rnd_step(rng)
+        let op = rng % 10
+        rng = rnd_step(rng)
+        if op <= 3 {
+            // Add an entry, mostly explicit increasing IDs and sometimes auto.
+            let last = s.last_id()
+            if op == 0 {
+                let now: i64 = (last.ms / 2 + (rng % 50)).to_i64()
+                let .Some(expect) = model_auto(last, now) else { i += 1; continue }
+                let val = (rng % 256).to_u8()
+                let vb = std.bytes.Bytes.with_capacity(1)
+                vb.push_byte(val)
+                let fs: Vec<FieldArg> = [fa(b"f", vb.view_of())]
+                let got = s.add(.Auto, fs.view_of(), AddOpts.new(), now)?
+                assert got == expect
+                model.push(MEntry { id: got, val })
+            } else {
+                let delta = (rng % 40) + 1
+                let ms = if last.ms > 18446744073709551615 - delta { 18446744073709551615 } else { last.ms + delta }
+                let seq = rng % 5
+                let cand = Id { ms, seq }
+                if cand > last && !cand.is_max() {
+                    let val = ((rng >> 8) % 256).to_u8()
+                    let vb = std.bytes.Bytes.with_capacity(1)
+                    vb.push_byte(val)
+                    let fs: Vec<FieldArg> = [fa(b"f", vb.view_of())]
+                    let got = s.add(.Explicit { id: cand }, fs.view_of(), AddOpts.new(), 0)?
+                    assert got == cand
+                    model.push(MEntry { id: got, val })
+                } else {
+                    // Try an invalid lower explicit ID occasionally.
+                    let old = Id.min()
+                    let bad = try { let _ = s.add(.Explicit { id: old }, fields.view_of(), AddOpts.new(), 0)?; false } catch { MustBeGreaterThanZero { .. } => true, _ => ? }
+                    assert bad
+                }
+            }
+        } else if op == 4 {
+            // Delete an existing or missing ID.
+            let id = if model.len() > 0 && rng % 3 != 0 {
+                model[(rng / 7) % model.len()].id
+            } else {
+                Id { ms: rng % 5000, seq: 0 }
+            }
+            let before = s.len()
+            let del = s.del([id])
+            if del == 1 {
+                assert before == s.len() + 1
+                if m_index(model, id) is .Some(k) {
+                    let _ = model.remove(k) ?? MEntry { id: Id.min(), val: 0 }
+                    if id > max_del { max_del = id }
+                }
+                assert s.max_deleted_id() == max_del
+            } else {
+                assert s.len() == before
+            }
+        } else if op == 5 {
+            // Exact MAXLEN trim.
+            let threshold = rng % 120
+            let spec = TrimSpec { kind: .MaxLen { max: threshold }, approx: false }
+            let before = s.len()
+            let removed = s.trim(spec, .KeepRef)
+            let expect_removed = if before > threshold { before - threshold } else { 0 }
+            assert removed == expect_removed
+            if expect_removed > 0 { model.drop_front(expect_removed) }
+            assert s.max_deleted_id() == max_del
+        } else if op == 6 {
+            // Exact MINID trim.
+            let minid = Id { ms: rng % 4000, seq: rng % 3 }
+            let spec = TrimSpec { kind: .MinId { min: minid }, approx: false }
+            let removed = s.trim(spec, .KeepRef)
+            let keep: u64 = 0
+            while keep < model.len() && model[keep].id < minid { keep += 1 }
+            assert removed == keep
+            if keep > 0 { model.drop_front(keep) }
+            assert s.max_deleted_id() == max_del
+        } else if op == 7 {
+            // Approximate trim removes a prefix only; the remainder must match the model tail.
+            let threshold = rng % 150
+            let spec = TrimSpec { kind: .MaxLen { max: threshold }, approx: true, limit: (rng % 3) * 50 }
+            let before_len = model.len()
+            let removed = s.trim(spec, .KeepRef)
+            assert removed <= before_len
+            let got = s.range(Id.min(), Id.max(), false, 0)
+            assert got.len() == before_len - removed
+            let idx: u64 = 0
+            while idx < got.len() {
+                assert got[idx].id == model[removed + idx].id
+                assert entry_val(got[idx]) == model[removed + idx].val
+                idx += 1
+            }
+            model.drop_front(removed)
+        } else if op == 8 {
+            // Random range query forwards or backwards.
+            let n = model.len()
+            let lo = if n > 0 && rng % 4 != 0 { model[(rng / 5) % n].id } else { Id { ms: rng % 4000, seq: 0 } }
+            let hi = if n > 0 && rng % 4 != 0 { model[(rng / 11) % n].id } else { Id { ms: rng % 4000, seq: 2 } }
+            let rev = rng % 2 == 0
+            let count = rng % 6
+            let got = s.range(lo, hi, rev, count)
+            let expected: Vec<MEntry> = []
+            let j: u64 = 0
+            while j < model.len() {
+                let m = model[j]
+                if m.id >= lo && m.id <= hi { expected.push(m) }
+                j += 1
+            }
+            if rev { expected.reverse() }
+            let want_len = if count != 0 && count < expected.len() { count } else { expected.len() }
+            assert got.len() == want_len
+            let k: u64 = 0
+            while k < want_len {
+                assert got[k].id == expected[k].id
+                assert entry_val(got[k]) == expected[k].val
+                k += 1
+            }
+        } else {
+            // Random lookup and endpoint checks.
+            let id = if model.len() > 0 && rng % 2 == 0 {
+                model[(rng / 13) % model.len()].id
+            } else {
+                Id { ms: rng % 5000, seq: rng % 3 }
+            }
+            let .Some(k) = m_index(model, id) else {
+                assert !s.contains(id)
+                assert s.entry(id) is .None
+                i += 1
+                continue
+            }
+            assert s.contains(id)
+            let .Some(ev) = s.entry(id) else { assert false; i += 1; continue }
+            assert ev.id == id
+            let val: u8 = 0
+            ev.for_each_field(|name: [u8], value: [u8]| {
+                if name.eq(b"f") && value.len() == 1 { val = value[0] }
+            })
+            assert val == model[k].val
+        }
+        rng = rnd_step(rng)
+        // Cheap invariants after every operation.
+        assert s.len() == model.len()
+        if model.len() > 0 {
+            assert s.first_id() == .Some(model[0].id)
+            assert s.last_entry_id() == .Some(model[model.len() - 1].id)
+        } else {
+            assert s.first_id() is .None && s.last_entry_id() is .None
+        }
+        if i % 40 == 0 { verify_matches(s, model) }
+        i += 1
+    }
+    verify_matches(s, model)
+}
+
+
+@derive(Copy)
+priv struct MPend {
+    id: Id
+    owner: u8
+    dt: i64
+    count: i64
+}
+
+priv fn id_idx(list: Vec<Id>, id: Id) -> Option<u64> {
+    let n = list.len()
+    let i: u64 = 0
+    while i < n {
+        if list[i] == id { return .Some(i) }
+        if list[i] > id { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn mp_idx(list: Vec<MPend>, id: Id) -> Option<u64> {
+    let n = list.len()
+    let i: u64 = 0
+    while i < n {
+        if list[i].id == id { return .Some(i) }
+        if list[i].id > id { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn mp_delete(mut list: Vec<MPend>, id: Id) {
+    if mp_idx(list, id) is .Some(k) {
+        let _ = list.remove(k) ?? MPend { id: Id.min(), owner: 0, dt: 0, count: 0 }
+    }
+}
+
+priv fn mp_upsert(mut list: Vec<MPend>, item: MPend) {
+    mp_delete(mut list, item.id)
+    list.push(item)
+    let j = list.len() - 1
+    while j > 0 && list[j - 1].id > list[j].id {
+        let t = list[j]
+        list[j] = list[j - 1]
+        list[j - 1] = t
+        j -= 1
+    }
+}
+
+priv fn queue_delete(mut q: Vec<Id>, id: Id) {
+    let n = q.len()
+    let i: u64 = 0
+    while i < n {
+        if q[i] == id {
+            let _ = q.remove(i) ?? id
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn owner_name(owner: u8) -> [u8] {
+    if owner == 1 { return b"c1" }
+    if owner == 2 { return b"c2" }
+    b""
+}
+
+priv fn model_acked(ids: Vec<Id>, pend: Vec<MPend>, last_del: Id, id: Id) -> bool {
+    if id_idx(ids, id) is .None { return false }
+    if id > last_del { return false }
+    mp_idx(pend, id) is .None
+}
+
+priv fn check_pending(s: Stream, pend: Vec<MPend>, now: i64) fails { NoSuchGroup } {
+    let det = s.xpending_detail(b"g", Id.min(), Id.max(), 100000, .None, .None, now)?
+    assert det.len() == pend.len()
+    let i: u64 = 0
+    while i < pend.len() {
+        assert det[i].id == pend[i].id
+        assert det[i].owner.view_of().eq(owner_name(pend[i].owner))
+        assert det[i].count == pend[i].count
+        let want_idle: i64 = if pend[i].owner == 255 { -1 } else { now - pend[i].dt }
+        assert det[i].idle == want_idle
+        i += 1
+    }
+}
+
+test "group model: mixed pending, ack, nack, claim, autoclaim and trim operations" (seed: u64) {
+    let s = fresh()
+    s.group_create(b"g", Id.min(), .None)?
+    let ids: Vec<Id> = []
+    let pend: Vec<MPend> = []
+    let nacked: Vec<Id> = []
+    let last_del = Id.min()
+    let last_id = Id.min()
+    let rng = seed * 29 + 11
+    let i: u64 = 0
+    while i < 1500 {
+        rng = rnd_step(rng)
+        let op = rng % 11
+        let now: i64 = (i.to_i64() + 1) * 10
+        rng = rnd_step(rng)
+        if op <= 1 {
+            // Add an entry.
+            let delta = (rng % 30) + 1
+            let cand = Id { ms: last_id.ms + delta, seq: rng % 4 }
+            let _ = add_one(mut s, .Explicit { id: cand }, b"f", b"v", now)?
+            ids.push(cand)
+            last_id = cand
+        } else if op == 2 {
+            // Read new entries for c1 or c2, sometimes NOACK and sometimes unlimited count.
+            let who: u8 = if rng % 2 == 0 { 1 } else { 2 }
+            let cname: [u8] = if who == 1 { b"c1" } else { b"c2" }
+            let noack = rng % 5 == 0
+            let count = rng % 5
+            let got = s.read_group_new(b"g", cname, count, noack, now)?
+            let expected: Vec<Id> = []
+            let j: u64 = 0
+            while j < ids.len() {
+                if ids[j] > last_del {
+                    if count != 0 && expected.len() >= count { break }
+                    expected.push(ids[j])
+                }
+                j += 1
+            }
+            assert got.len() == expected.len()
+            let k: u64 = 0
+            while k < expected.len() {
+                assert got[k].id == expected[k]
+                let id = expected[k]
+                if !noack {
+                    if mp_idx(pend, id) is .Some(pk) && pend[pk].owner == 255 {
+                        queue_delete(mut nacked, id)
+                    }
+                    mp_upsert(mut pend, MPend { id, owner: who, dt: now, count: 1 })
+                }
+                last_del = id
+                k += 1
+            }
+        } else if op == 3 {
+            // XACK on a random pending ID or a missing ID.
+            let id: Id = if pend.len() > 0 && rng % 4 != 0 {
+                pend[(rng / 7) % pend.len()].id
+            } else {
+                Id { ms: rng % 5000, seq: rng % 3 }
+            }
+            let got = s.xack(b"g", [id])
+            let expect: u64 = if mp_idx(pend, id) is .Some(_) { 1 } else { 0 }
+            assert got == expect
+            if expect == 1 {
+                if mp_idx(pend, id) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, id) }
+                mp_delete(mut pend, id)
+            }
+        } else if op == 4 {
+            // XNACK with a random mode, sometimes RETRYCOUNT and FORCE.
+            let mode_i = rng % 3
+            let mode: NackMode = if mode_i == 0 { .Silent } else if mode_i == 1 { .Fail } else { .Fatal }
+            let use_rc = rng % 4 == 0
+            let rc: Option<i64> = if use_rc { .Some((rng % 20).to_i64()) } else { .None }
+            let force = rng % 3 == 0
+            let id: Id = if (pend.len() > 0 && rng % 5 != 0) || ids.len() == 0 {
+                if pend.len() > 0 { pend[(rng / 5) % pend.len()].id } else { Id { ms: 9999, seq: 0 } }
+            } else {
+                ids[(rng / 11) % ids.len()]
+            }
+            let got = s.xnack(b"g", mode, [id], rc, force)?
+            let has = mp_idx(pend, id)
+            let expect: u64 = if has is .Some(_) {
+                1
+            } else if force && id_idx(ids, id) is .Some(_) {
+                1
+            } else {
+                0
+            }
+            assert got == expect
+            if has is .Some(pk) {
+                let old = pend[pk]
+                let nc: i64 = if rc is .Some(_) {
+                    rc ?? 0
+                } else {
+                    match mode {
+                        .Silent => if old.count > 0 { old.count - 1 } else { 0 },
+                        .Fail => old.count,
+                        .Fatal => 9223372036854775807,
+                    }
+                }
+                mp_upsert(mut pend, MPend { id, owner: 255, dt: 0, count: nc })
+                queue_delete(mut nacked, id)
+                nacked.push(id)
+            } else if expect == 1 {
+                let sc: i64 = if rc is .Some(_) {
+                    rc ?? 0
+                } else {
+                    match mode {
+                        .Fatal => 9223372036854775807,
+                        _ => 0,
+                    }
+                }
+                mp_upsert(mut pend, MPend { id, owner: 255, dt: 0, count: sc })
+                queue_delete(mut nacked, id)
+                nacked.push(id)
+            }
+        } else if op == 5 {
+            // XDELEX with a random policy.
+            let pol_i = rng % 3
+            let pol: RefPolicy = if pol_i == 0 { .KeepRef } else if pol_i == 1 { .DelRef } else { .Acked }
+            let id: Id = if ids.len() > 0 && rng % 5 != 0 {
+                ids[(rng / 8) % ids.len()]
+            } else {
+                Id { ms: rng % 5000, seq: rng % 3 }
+            }
+            let got = s.xdelex([id], pol)
+            let exists = id_idx(ids, id)
+            let expect: i64 = match pol {
+                .KeepRef => if exists is .Some(_) { 1 } else { -1 },
+                .DelRef => {
+                    if mp_idx(pend, id) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, id) }
+                    mp_delete(mut pend, id)
+                    if exists is .Some(_) { 1 } else { -1 }
+                },
+                .Acked => {
+                    // Whether every group is done with it is asked first, also for an ID that is gone.
+                    if id > last_del || mp_idx(pend, id) is .Some(_) { 2 } else if exists is .Some(_) { 1 } else { -1 }
+                },
+            }
+            assert got[0] == expect
+            if exists is .Some(k) {
+                if pol == .KeepRef || pol == .DelRef || expect == 1 {
+                    let _ = ids.remove(k) ?? id
+                }
+            }
+            if pol == .DelRef {
+                if mp_idx(pend, id) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, id) }
+                mp_delete(mut pend, id)
+            }
+        } else if op == 6 {
+            // Exact trim with a random strategy and policy.
+            let kind_i = rng % 2
+            let pol_i = (rng / 3) % 3
+            let pol: RefPolicy = if pol_i == 0 { .KeepRef } else if pol_i == 1 { .DelRef } else { .Acked }
+            let spec = TrimSpec { kind: .MaxLen { max: 0 }, approx: false }
+            if kind_i == 0 {
+                let threshold = rng % (ids.len() + 4)
+                spec = TrimSpec { kind: .MaxLen { max: threshold }, approx: false }
+            } else {
+                let midx = (rng / 5) % (ids.len() + 1)
+                let minid: Id = if midx < ids.len() { ids[midx] } else { Id { ms: 9999, seq: 0 } }
+                spec = TrimSpec { kind: .MinId { min: minid }, approx: false }
+            }
+            let removed = s.trim(spec, pol)
+            let to_remove: Vec<Id> = []
+            if pol == .Acked {
+                match spec.kind {
+                    .MaxLen { max } => {
+                        let need: u64 = if ids.len() > max { ids.len() - max } else { 0 }
+                        let j: u64 = 0
+                        while j < ids.len() && to_remove.len() < need {
+                            let id = ids[j]
+                            if model_acked(ids, pend, last_del, id) { to_remove.push(id) }
+                            j += 1
+                        }
+                    },
+                    .MinId { min } => {
+                        let j: u64 = 0
+                        while j < ids.len() && ids[j] < min {
+                            let id = ids[j]
+                            if model_acked(ids, pend, last_del, id) { to_remove.push(id) }
+                            j += 1
+                        }
+                    },
+                }
+            } else {
+                match spec.kind {
+                    .MaxLen { max } => {
+                        let n = if ids.len() > max { ids.len() - max } else { 0 }
+                        let j: u64 = 0
+                        while j < n { to_remove.push(ids[j]); j += 1 }
+                    },
+                    .MinId { min } => {
+                        let j: u64 = 0
+                        while j < ids.len() && ids[j] < min { to_remove.push(ids[j]); j += 1 }
+                    },
+                }
+            }
+            assert removed == to_remove.len()
+            for k in 0..to_remove.len() {
+                let rid = to_remove[k]
+                let idx = id_idx(ids, rid) ?? 0
+                let _ = ids.remove(idx) ?? rid
+                if pol == .DelRef {
+                    if mp_idx(pend, rid) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, rid) }
+                    mp_delete(mut pend, rid)
+                }
+            }
+        } else if op == 7 {
+            // XCLAIM with random flags.
+            let who: u8 = if rng % 2 == 0 { 1 } else { 2 }
+            let cname: [u8] = if who == 1 { b"c1" } else { b"c2" }
+            let id: Id = if pend.len() > 0 && rng % 5 != 0 {
+                pend[(rng / 9) % pend.len()].id
+            } else if ids.len() > 0 && rng % 2 == 0 {
+                ids[(rng / 13) % ids.len()]
+            } else {
+                Id { ms: rng % 5000, seq: rng % 3 }
+            }
+            let retry_val: i64 = if rng % 3 == 0 { (rng % 10).to_i64() } else { -1 }
+            let rc: Option<i64> = if rng % 4 == 0 { .Some(retry_val) } else { .None }
+            let justid = rng % 3 == 0
+            let force = rng % 3 == 0
+            let lastopt: Option<Id> = if rng % 7 == 0 { .Some(Id { ms: rng % 5000, seq: 0 }) } else { .None }
+            let o = ClaimOpts { min_idle: 0, delivery_time: .Some(now), retrycount: rc, force, justid, lastid: lastopt }
+            let got = s.xclaim(b"g", cname, [id], o, now)?
+            let rc_ok = rc is .Some(_) && (rc ?? -1) >= 0
+            let exists = id_idx(ids, id)
+            let expect_claim = false
+            if mp_idx(pend, id) is .Some(pk) {
+                let p = pend[pk]
+                if exists is .Some(_) {
+                    expect_claim = true
+                    let nc: i64 = if rc_ok { rc ?? 0 } else if justid { p.count } else if p.count >= 9223372036854775807 { p.count } else { p.count + 1 }
+                    if p.owner == 255 { queue_delete(mut nacked, id) }
+                    mp_upsert(mut pend, MPend { id, owner: who, dt: now, count: nc })
+                } else {
+                    if p.owner == 255 { queue_delete(mut nacked, id) }
+                    mp_delete(mut pend, id)
+                }
+            } else if force && exists is .Some(_) {
+                expect_claim = true
+                let nc: i64 = if rc_ok { rc ?? 0 } else if justid { 1 } else { 2 }
+                mp_upsert(mut pend, MPend { id, owner: who, dt: now, count: nc })
+            }
+            assert got.len() == if expect_claim { 1 } else { 0 }
+            if expect_claim { assert got[0].id == id }
+            if lastopt is .Some(_) {
+                let lid = lastopt ?? Id.min()
+                if lid > last_del { last_del = lid }
+            }
+        } else if op == 8 {
+            // XAUTOCLAIM with a random cursor, count, min-idle and JUSTID.
+            let who: u8 = if rng % 2 == 0 { 1 } else { 2 }
+            let cname: [u8] = if who == 1 { b"c1" } else { b"c2" }
+            let count: u64 = (rng % 3) + 1
+            let justid = rng % 3 == 0
+            let min_idle: i64 = (rng % 31).to_i64()
+            let start: Id = if pend.len() > 0 && rng % 3 != 0 {
+                pend[(rng / 6) % pend.len()].id
+            } else {
+                Id.min()
+            }
+            let res = s.xautoclaim(b"g", cname, min_idle, start, AutoClaimOpts { count, justid }, now)?
+            // Model the scan.
+            let exp_claimed: Vec<Id> = []
+            let exp_deleted: Vec<Id> = []
+            let scan_budget = count * 10
+            let cursor: Id = Id.min()
+            let scanned: u64 = 0
+            let jj: u64 = 0
+            loop {
+                if exp_claimed.len() + exp_deleted.len() >= count || scanned >= scan_budget {
+                    if jj < pend.len() { cursor = pend[jj].id }
+                    break
+                }
+                if jj >= pend.len() { cursor = Id.min(); break }
+                let p = pend[jj]
+                jj += 1
+                scanned += 1
+                if p.id < start { continue }
+                if id_idx(ids, p.id) is .None {
+                    if p.owner == 255 { queue_delete(mut nacked, p.id) }
+                    mp_delete(mut pend, p.id)
+                    exp_deleted.push(p.id)
+                    jj -= 1
+                    continue
+                }
+                let idle: i64 = if p.owner == 255 { 9223372036854775807 } else { now - p.dt }
+                if idle < min_idle { continue }
+                let nc: i64 = if justid { p.count } else if p.count >= 9223372036854775807 { p.count } else { p.count + 1 }
+                if p.owner == 255 { queue_delete(mut nacked, p.id) }
+                mp_upsert(mut pend, MPend { id: p.id, owner: who, dt: now, count: nc })
+                exp_claimed.push(p.id)
+                // Removing/upserting pend does not change sorted key order; jj index stays valid because
+                // only this entry's values change.
+            }
+            assert res.cursor == cursor
+            assert res.claimed.len() == exp_claimed.len()
+            let k: u64 = 0
+            while k < exp_claimed.len() {
+                assert res.claimed[k].id == exp_claimed[k]
+                k += 1
+            }
+            assert res.deleted.len() == exp_deleted.len()
+            k = 0
+            while k < exp_deleted.len() {
+                assert res.deleted[k] == exp_deleted[k]
+                k += 1
+            }
+        } else if op == 9 {
+            // History read for a random consumer and cursor.
+            let who: u8 = if rng % 2 == 0 { 1 } else { 2 }
+            let cname: [u8] = if who == 1 { b"c1" } else { b"c2" }
+            let after: Id = if ids.len() > 0 && rng % 4 != 0 { ids[(rng / 3) % ids.len()] } else { Id.min() }
+            let count = rng % 4
+            let got = s.read_group_history(b"g", cname, after, count, now)?
+            let exp_ids: Vec<Id> = []
+            let j: u64 = 0
+            while j < pend.len() {
+                let p = pend[j]
+                if p.owner == who && p.id > after {
+                    if count != 0 && exp_ids.len() >= count { break }
+                    exp_ids.push(p.id)
+                }
+                j += 1
+            }
+            assert got.len() == exp_ids.len()
+            let k: u64 = 0
+            while k < exp_ids.len() {
+                assert got[k].id == exp_ids[k]
+                let exists = id_idx(ids, exp_ids[k]) is .Some(_)
+                assert (got[k].entry is .Some(_)) == exists
+                let pidx = mp_idx(pend, exp_ids[k]) ?? 0
+                let old = pend[pidx]
+                let nc = if old.count >= 9223372036854775807 { old.count } else { old.count + 1 }
+                if exists { mp_upsert(mut pend, MPend { id: old.id, owner: old.owner, dt: now, count: nc }) }
+                k += 1
+            }
+        } else {
+            // Approximate trim (MAXLEN) only removes a block prefix; check the pending IDs
+            // removed with DELREF.
+            let threshold = rng % (ids.len() + 5)
+            let pol_i = rng % 2
+            let pol: RefPolicy = if pol_i == 0 { .KeepRef } else { .DelRef }
+            let lim: u64 = if rng % 3 == 0 { 0 } else { if rng % 2 == 0 { 100 } else { 50 } }
+            let spec = TrimSpec { kind: .MaxLen { max: threshold }, approx: true, limit: lim }
+            let before = ids.len()
+            let removed = s.trim(spec, pol)
+            assert removed <= before
+            let k: u64 = 0
+            while k < removed {
+                let rid = ids[k]
+                if pol == .DelRef {
+                    if mp_idx(pend, rid) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, rid) }
+                    mp_delete(mut pend, rid)
+                }
+                k += 1
+            }
+            ids.drop_front(removed)
+        }
+        rng = rnd_step(rng)
+        // Cheap invariants every operation; full pending comparison periodically.
+        assert s.len() == ids.len()
+        assert s.group_last_id(b"g") == .Some(last_del)
+        if ids.len() > 0 {
+            assert s.first_id() == .Some(ids[0])
+            assert s.last_entry_id() == .Some(ids[ids.len() - 1])
+        } else {
+            assert s.first_id() is .None && s.last_entry_id() is .None
+        }
+        if i % 7 == 0 { check_pending(s, pend, now)? }
+        i += 1
+    }
+    check_pending(s, pend, 15000)?
+}
+
+test "ids at 64-bit limits and auto/seq-star exhaustion" {
+    let s = fresh()
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 0, seq: 1 } }, b"f", b"v", 0)?
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 0, seq: 18446744073709551615 } }, b"f", b"v", 0)?
+    let carry = add_one(mut s, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    assert carry == Id { ms: 1, seq: 0 }
+    let _ = add_one(mut s, .Explicit { id: Id { ms: 18446744073709551615, seq: 18446744073709551615 } }, b"f", b"v", 0)?
+    let ex1 = try { let _ = add_one(mut s, .Explicit { id: Id { ms: 2, seq: 2 } }, b"f", b"v", 0)?; false } catch { Exhausted { .. } => true, _ => ? }
+    assert ex1
+    let ex2 = try { let _ = add_one(mut s, .AutoSeq { ms: 0 }, b"f", b"v", 0)?; false } catch { Exhausted { .. } => true, _ => ? }
+    assert ex2
+    let ex3 = try { let _ = add_one(mut s, .Auto, b"f", b"v", 0)?; false } catch { Exhausted { .. } => true, _ => ? }
+    assert ex3
+    let ex4 = try { let _ = add_one(mut s, .AutoSeq { ms: 18446744073709551615 }, b"f", b"v", 0)?; false } catch { Exhausted { .. } => true, _ => ? }
+    assert ex4
+    let zero = try { let _ = add_one(mut s, .Explicit { id: Id.min() }, b"f", b"v", 0)?; false } catch { MustBeGreaterThanZero { .. } => true, _ => ? }
+    assert zero
+    let ex5 = try { let _ = add_one(mut s, .AutoSeq { ms: 1 }, b"f", b"v", 0)?; false } catch { Exhausted { .. } => true, _ => ? }
+    assert ex5
+    // Sequence 0 of ms 0 is invalid; 0-* starts at 0-1 and carries.
+    let s2 = fresh()
+    let a = add_one(mut s2, .AutoSeq { ms: 0 }, b"f", b"v", 0)?
+    assert a == Id { ms: 0, seq: 1 }
+    let b = add_one(mut s2, .AutoSeq { ms: 0 }, b"f", b"v", 0)?
+    assert b == Id { ms: 0, seq: 2 }
+    // Reaching the last generated ID disables lag? No: reading restores entries-read after deletion.
+    let s3 = fresh()
+    for i in 1..=5u64 { let _ = add_one(mut s3, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)? }
+    s3.group_create(b"g", Id.min(), .Some(2))?
+    let _ = s3.read_group_new(b"g", b"c", 2, false, 10)?
+    let gi = s3.group_info(b"g") ?? GroupSummaryInfo { name: [], consumers: 0, pending: 0, last_delivered: Id.min(), entries_read: .None, lag: .None }
+    assert gi.entries_read == .Some(2)
+    assert gi.lag == .Some(3)
+}
+
+test "one million entries" {
+    let s = fresh()
+    let fields: Vec<FieldArg> = [fa(b"f", b"v")]
+    let i: u64 = 1
+    while i <= 1000000 {
+        let _ = s.add(.Explicit { id: Id { ms: i, seq: 0 } }, fields.view_of(), AddOpts.new(), 0)?
+        i += 1
+    }
+    assert s.len() == 1000000
+    assert s.block_count() == 10000
+    assert s.first_id() == .Some(Id { ms: 1, seq: 0 })
+    assert s.last_entry_id() == .Some(Id { ms: 1000000, seq: 0 })
+    assert s.last_id() == Id { ms: 1000000, seq: 0 }
+    assert s.contains(Id { ms: 500000, seq: 0 })
+    assert !s.contains(Id { ms: 1000001, seq: 0 })
+    let mid = s.range(Id { ms: 500000, seq: 0 }, Id.max(), false, 3)
+    assert mid.len() == 3
+    assert mid[0].id == Id { ms: 500000, seq: 0 }
+    assert mid[2].id == Id { ms: 500002, seq: 0 }
+    let rev = s.range(Id.min(), Id.max(), true, 2)
+    assert rev.len() == 2
+    assert rev[0].id == Id { ms: 1000000, seq: 0 }
+    assert rev[1].id == Id { ms: 999999, seq: 0 }
+    let before = s.bytes_used()
+    assert before > 0
+    assert before / s.len() < 60
+    // Deleting one entry in the middle compacts that block and keeps surrounding entries.
+    assert s.del([Id { ms: 500000, seq: 0 }]) == 1
+    assert s.len() == 999999
+    assert s.contains(Id { ms: 499999, seq: 0 })
+    assert s.contains(Id { ms: 500001, seq: 0 })
+    assert !s.contains(Id { ms: 500000, seq: 0 })
+}
+
+test "single-entry group read cursors and radix node helper" {
+    let s = fresh()
+    assert s.radix_tree_nodes() == 1
+    let fields: Vec<FieldArg> = [fa(b"f", b"v")]
+    for i in 1..=150 {
+        let _ = s.add(.Explicit { id: Id { ms: i, seq: 0 } }, fields.view_of(), AddOpts.new(), 0)?
+    }
+    assert s.block_count() == 2
+    assert s.radix_tree_nodes() == 4
+    s.group_create(b"g", Id.min(), .None)?
+    let a = s.group_read_next(b"g", b"c", false, 100)? ?? Entry { id: Id.min(), fields: [] }
+    assert a.id == Id { ms: 1, seq: 0 }
+    let b = s.group_read_next(b"g", b"c", false, 110)? ?? Entry { id: Id.min(), fields: [] }
+    assert b.id == Id { ms: 2, seq: 0 }
+    let h = s.group_history_next(b"g", b"c", Id.min(), 150)? ?? PendingRead { id: Id.min(), entry: .None, idle: 0, count: 0, claimed: false }
+    assert h.id == Id { ms: 1, seq: 0 }
+    assert h.claimed == false
+    let h2 = s.group_history_next(b"g", b"c", Id { ms: 1, seq: 0 }, 160)? ?? PendingRead { id: Id.min(), entry: .None, idle: 0, count: 0, claimed: false }
+    assert h2.id == Id { ms: 2, seq: 0 }
+    let h3 = s.group_history_next(b"g", b"c", Id { ms: 2, seq: 0 }, 170)?
+    assert h3 is .None
+    // NOACK single reads still advance the group, and empty reads return None.
+    let s2 = fresh()
+    let _ = add_one(mut s2, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
+    s2.group_create(b"g", Id.min(), .None)?
+    let x = s2.group_read_next(b"g", b"c", true, 10)? ?? Entry { id: Id.min(), fields: [] }
+    assert x.id == Id { ms: 1, seq: 0 }
+    let xn = s2.group_read_next(b"g", b"c", false, 20)?
+    assert xn is .None
+    assert s2.xpending_summary(b"g")?.count == 0
+}
+
+priv fn add_many(mut s: Stream, n: u64) fails {
+    MustBeGreaterThanZero, EqualOrSmaller, Exhausted, EmptyProducerId, EmptyIdempotentId, IdmpNeedsAutoId
+} {
+    let fs: Vec<FieldArg> = [fa(b"f", b"v")]
+    let i: u64 = 1
+    while i <= n {
+        let _ = s.add(.Explicit { id: Id { ms: i, seq: 0 } }, fs.view_of(), AddOpts.new(), 0)?
+        i += 1
+    }
+}
+
+test "claim keeps only count best candidates and sorts fully for count 0" {
+    let s = fresh()
+    let n: u64 = 12000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    // Delivery times decrease with ID, so idle time increases with ID: the old insertion sort
+    // saw its worst case on every claim.
+    let i: u64 = 1
+    while i <= n {
+        let t: i64 = (n + 1 - i).to_i64()
+        let seen: u64 = 0
+        s.for_each_group_new(b"g", b"c1", 1, false, t, |_v: EntryView| -> bool { seen += 1; true })?
+        assert seen == 1
+        i += 1
+    }
+    let now: i64 = (n + 2).to_i64()
+    let out = s.read_group_claim(b"g", b"c2", 0, 4, false, now)?
+    assert out.len() == 4
+    assert out[0].id == Id { ms: n, seq: 0 }
+    assert out[1].id == Id { ms: n - 1, seq: 0 }
+    assert out[2].id == Id { ms: n - 2, seq: 0 }
+    assert out[3].id == Id { ms: n - 3, seq: 0 }
+    // count == 0 exercises the full O(n log n) sort branch; callback avoids owning fields.
+    let seen: u64 = 0
+    let first = Id.min()
+    s.for_each_group_claim(b"g", b"c3", 0, 0, false, now, |id: Id, _e: Option<EntryView>, _idle: i64, _c: i64, claimed: bool| -> bool {
+        if seen == 0 { first = id }
+        assert claimed
+        seen += 1
+        true
+    })?
+    assert seen == n
+    assert first == Id { ms: n - 4, seq: 0 }
+}
+
+test "autoclaim walks bounded chunks and keeps cursors" {
+    let s = fresh()
+    let n: u64 = 100000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    let got: u64 = 0
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| -> bool { got += 1; true })?
+    assert got == n
+    let total: u64 = 0
+    let start = Id { ms: 1, seq: 0 }
+    let i: u64 = 0
+    while i < 1000 {
+        let scan = s.for_each_autoclaim(b"g", b"c2", 0, start, AutoClaimOpts { count: 10, justid: true }, 100000, |_id: Id, _e: Option<EntryView>| { total += 1 })?
+        assert scan.claimed == 10
+        assert scan.cursor == Id { ms: start.ms + 10, seq: 0 }
+        start = scan.cursor
+        i += 1
+    }
+    assert total == 10000
+}
+
+test "pending filters and history stop after count" {
+    let s = fresh()
+    let n: u64 = 60000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    let seen: u64 = 0
+    s.for_each_group_new(b"g", b"c1", n - 20, false, 100, |_v: EntryView| -> bool { seen += 1; true })?
+    assert seen == n - 20
+    let seen2: u64 = 0
+    s.for_each_group_new(b"g", b"c2", 20, false, 100, |_v: EntryView| -> bool { seen2 += 1; true })?
+    assert seen2 == 20
+    let i: u64 = 0
+    while i < 1000 {
+        let local: u64 = 0
+        s.for_each_pending_detail(b"g", Id.min(), Id.max(), 10, .Some(0), .None, 200, |id: Id, owner: [u8], _idle: i64, _c: i64| {
+            assert id == Id { ms: local + 1, seq: 0 }
+            assert owner.eq(b"c1")
+            local += 1
+        })?
+        assert local == 10
+        i += 1
+    }
+    let cname: [u8] = b"c2"
+    i = 0
+    while i < 1000 {
+        let local: u64 = 0
+        s.for_each_pending_detail(b"g", Id.min(), Id.max(), 10, .None, .Some(cname), 200, |id: Id, owner: [u8], _idle: i64, _c: i64| {
+            assert id == Id { ms: (n - 20) + local + 1, seq: 0 }
+            assert owner.eq(b"c2")
+            local += 1
+        })?
+        assert local == 10
+        i += 1
+    }
+    i = 0
+    while i < 1000 {
+        let local: u64 = 0
+        s.for_each_group_history(b"g", b"c1", Id.min(), 10, 300, |id: Id, entry: Option<EntryView>, _idle: i64, _c: i64, claimed: bool| -> bool {
+            assert id == Id { ms: local + 1, seq: 0 }
+            assert entry is .Some(_)
+            assert !claimed
+            local += 1
+            true
+        })?
+        assert local == 10
+        i += 1
+    }
+    // Acked entries must also leave the consumer's own pending map.
+    assert s.xack(b"g", [Id { ms: 1, seq: 0 }]) == 1
+    assert s.group_delconsumer(b"g", b"c1")? == n - 21
+}
+
+test "full info stops after count" {
+    let s = fresh()
+    let n: u64 = 50000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    let seen: u64 = 0
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| -> bool { seen += 1; true })?
+    assert seen == n
+    let i: u64 = 0
+    while i < 1000 {
+        let pf = s.group_pending_full(b"g", 10)?
+        assert pf.len() == 10
+        assert pf[0].id == Id { ms: 1, seq: 0 }
+        assert pf[9].id == Id { ms: 10, seq: 0 }
+        assert pf[0].owner.view_of().eq(b"c1")
+        let cf = s.consumers_full(b"g", 10)?
+        assert cf.len() == 1
+        assert cf[0].pending.len() == 10
+        assert cf[0].pending[9].id == Id { ms: 10, seq: 0 }
+        let cb: u64 = 0
+        s.for_each_pending_full(b"g", 10, |_id: Id, owner: [u8], _dt: i64, _c: i64| {
+            assert owner.eq(b"c1")
+            cb += 1
+        })?
+        assert cb == 10
+        i += 1
+    }
+}
+
+test "nacked release and claim stay ordered and fast" {
+    let s = fresh()
+    let n: u64 = 20000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    let seen: u64 = 0
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| -> bool { seen += 1; true })?
+    assert seen == n
+    let ids: Vec<Id> = Vec.with_capacity(n)
+    let i: u64 = 1
+    while i <= n {
+        ids.push(Id { ms: i, seq: 0 })
+        i += 1
+    }
+    assert s.xnack(b"g", .Fail, ids.view_of(), .None, false)? == n
+    i = 0
+    while i < n {
+        let _ = s.xnack(b"g", .Fail, [ids[i]], .None, false)?
+        i += 1
+    }
+    let claimed: u64 = 0
+    s.for_each_group_claim(b"g", b"c2", 0, n, false, 200, |id: Id, _entry: Option<EntryView>, _idle: i64, _c: i64, is_claimed: bool| -> bool {
+        assert is_claimed
+        assert id == Id { ms: claimed + 1, seq: 0 }
+        claimed += 1
+        true
+    })?
+    assert claimed == n
+}
+
+test "one entry with 100000 distinct fields is linear" {
+    let s = fresh()
+    let n: u64 = 100000
+    let names: Vec<u8> = Vec.with_capacity(n * 4)
+    let i: u64 = 0
+    while i < n {
+        names.push_u64_le(i)
+        i += 1
+    }
+    let nv = names.view_of()
+    let fs: Vec<FieldArg> = []
+    i = 0
+    while i < n {
+        fs.push(fa(nv[i * 4..i * 4 + 4], b"v"))
+        i += 1
+    }
+    let id = s.add(.Explicit { id: Id { ms: 1, seq: 0 } }, fs.view_of(), AddOpts.new(), 0)?
+    assert s.len() == 1
+    let v = s.entry(id) ?? return
+    assert v.field_count() == n
+    let count: u64 = 0
+    v.for_each_field(|name: [u8], value: [u8]| {
+        assert name.len() == 4
+        assert name.eq(nv[count * 4..count * 4 + 4])
+        assert value.eq(b"v")
+        count += 1
+    })
+    assert count == n
+}
+
+test "trim exact drops whole blocks and maxlen append stays linear" {
+    let s = fresh()
+    let n: u64 = 500000
+    add_many(mut s, n)?
+    let removed = s.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: false }, .KeepRef)
+    assert removed == n
+    assert s.len() == 0 && s.block_count() == 0
+    assert s.first_id() is .None && s.last_entry_id() is .None
+    assert s.last_id() == Id { ms: n, seq: 0 }
+    assert s.entries_added() == n
+    assert s.max_deleted_id() == Id.min()
+    let s2 = fresh()
+    let base: u64 = 300000
+    add_many(mut s2, base)?
+    let fs: Vec<FieldArg> = [fa(b"f", b"v")]
+    let o = AddOpts { trim: .Some(TrimSpec { kind: .MaxLen { max: base }, approx: false }), refs: .KeepRef, idmp: IdmpArg.none() }
+    let appends: u64 = 100000
+    let i: u64 = base + 1
+    while i <= base + appends {
+        let _ = s2.add(.Explicit { id: Id { ms: i, seq: 0 } }, fs.view_of(), o, 0)?
+        i += 1
+    }
+    assert s2.len() == base
+    assert s2.block_count() == base / 100
+    assert s2.first_id() == .Some(Id { ms: appends + 1, seq: 0 })
+    assert s2.last_entry_id() == .Some(Id { ms: base + appends, seq: 0 })
+    assert s2.info(0).blocks == base / 100
+    let tail = s2.range(Id { ms: appends + 1, seq: 0 }, Id.max(), false, 1)
+    assert tail.len() == 1 && tail[0].id == Id { ms: appends + 1, seq: 0 }
+    let scanned: u64 = 0
+    s2.for_each_entry(Id { ms: appends + 1, seq: 0 }, Id.max(), false, 0, |_v: EntryView| { scanned += 1 })
+    assert scanned == base
+}
+
+test "idmp prune is bounded per append" {
+    let s = fresh()
+    let fs: Vec<FieldArg> = [fa(b"f", b"v")]
+    let n: u64 = 30000
+    let pbuf: Vec<u8> = Vec.with_capacity(8)
+    let i: u64 = 0
+    while i < n {
+        pbuf.clear()
+        pbuf.push_u64_le(i)
+        let o = AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg { kind: .Auto, pid: pbuf.view_of(), iid: [] } }
+        let _ = s.add(.Auto, fs.view_of(), o, 1000)?
+        i += 1
+    }
+    let st = s.idmp_stats(1000)
+    assert st.pids == n && st.iids == n && st.added == n && st.duplicates == 0
+    let st2 = s.idmp_stats(103000)
+    assert st2.pids == 0 && st2.iids == 0 && st2.added == n
+    // Expiry is applied to the accessed producer on append even without a stats call first, and
+    // even when the bounded sample of other producers does not touch that producer.
+    let s2 = fresh()
+    let pids: Vec<Vec<u8>> = []
+    let i2: u64 = 0
+    while i2 < 11 {
+        let p = Vec.with_capacity(4)
+        p.push_u64_le(i2)
+        pids.push(p)
+        i2 += 1
+    }
+    let ids2: Vec<Id> = []
+    i2 = 0
+    while i2 < 11 {
+        let po = AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg { kind: .Manual, pid: pids[i2].view_of(), iid: b"i" } }
+        ids2.push(s2.add(.Auto, fs.view_of(), po, 1000)?)
+        i2 += 1
+    }
+    let po5 = AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg { kind: .Manual, pid: pids[5].view_of(), iid: b"i" } }
+    let id2 = s2.add(.Auto, fs.view_of(), po5, 103000)?
+    assert id2 != ids2[5]
+    assert s2.idmp_stats(103000).iids == 1 && s2.idmp_stats(103000).added == 12
+}
+
+test "auto iid uses two fixed-key siphash values" {
+    let one: Vec<FieldArg> = [fa(b"a", b"1")]
+    let h = auto_iid(one.view_of())
+    assert h.view_of().eq(b"\x50\xc2\x06\xf2\x41\x74\xcc\xb8\x9a\x05\xfb\xb0\x00\xcf\x58\x73")
+    let ab: Vec<FieldArg> = [fa(b"a", b"1"), fa(b"b", b"2")]
+    let ba: Vec<FieldArg> = [fa(b"b", b"2"), fa(b"a", b"1")]
+    assert auto_iid(ab.view_of()).view_of().eq(auto_iid(ba.view_of()).view_of())
+    let b1: Vec<FieldArg> = [fa(b"ab", b"c")]
+    let b2: Vec<FieldArg> = [fa(b"a", b"bc")]
+    assert !auto_iid(b1.view_of()).view_of().eq(auto_iid(b2.view_of()).view_of())
+    let twice: Vec<FieldArg> = [fa(b"a", b"1"), fa(b"a", b"1")]
+    assert !auto_iid(twice.view_of()).view_of().eq(h.view_of())
+}
+
+test "callback forms match owned replies" {
+    let s = fresh()
+    add_many(mut s, 5)?
+    s.group_create(b"g", Id.min(), .None)?
+    let owned = s.read_group_new(b"g", b"c1", 3, false, 100)?
+    s.for_each_group_new(b"g", b"c2", 3, false, 100, |_v: EntryView| -> bool { true })?
+    let det0 = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 100)?
+    assert det0[0].owner.view_of().eq(b"c1")
+    // c2 got the remaining 2; verify history callback view fields and idle/count.
+    let cb_count: u64 = 0
+    s.for_each_group_history(b"g", b"c1", Id.min(), 10, 200, |id: Id, entry: Option<EntryView>, idle: i64, old_count: i64, claimed: bool| -> bool {
+        let v = entry ?? return false
+        assert v.field_count() == 1
+        assert id == Id { ms: cb_count + 1, seq: 0 }
+        assert idle == 100
+        assert old_count == 1
+        assert !claimed
+        cb_count += 1
+        true
+    })?
+    assert cb_count == 3
+    let hist = s.read_group_history(b"g", b"c1", Id.min(), 10, 300)?
+    assert hist.len() == 3
+    assert hist[0].count == 2 && hist[0].idle == 100
+    let o = ClaimOpts { min_idle: 0, delivery_time: .None, retrycount: .None, force: false, justid: false, lastid: .None }
+    let owned_claim = s.xclaim(b"g", b"c3", [owned[0].id], o, 400)?
+    let cb_claim: u64 = 0
+    s.for_each_xclaim(b"g", b"c4", [owned[0].id], o, 500, |id: Id, entry: Option<EntryView>| {
+        assert entry is .Some(_)
+        assert id == owned_claim[0].id
+        cb_claim += 1
+    })?
+    assert cb_claim == 1
+    let owned_auto = s.xautoclaim(b"g", b"c5", 0, Id.min(), AutoClaimOpts { count: 2, justid: true }, 600)?
+    let cb_auto: u64 = 0
+    s.for_each_autoclaim(b"g", b"c6", 0, Id.min(), AutoClaimOpts { count: 2, justid: true }, 600, |_id: Id, _e: Option<EntryView>| { cb_auto += 1 })?
+    assert cb_auto == owned_auto.claimed.len()
+    assert cb_auto == 2
+}
+
+test "a claiming read goes by delivery time and then by delivery order" {
+    let s = fresh()
+    for i in 1..=4u64 { let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)? }
+    s.group_create(b"g", Id.min(), .None)?
+    let _ = s.read_group_new(b"g", b"c", 4, false, 100)?
+    // Reading 1-0 again in the same millisecond puts it last.
+    let _ = s.read_group_history(b"g", b"c", Id.min(), 1, 100)?
+    let first: Vec<u64> = []
+    for e in s.read_group_claim(b"g", b"d", 0, 0, false, 100)? { first.push(e.id.ms) }
+    assert first == [2, 3, 4, 1]
+    // Released entries go first, in the order of their release, but only once `min_idle` is over.
+    let _ = s.xnack(b"g", .Fail, [Id { ms: 4, seq: 0 }, Id { ms: 3, seq: 0 }], .None, false)?
+    assert s.read_group_claim(b"g", b"e", 500, 0, false, 400)?.len() == 0
+    let then: Vec<u64> = []
+    for e in s.read_group_claim(b"g", b"e", 200, 0, false, 400)? { then.push(e.id.ms) }
+    assert then == [4, 3, 2, 1]
+}
+
+test "destroying a group or consumer leaves the others reachable" {
+    let s = fresh()
+    s.group_create(b"a", Id.min(), .None)?
+    s.group_create(b"b", Id.min(), .None)?
+    s.group_create(b"c", Id.min(), .None)?
+    assert s.group_destroy(b"a")
+    assert s.group_exists(b"b") && s.group_exists(b"c") && !s.group_exists(b"a")
+    for name in ["x", "y", "z"] { assert s.group_createconsumer(b"c", std.bytes.of_str(name), 1)? }
+    let _ = s.group_delconsumer(b"c", b"x")?
+    assert !s.group_createconsumer(b"c", b"y", 1)? && !s.group_createconsumer(b"c", b"z", 1)?
+    assert s.consumers_info(b"c")?.len() == 2
+}

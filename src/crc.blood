@@ -1,0 +1,136 @@
+/// CRC16 (cluster key slots, XMODEM) and CRC64 (RDB/DUMP, Jones reflected).
+namespace pulse.crc
+
+@overflow(wrap)
+priv fn build_crc16() -> [u16; 256] {
+    let t: [u16; 256] = [0u16; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: u16 = (i.to_u16()) << 8u16
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if (c & 0x8000u16) != 0u16 {
+                c = (c << 1u16) ^ 0x1021u16
+            } else {
+                c = c << 1u16
+            }
+            k += 1u64
+        }
+        t[i] = c
+        i += 1u64
+    }
+    t
+}
+
+priv const CRC16_T: [u16; 256] = build_crc16()
+
+/// CRC16-XMODEM (polynomial 0x1021, initial value 0).
+@overflow(wrap)
+pub fn crc16(data: [u8]) -> u16 {
+    let c: u16 = 0u16
+    let i: u64 = 0u64
+    let n = data.len()
+    while i < n {
+        let idx = (((c >> 8u16) ^ data[i].to_u16()) & 0xffu16).to_u64()
+        c = (c << 8u16) ^ CRC16_T[idx]
+        i += 1u64
+    }
+    c
+}
+
+/// Redis Cluster hash slot for a key, honoring a non-empty `{...}` hash tag.
+pub fn key_slot(key: [u8]) -> u16 {
+    let n = key.len()
+    let found: bool = false
+    let i: u64 = 0u64
+    let mut_open: u64 = 0u64
+    while i < n {
+        if key[i] == 123u8 {
+            mut_open = i
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if found {
+        let close: u64 = 0u64
+        let hit: bool = false
+        let j: u64 = mut_open + 1u64
+        while j < n {
+            if key[j] == 125u8 {
+                close = j
+                hit = true
+                break
+            }
+            j += 1u64
+        }
+        if hit && close > mut_open + 1u64 {
+            return crc16(key[mut_open + 1u64..close]) & 0x3fffu16
+        }
+    }
+    crc16(key) & 0x3fffu16
+}
+
+// CRC64 reflected polynomial 0x95ac9329ac4bc9b5 (bit reverse of 0xad93d23594c935a9).
+priv const CRC64_POLY_REFLECTED: u64 = 0x95ac_9329_ac4b_c9b5u64
+
+@overflow(wrap)
+priv fn build_crc64() -> [u64; 2048] {
+    let t: [u64; 2048] = [0u64; 2048]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let c: u64 = i
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if (c & 1u64) != 0u64 {
+                c = (c >> 1u64) ^ CRC64_POLY_REFLECTED
+            } else {
+                c = c >> 1u64
+            }
+            k += 1u64
+        }
+        t[i] = c
+        i += 1u64
+    }
+    let slice: u64 = 1u64
+    while slice < 8u64 {
+        let base: u64 = slice * 256u64
+        let prev: u64 = (slice - 1u64) * 256u64
+        let j: u64 = 0u64
+        while j < 256u64 {
+            let p = t[prev + j]
+            t[base + j] = (p >> 8u64) ^ t[(p & 255u64)]
+            j += 1u64
+        }
+        slice += 1u64
+    }
+    t
+}
+
+priv const CRC64_T: [u64; 2048] = build_crc64()
+
+/// CRC64/Jones with the byte table and eight-byte slicing.
+@overflow(wrap)
+pub fn crc64(data: [u8]) -> u64 {
+    let c: u64 = 0u64
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        c = c ^ std.bytes.load_u64_le(data, i)
+        let v = CRC64_T[1792u64 + (c & 255u64)]
+            ^ CRC64_T[1536u64 + ((c >> 8u64) & 255u64)]
+            ^ CRC64_T[1280u64 + ((c >> 16u64) & 255u64)]
+            ^ CRC64_T[1024u64 + ((c >> 24u64) & 255u64)]
+            ^ CRC64_T[768u64 + ((c >> 32u64) & 255u64)]
+            ^ CRC64_T[512u64 + ((c >> 40u64) & 255u64)]
+            ^ CRC64_T[256u64 + ((c >> 48u64) & 255u64)]
+            ^ CRC64_T[((c >> 56u64) & 255u64)]
+        c = v
+        i += 8u64
+    }
+    while i < n {
+        c = CRC64_T[((c ^ data[i].to_u64()) & 255u64)] ^ (c >> 8u64)
+        i += 1u64
+    }
+    c
+}

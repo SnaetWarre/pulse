@@ -50,12 +50,23 @@ priv fn expect_bulk(mut db: pulse.db.Db, req: [u8], now: i64, data: [u8]) needs 
     expect(mut db, req, now, want.view_of())
 }
 
+/// Replays one request on a bare keyspace.
+priv fn replay_on(mut db: pulse.db.Db, p: pulse.resp.Parser, req: [u8]) -> bool {
+    let ctx = pulse.cmd.lend(mut db, 0)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let sink = std.bytes.Bytes.new()
+    let ok = pulse.cmd.replay(mut ctx, mut ses, p, req, mut sink)
+    pulse.cmd.give_back(mut ctx, mut db)
+    ok
+}
+
 priv fn replay_one(req: [u8]) -> bool needs { std.test.Asserts } {
     let db = new_db()
     let p = pulse.resp.Parser.new()
     let step = p.next(req)
     assert step is .Ready
-    let ok = pulse.cmd.replay(mut db, p, req)
+    let ok = replay_on(mut db, p, req)
     p.finish()
     ok
 }
@@ -64,7 +75,7 @@ priv fn replay_one_into(mut db: pulse.db.Db, req: [u8]) -> bool needs { std.test
     let p = pulse.resp.Parser.new()
     let step = p.next(req)
     assert step is .Ready
-    let ok = pulse.cmd.replay(mut db, p, req)
+    let ok = replay_on(mut db, p, req)
     p.finish()
     ok
 }
@@ -76,7 +87,7 @@ priv fn replay_all(mut db: pulse.db.Db, data: [u8]) -> bool {
         let step = p.next(data)
         match step {
             .Ready => {
-                if !pulse.cmd.replay(mut db, p, data) { return false }
+                if !replay_on(mut db, p, data) { return false }
                 p.finish()
             }
             .Need => { go = false }
@@ -111,9 +122,9 @@ test "ping echo quit" {
 
 test "unknown command formatting" {
     let db = new_db()
-    expect(mut db, rq(["FOO"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: \r\n")
+    expect(mut db, rq(["FOO"]), 1000, b"-ERR unknown command 'FOO'\r\n")
     expect(mut db, rq(["FOO", "a", "b"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a' 'b' \r\n")
-    expect(mut db, rq(["PEXPIREAT", "a", "1000"]), 1000, b"-ERR unknown command 'PEXPIREAT', with args beginning with: 'a' '1000' \r\n")
+    expect(mut db, rq(["FAILOVER", "ABORT"]), 1000, b"-ERR Pulse does not support 'failover' yet\r\n")
     // Command names are cut at 128 bytes.
     let n128 = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -133,7 +144,7 @@ test "unknown command formatting" {
         want.push_byte('A')
         j += 1
     }
-    want.push_str("', with args beginning with: \r\n")
+    want.push_str("'\r\n")
     assert std.bytes.eq(got.view_of(), want.view_of())
     // Truncation counts bytes before CR/LF sanitizing.
     let crlf_name = std.bytes.Bytes.new()
@@ -152,7 +163,7 @@ test "unknown command formatting" {
     want_crlf.push_str("  ")
     let c2: u64 = 0
     while c2 < 26 { want_crlf.push_byte('B'); c2 += 1 }
-    want_crlf.push_str("', with args beginning with: \r\n")
+    want_crlf.push_str("'\r\n")
     assert std.bytes.eq(got_crlf.view_of(), want_crlf.view_of())
     // Arguments share a 128-byte budget with their quotes and spaces.
     expect(mut db, rq(["FOO", "BBBB", "CCCC"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: 'BBBB' 'CCCC' \r\n")
@@ -178,11 +189,11 @@ test "unknown command formatting" {
     want2.push_str("' \r\n")
     assert std.bytes.eq(got2.view_of(), want2.view_of())
     // CR and LF become spaces; NUL ends the C string; other bytes pass through.
-    expect(mut db, b"*1\r\n$4\r\nA\r\nB\r\n", 1000, b"-ERR unknown command 'A  B', with args beginning with: \r\n")
+    expect(mut db, b"*1\r\n$4\r\nA\r\nB\r\n", 1000, b"-ERR unknown command 'A  B'\r\n")
     expect(mut db, b"*2\r\n$3\r\nFOO\r\n$4\r\na\r\nb\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a  b' \r\n")
     expect(mut db, b"*2\r\n$3\r\nFOO\r\n$5\r\na\x00b\xffc\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a' \r\n")
     expect(mut db, b"*2\r\n$3\r\nFOO\r\n$3\r\na\xffb\r\n", 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a\xffb' \r\n")
-    expect(mut db, b"*1\r\n$0\r\n\r\n", 1000, b"-ERR unknown command '', with args beginning with: \r\n")
+    expect(mut db, b"*1\r\n$0\r\n\r\n", 1000, b"-ERR unknown command ''\r\n")
 }
 
 test "set get basics and options" {
@@ -227,11 +238,14 @@ test "set option errors" {
     expect(mut db, rq(["SET", "k", "v", "PX", "0"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
     expect(mut db, rq(["SET", "k", "v", "PX", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
     expect(mut db, rq(["SET", "k", "v", "PX", "9223372036854775807"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
-    // Options outside the supported set are syntax errors, even though Redis has them.
-    expect(mut db, rq(["SET", "k", "v", "KEEPTTL"]), 1000, b"-ERR syntax error\r\n")
-    expect(mut db, rq(["SET", "k", "v", "GET"]), 1000, b"-ERR syntax error\r\n")
-    expect(mut db, rq(["SET", "k", "v", "EXAT", "123"]), 1000, b"-ERR syntax error\r\n")
-    expect(mut db, rq(["SET", "k", "v", "PXAT", "123"]), 1000, b"-ERR syntax error\r\n")
+    // KEEPTTL, GET and absolute expiry are supported.
+    expect(mut db, rq(["SET", "k", "v", "KEEPTTL"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "k", "v", "GET"]), 1000, b"$1\r\nv\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EXAT", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXISTS", "k"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PXAT"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PXAT", "2000", "PX", "5"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "k", "v", "PXAT", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
     // Errors happen before the db is touched.
     expect(mut db, rq(["SET", "keep", "old"]), 1000, b"+OK\r\n")
     expect(mut db, rq(["SET", "keep", "new", "NX", "XX"]), 1000, b"-ERR syntax error\r\n")
@@ -584,7 +598,7 @@ test "journal bytes for each writing command" {
     expect(mut db, rq(["SET", "fresh", "x", "NX"]), 1000, b"$-1\r\n")
     expect(mut db, rq(["SET", "nope", "x", "XX"]), 1000, b"$-1\r\n")
     expect(mut db, rq(["SET", "fresh", "x", "EX", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
-    expect(mut db, rq(["SET", "fresh", "x", "KEEPTTL"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "fresh", "x", "KEEPTTL", "EX", "1"]), 1000, b"-ERR syntax error\r\n")
     assert db.journal.len() == 0
     // Raw command forms.
     expect(mut db, rq(["incr", "n"]), 1000, b":1\r\n")
@@ -819,29 +833,103 @@ test "replaying a journal reproduces contents" {
     expect(mut dst2, rq(["DBSIZE"]), later, b":0\r\n")
 }
 
-test "command constants match their names" {
-    assert name_key("GET") == GET && name_key("get") == GET
-    assert name_key("SET") == SET && name_key("set") == SET
-    assert name_key("DEL") == DEL && name_key("del") == DEL
-    assert name_key("TTL") == TTL && name_key("ttl") == TTL
-    assert name_key("PING") == PING && name_key("ping") == PING
-    assert name_key("ECHO") == ECHO && name_key("echo") == ECHO
-    assert name_key("QUIT") == QUIT && name_key("quit") == QUIT
-    assert name_key("INCR") == INCR && name_key("incr") == INCR
-    assert name_key("DECR") == DECR && name_key("decr") == DECR
-    assert name_key("LPOP") == LPOP && name_key("lpop") == LPOP
-    assert name_key("RPOP") == RPOP && name_key("rpop") == RPOP
-    assert name_key("HSET") == HSET && name_key("hset") == HSET
-    assert name_key("HGET") == HGET && name_key("hget") == HGET
-    assert name_key("HDEL") == HDEL && name_key("hdel") == HDEL
-    assert name_key("POST") == POST && name_key("post") == POST
-    assert name_key("LPUSH") == LPUSH && name_key("lpush") == LPUSH
-    assert name_key("RPUSH") == RPUSH && name_key("rpush") == RPUSH
-    assert name_key("EXPIRE") == EXPIRE && name_key("expire") == EXPIRE
-    assert name_key("EXISTS") == EXISTS && name_key("exists") == EXISTS
-    assert name_key("DBSIZE") == DBSIZE && name_key("dbsize") == DBSIZE
-    assert name_key("LRANGE") == LRANGE && name_key("lrange") == LRANGE
-    assert name_key("PERSIST") == PERSIST && name_key("persist") == PERSIST
-    assert name_key("FLUSHDB") == FLUSHDB && name_key("flushdb") == FLUSHDB
-    assert name_key("HGETALL") == HGETALL && name_key("hgetall") == HGETALL
+test "every command name finds its own table entry, in any case" {
+    for id in 0..pulse.table.COMMANDS.len() {
+        let name = pulse.table.COMMANDS[id].name
+        let lower = std.bytes.Bytes.new()
+        lower.push_str(name)
+        let upper = std.bytes.Bytes.new()
+        for b in lower.view_of() { upper.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+        // `a|b` is a subcommand and no name of its own on the wire.
+        if std.bytes.find_byte(lower.view_of(), 0, lower.len(), '|') < lower.len() { continue }
+        assert pulse.table.lookup(lower.view_of()) is .Some(i) && i == id
+        assert pulse.table.lookup(upper.view_of()) is .Some(i) && i == id
+        // In a request, with other bytes on both sides and too few after it to read eight at once.
+        for pad in 0..9 {
+            let req = std.bytes.Bytes.new()
+            req.push_str("$$x")
+            req.push_bytes(if pad % 2 == 0 { lower.view_of() } else { upper.view_of() })
+            for _ in 0..pad { req.push_byte('T') }
+            assert pulse.table.lookup_at(req.view_of(), 2, lower.len()) is .Some(i) && i == id
+            assert pulse.table.lookup_at(req.view_of(), 1, lower.len()) is .None
+        }
+        // One more byte, or a wrong one, is another name.
+        let longer = std.bytes.Bytes.new()
+        longer.push_bytes(lower.view_of())
+        longer.push_byte('\'')
+        assert pulse.table.lookup(longer.view_of()) is .None
+        assert pulse.table.lookup(longer.view_of()[1..longer.len()]) is .None
+    }
+    assert pulse.table.lookup(b"") is .None
+    assert pulse.table.lookup(b"\x07et") is .None
+    assert pulse.table.lookup(b"POST") is .None
+    assert pulse.table.lookup(b"GET") is .Some(pulse.table.C_GET)
+}
+
+
+priv fn send(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    assert p.next(req) is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = exec_ctx(mut ctx, mut ses, p, req, now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+test "clients in different databases share one log that replays" {
+    let db = new_db()
+    db.journaling = true
+    let ctx = lend(mut db, 1000)
+    let a = pulse.ctx.Session.new()
+    let b = pulse.ctx.Session.new()
+    assert std.bytes.eq(send(mut ctx, mut a, rq(["SELECT", "12"]), 1000).view_of(), b"+OK\r\n")
+    assert ctx.db.journal.len() == 0
+    let _ = send(mut ctx, mut a, rq(["SET", "k", "twelve"]), 1000)
+    let _ = send(mut ctx, mut b, rq(["SET", "k", "zero"]), 1000)
+    let one = ctx.db.journal.len()
+    // Reading in another database logs nothing.
+    let _ = send(mut ctx, mut a, rq(["GET", "k"]), 1000)
+    assert ctx.db.journal.len() == one
+    let _ = send(mut ctx, mut b, rq(["PEXPIRE", "k", "5"]), 1000)
+    let _ = send(mut ctx, mut a, rq(["GET", "k"]), 1000)
+    // The expired key is gone from database 0, and only from there.
+    let _ = send(mut ctx, mut b, rq(["GET", "k"]), 1006)
+    let log = ctx.db.journal.view_of().to_vec()
+    let back = new_db()
+    assert replay_all(mut back, log.view_of())
+    let c2 = lend(mut back, 1006)
+    let c = pulse.ctx.Session.new()
+    assert std.bytes.eq(send(mut c2, mut c, rq(["EXISTS", "k"]), 1006).view_of(), b":0\r\n")
+    let _ = send(mut c2, mut c, rq(["SELECT", "12"]), 1006)
+    assert std.bytes.eq(send(mut c2, mut c, rq(["GET", "k"]), 1006).view_of(), b"$6\r\ntwelve\r\n")
+}
+
+priv fn failed(name: str, why: str) -> Vec<u8> {
+    std.bytes.of_str("-ERR CONFIG SET failed (possibly related to argument '$name') - $why\r\n")
+}
+
+test "config set checks numbers, sizes and text" {
+    let db = new_db()
+    let i32s = "argument must be between 0 and 2147483647 inclusive"
+    expect(mut db, rq(["CONFIG", "SET", "lfu-log-factor", "2147483648"]), 10, failed("lfu-log-factor", i32s))
+    expect(mut db, rq(["CONFIG", "SET", "lfu-log-factor", "-1"]), 10, failed("lfu-log-factor", i32s))
+    expect(mut db, rq(["CONFIG", "SET", "lfu-log-factor", "x"]), 10, failed("lfu-log-factor", "argument couldn't be parsed into an integer"))
+    expect(mut db, rq(["CONFIG", "SET", "lfu-log-factor", "2147483647"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["CONFIG", "SET", "proto-max-bulk-len", "1kb"]), 10, failed("proto-max-bulk-len", "argument must be between 1048576 and 9223372036854775807 inclusive"))
+    expect(mut db, rq(["CONFIG", "SET", "proto-max-bulk-len", "x"]), 10, failed("proto-max-bulk-len", "argument must be a memory value"))
+    expect(mut db, rq(["CONFIG", "SET", "proto-max-bulk-len", "2mb"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["CONFIG", "SET", "databases", "3"]), 10, failed("databases", "can't set immutable config"))
+    // A password that Pulse can't keep must not leave the server open.
+    let odd = b"*4\r\n$6\r\nCONFIG\r\n$3\r\nSET\r\n$11\r\nrequirepass\r\n$2\r\n\xff\xfe\r\n"
+    expect(mut db, odd, 10, failed("requirepass", "Pulse accepts only UTF-8 text here"))
+}
+
+test "command getkeys with wrong key counts" {
+    let db = new_db()
+    for n in ["9223372036854775807", "2", "0", "-1", "x"] {
+        expect(mut db, rq(["COMMAND", "GETKEYS", "ZUNION", n.clone(), "a"]), 10, b"-ERR Invalid arguments specified for command\r\n")
+        expect(mut db, rq(["COMMAND", "GETKEYS", "EVAL", "s", n.clone(), "a"]), 10, b"*0\r\n")
+    }
+    expect(mut db, rq(["COMMAND", "GETKEYS", "EVAL", "s", "1", "a"]), 10, b"*1\r\n$1\r\na\r\n")
+    expect(mut db, rq(["COMMAND", "GETKEYS", "ZUNION", "2", "a", "b"]), 10, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
 }

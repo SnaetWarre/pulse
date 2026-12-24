@@ -61,7 +61,11 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - `[u8].to_vec()` copies byte by byte. Use `Vec.with_capacity(n)` and `push_bytes`.
 - Blood has no prefetch call. `Db.warm` gets the same effect: short loops of reads that don't depend on each other, so the CPU can wait for 16 keys at once. End with `black_box()`, or the compiler may drop the reads.
 - Keep `Limits` and offsets in local `u64`s that are compared with the buffer length first. The compiler then drops most bounds checks. `@overflow(wrap)` made the parser slower, because it hid those facts.
-- A `match` pattern can be a `const` only if it is a literal, so `cmd.blood` writes out its command keys and a test checks them.
+- **A call costs more than it looks.** A command handler takes nine arguments, so some go through the stack. Marking the dispatchers of strings, lists and hashes `@inline(always)`, and keeping one inlined copy of them, cut `LPOP` from 1,152 to 911 instructions. Every other caller goes through a plain function.
+- Do work once per read, not once per command. `exec_next` keeps one `plain` flag instead of testing six states of the client.
+- Count instructions with callgrind and `--dump-line=yes` to see which line costs what. Between two runs of the same binary CPU time varies by up to 5% here, instructions by less than 1%.
+- `.clone()` works on every type without a linear part, nested ones included. `@derive(Clone)` is refused.
+- A `match` pattern can be a `const` only if it is a literal, so `table.blood` writes out its numbers.
 - `--opt 3` and `--lto full` changed CPU time by 0 to 8%. `--pgo generate` did not link here.
 - `std.sys.Uring.open` returns `.None` on Linux 6.8 with Blood 0.0.20. Blood 0.0.21 fixes it.
 
@@ -75,7 +79,7 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 
 ## Compiler limits and workarounds
 
-- **No in-place change of an enum payload.** `match v { .Str(s) => s.push_byte(x) }` is refused with `cannot_mutate_immutable_borrow: pattern binding in match holds a copy of the scrutinee`. Workaround: `pulse.db.Entry` is a struct with a `kind`, a `blob` for the key and a string value, and a 0- or 1-element `Vec` for a list or hash.
+- **No in-place change of an enum payload.** `match v { .Str(s) => s.push_byte(x) }` is refused with `cannot_mutate_immutable_borrow: pattern binding in match holds a copy of the scrutinee`. Workaround: `pulse.db.Entry` is a struct with a `kind`, a `blob` for the key and a string value, and an `id` into the pool of its type for anything else.
 
   ```blood
   enum V { Str(Vec<u8>) }

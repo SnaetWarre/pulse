@@ -1,0 +1,182 @@
+/// Benchmark for pulse.zset. Run with:
+///   blood run --release bench/zset_bench.blood -- [sizes...]
+namespace pulse.bench
+
+priv fn member16(i: u64) -> [u8; 16] {
+    // 8 little-endian bytes of the index plus 8 fixed marker bytes.
+    let out: [u8; 16] = [0u8; 16]
+    let x: u64 = i
+    let k: u64 = 0
+    while k < 8 {
+        out[k] = ((x >> (k * 8)) & 0xff).to_u8()
+        k += 1
+    }
+    out[8] = 0x61u8
+    out[9] = 0x62u8
+    out[10] = 0x63u8
+    out[11] = 0x64u8
+    out[12] = 0x00u8
+    out[13] = 0xffu8
+    out[14] = 0x65u8
+    out[15] = 0x66u8
+    out
+}
+
+priv fn score_of(i: u64) -> f64 {
+    i.to_f64() * 100.0
+}
+
+priv fn perm(k: u64, n: u64) -> u64 {
+    // 2654435761 is odd and coprime with 10^k, so it permutes 0..n for n = 10^k.
+    (k * 2654435761 + 12345) % n
+}
+
+priv fn print_line(label: str, el: u64, ops: u64, bytes: u64, n: u64) needs { std.sys.Stdio } {
+    let ns: f64 = el.to_f64() / ops.to_f64()
+    let bpe: f64 = bytes.to_f64() / n.to_f64()
+    std.sys.Stdio.eprintln("$label: ${ns} ns/op, ${bpe} bytes/entry")
+}
+
+priv fn run_size(n: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("--- n = $n ---")
+    // insert
+    let z = pulse.zset.ZSet.new()
+    let t0: u64 = std.perf.now_ns()
+    let k: u64 = 0
+    while k < n {
+        let idx: u64 = perm(k, n)
+        let m = member16(idx)
+        z.insert(score_of(idx), m)
+        k += 1
+    }
+    let t1: u64 = std.perf.now_ns()
+    let used: u64 = z.bytes_used()
+    print_line("insert", t1 - t0, n, used, n)
+    let sink: u64 = z.len().black_box()
+    let _ = sink
+
+    // rank
+    let q: u64 = if n <= 100 { 100000 } else if n <= 10000 { 200000 } else { 500000 }
+    let acc: u64 = 0
+    t0 = std.perf.now_ns()
+    k = 0
+    while k < q {
+        let idx: u64 = perm(k % n, n)
+        let m = member16(idx)
+        let r = z.rank(score_of(idx), m) ?? 0
+        acc ^= r
+        k += 1
+    }
+    t1 = std.perf.now_ns()
+    let _ = acc.black_box()
+    print_line("rank", t1 - t0, q, used, n)
+
+    // at
+    let acc2: u64 = 0
+    t0 = std.perf.now_ns()
+    k = 0
+    while k < q {
+        let idx: u64 = perm(k % n, n)
+        let v = z.at(idx) ?? (0.0, [])
+        acc2 ^= v.1.len() ^ v.0.to_bits()
+        k += 1
+    }
+    t1 = std.perf.now_ns()
+    let _ = acc2.black_box()
+    print_line("at", t1 - t0, q, used, n)
+
+    // walk 100 steps with a cursor, from a few starting ranks
+    let walks: u64 = if n <= 100 { 20000 } else if n <= 10000 { 50000 } else { 100000 }
+    let acc3: u64 = 0
+    t0 = std.perf.now_ns()
+    k = 0
+    while k < walks {
+        let start: u64 = perm(k % n, n)
+        if start + 100 <= n {
+            let c = z.cursor_at(start) ?? pulse.zset.Cursor { node: 0, idx: 0, small: false, valid: false }
+            let s: u64 = 0
+            while s < 100 {
+                let v = c.next(z) ?? (0.0, [])
+                acc3 ^= v.0.to_bits() ^ v.1.len()
+                s += 1
+            }
+        }
+        k += 1
+    }
+    t1 = std.perf.now_ns()
+    let _ = acc3.black_box()
+    print_line("walk/step", t1 - t0, walks * 100, used, n)
+
+    // update by +1 (order-preserving fast path)
+    let u: u64 = if n <= 100 { 100000 } else if n <= 10000 { 100000 } else { 200000 }
+    let acc4: u64 = 0
+    t0 = std.perf.now_ns()
+    k = 0
+    while k < u {
+        let idx: u64 = perm(k % n, n)
+        let m = member16(idx)
+        let old: f64 = score_of(idx)
+        let ok = z.update(old, old + 1.0, m)
+        acc4 += if ok { 1u64 } else { 0u64 }
+        // restore so repeated updates stay in the same order; measure both update calls?
+        // Instead update once per distinct index when u <= n, otherwise alternate old/new.
+        if u > n {
+            let _ = z.update(old + 1.0, old, m)
+        }
+        k += 1
+    }
+    t1 = std.perf.now_ns()
+    let _ = acc4.black_box()
+    let uops: u64 = if u > n { u * 2 } else { u }
+    // Restore the set to the original scores when u > n alternated; when u <= n restore.
+    if u <= n {
+        k = 0
+        while k < u {
+            let idx: u64 = perm(k % n, n)
+            let m = member16(idx)
+            let old: f64 = score_of(idx)
+            let _ = z.update(old + 1.0, old, m)
+            k += 1
+        }
+    }
+    print_line("update+1", t1 - t0, uops, used, n)
+
+    // remove all
+    t0 = std.perf.now_ns()
+    k = 0
+    while k < n {
+        let idx: u64 = perm(k, n)
+        let m = member16(idx)
+        let ok = z.remove(score_of(idx), m)
+        if !ok { std.sys.Stdio.eprintln("remove failed at $idx") }
+        k += 1
+    }
+    t1 = std.perf.now_ns()
+    print_line("remove", t1 - t0, n, 0, n)
+    if z.len() != 0 {
+        std.sys.Stdio.eprintln("not empty after remove!")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let sizes: Vec<u64> = []
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let s = args[i]
+        let n: u64 = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        if n > 0 { sizes.push(n) }
+        i += 1
+    }
+    if sizes.len() == 0 {
+        sizes.push(100)
+        sizes.push(10000)
+        sizes.push(1000000)
+    }
+    let j: u64 = 0
+    while j < sizes.len() {
+        run_size(sizes[j])
+        j += 1
+    }
+    0
+}

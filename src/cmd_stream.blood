@@ -1,0 +1,2099 @@
+/// Stream commands: XADD, XLEN, XRANGE, XREVRANGE, XREAD, XREADGROUP, XGROUP, XACK, XNACK,
+/// XACKDEL, XDEL, XDELEX, XPENDING, XCLAIM, XAUTOCLAIM, XTRIM, XSETID, XCFGSET, XIDMPRECORD, XINFO.
+namespace pulse.cmd_stream
+
+priv const HDR_RESERVE: u64 = 24
+
+@derive(Copy)
+priv struct LogClaim {
+    id: pulse.stream.Id
+    dt: i64
+    count: i64
+}
+
+@derive(Copy, Eq)
+priv enum SelKind { Id, Dollar, Plus }
+
+@derive(Copy)
+priv struct ReadSel {
+    kind: SelKind
+    id: pulse.stream.Id
+}
+
+priv fn digits_u64(x: u64) -> u64 {
+    if x < 10u64 { 1 } else if x < 100u64 { 2 } else if x < 1000u64 { 3 } else if x < 10000u64 { 4 }
+    else if x < 100000u64 { 5 } else if x < 1000000u64 { 6 } else if x < 10000000u64 { 7 }
+    else if x < 100000000u64 { 8 } else if x < 1000000000u64 { 9 } else if x < 10000000000u64 { 10 }
+    else if x < 100000000000u64 { 11 } else if x < 1000000000000u64 { 12 } else if x < 10000000000000u64 { 13 }
+    else if x < 100000000000000u64 { 14 } else if x < 1000000000000000u64 { 15 } else if x < 10000000000000000u64 { 16 }
+    else if x < 100000000000000000u64 { 17 } else if x < 1000000000000000000u64 { 18 }
+    else if x < 10000000000000000000u64 { 19 } else { 20 }
+}
+
+priv fn bulk_id(mut out: std.bytes.Bytes, id: pulse.stream.Id) {
+    let n = digits_u64(id.ms) + 1u64 + digits_u64(id.seq)
+    out.push_byte(36u8)
+    out.push_u64(n)
+    out.push_u16_le(0x0a0du16)
+    out.push_u64(id.ms)
+    out.push_byte(45u8)
+    out.push_u64(id.seq)
+    out.push_u16_le(0x0a0du16)
+}
+
+priv fn bulk_u64(mut out: std.bytes.Bytes, n: u64) {
+    out.push_byte(36u8)
+    out.push_u64(digits_u64(n))
+    out.push_u16_le(0x0a0du16)
+    out.push_u64(n)
+    out.push_u16_le(0x0a0du16)
+}
+
+priv fn bulk_i64(mut out: std.bytes.Bytes, x: i64) {
+    if x < 0i64 {
+        let a = std.i64.unsigned_abs(x)
+        out.push_byte(36u8)
+        out.push_u64(digits_u64(a) + 1u64)
+        out.push_u16_le(0x0a0du16)
+        out.push_byte(45u8)
+        out.push_u64(a)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        bulk_u64(mut out, x.to_u64())
+    }
+}
+
+priv fn reserve_header(mut out: std.bytes.Bytes) -> u64 {
+    let pos = out.len()
+    out.resize(pos + HDR_RESERVE, 0u8)
+    pos
+}
+
+/// Writes a header into a reserved slot and closes the gap, so a reply whose length is known
+/// only after visiting its entries needs no copy of them.
+priv fn finish_header(mut out: std.bytes.Bytes, pos: u64, prefix: u8, count: u64) {
+    let d = digits_u64(count)
+    let hlen = 1u64 + d + 2u64
+    out.set(pos, prefix)
+    let x = count
+    let k: u64 = 0
+    while k < d {
+        let digit = ((x / pow10_u64(d - 1u64 - k)) % 10u64).to_u8()
+        out.set(pos + 1u64 + k, 48u8 + digit)
+        k += 1
+    }
+    out.set(pos + 1u64 + d, 13u8)
+    out.set(pos + 2u64 + d, 10u8)
+    let content_start = pos + HDR_RESERVE
+    let content_len = out.len() - content_start
+    if hlen < HDR_RESERVE && content_len > 0u64 {
+        out.copy_within(pos + hlen, content_start, content_len)
+    }
+    out.truncate(pos + hlen + content_len)
+}
+
+priv fn pow10_u64(n: u64) -> u64 {
+    let p: u64 = 1
+    let i: u64 = 0
+    while i < n {
+        p *= 10u64
+        i += 1
+    }
+    p
+}
+
+priv fn err_id(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.error(mut out, "ERR Invalid stream ID specified as stream command argument")
+    .Continue
+}
+
+priv fn err_invalid_start(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.error(mut out, "ERR invalid start ID for the interval")
+    .Continue
+}
+
+priv fn err_invalid_end(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.error(mut out, "ERR invalid end ID for the interval")
+    .Continue
+}
+
+priv fn write_entry(mut out: std.bytes.Bytes, v: pulse.stream.EntryView) {
+    pulse.resp.array(mut out, 2u64)
+    bulk_id(mut out, v.id)
+    let n = v.field_count()
+    pulse.resp.array(mut out, n * 2u64)
+    v.for_each_field(|name: [u8], value: [u8]| {
+        pulse.resp.bulk(mut out, name)
+        pulse.resp.bulk(mut out, value)
+    })
+}
+
+priv fn write_entry_ext(mut out: std.bytes.Bytes, v: pulse.stream.EntryView, idle: i64, count: i64) {
+    pulse.resp.array(mut out, 4u64)
+    bulk_id(mut out, v.id)
+    let n = v.field_count()
+    pulse.resp.array(mut out, n * 2u64)
+    v.for_each_field(|name: [u8], value: [u8]| {
+        pulse.resp.bulk(mut out, name)
+        pulse.resp.bulk(mut out, value)
+    })
+    pulse.resp.integer(mut out, idle)
+    pulse.resp.integer(mut out, count)
+}
+
+priv fn reply_nogroup_key(mut out: std.bytes.Bytes, key: [u8], group: [u8]) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("NOGROUP No such key '")
+    pulse.cmd.push_cstr(mut b, key)
+    b.push_str("' or consumer group '")
+    pulse.cmd.push_cstr(mut b, group)
+    b.push_byte('\'')
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+priv fn reply_nogroup_xreadgroup(mut out: std.bytes.Bytes, key: [u8], group: [u8]) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("NOGROUP No such key '")
+    pulse.cmd.push_cstr(mut b, key)
+    b.push_str("' or consumer group '")
+    pulse.cmd.push_cstr(mut b, group)
+    b.push_str("' in XREADGROUP with GROUP option")
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+priv fn reply_nogroup_consumer(mut out: std.bytes.Bytes, key: [u8], group: [u8]) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("NOGROUP No such consumer group '")
+    pulse.cmd.push_cstr(mut b, group)
+    b.push_str("' for key name '")
+    pulse.cmd.push_cstr(mut b, key)
+    b.push_byte('\'')
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+priv fn reply_xgroup_missing(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.error(mut out, "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.")
+    .Continue
+}
+
+priv fn reply_xgroup_shape(mut out: std.bytes.Bytes, sub: str) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR unknown subcommand or wrong number of arguments for '")
+    b.push_str(sub)
+    b.push_str("'. Try XGROUP HELP.")
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+priv fn reply_xinfo_shape(mut out: std.bytes.Bytes, sub: str) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR unknown subcommand or wrong number of arguments for '")
+    b.push_str(sub)
+    b.push_str("'. Try XINFO HELP.")
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+priv fn reply_unrecognized_claim(mut out: std.bytes.Bytes, tok: [u8]) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR Unrecognized XCLAIM option '")
+    pulse.cmd.push_cstr(mut b, tok)
+    b.push_byte('\'')
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+priv fn reply_unrecognized_nack(mut out: std.bytes.Bytes, tok: [u8]) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR Unrecognized XNACK option '")
+    pulse.cmd.push_cstr(mut b, tok)
+    b.push_byte('\'')
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+priv fn log_claim_line(mut ctx: pulse.ctx.Ctx, k: [u8], g: [u8], c: [u8], id: pulse.stream.Id, dt: i64, count: i64, last: pulse.stream.Id) {
+    pulse.resp.array(mut ctx.override, 14u64)
+    pulse.resp.bulk(mut ctx.override, "XCLAIM")
+    pulse.resp.bulk(mut ctx.override, k)
+    pulse.resp.bulk(mut ctx.override, g)
+    pulse.resp.bulk(mut ctx.override, c)
+    pulse.resp.bulk(mut ctx.override, "0")
+    bulk_id(mut ctx.override, id)
+    pulse.resp.bulk(mut ctx.override, "TIME")
+    bulk_i64(mut ctx.override, dt)
+    pulse.resp.bulk(mut ctx.override, "RETRYCOUNT")
+    bulk_i64(mut ctx.override, count)
+    pulse.resp.bulk(mut ctx.override, "FORCE")
+    pulse.resp.bulk(mut ctx.override, "JUSTID")
+    pulse.resp.bulk(mut ctx.override, "LASTID")
+    bulk_id(mut ctx.override, last)
+}
+
+priv fn log_createconsumer(mut ctx: pulse.ctx.Ctx, k: [u8], g: [u8], c: [u8]) {
+    pulse.resp.array(mut ctx.override, 5u64)
+    pulse.resp.bulk(mut ctx.override, "XGROUP")
+    pulse.resp.bulk(mut ctx.override, "CREATECONSUMER")
+    pulse.resp.bulk(mut ctx.override, k)
+    pulse.resp.bulk(mut ctx.override, g)
+    pulse.resp.bulk(mut ctx.override, c)
+}
+
+priv fn log_setid(mut ctx: pulse.ctx.Ctx, k: [u8], g: [u8], last: pulse.stream.Id, entries_read: Option<i64>) {
+    pulse.resp.array(mut ctx.override, 7u64)
+    pulse.resp.bulk(mut ctx.override, "XGROUP")
+    pulse.resp.bulk(mut ctx.override, "SETID")
+    pulse.resp.bulk(mut ctx.override, k)
+    pulse.resp.bulk(mut ctx.override, g)
+    bulk_id(mut ctx.override, last)
+    pulse.resp.bulk(mut ctx.override, "ENTRIESREAD")
+    let er: i64 = if entries_read is .Some(_) { entries_read ?? -1 } else { -1 }
+    bulk_i64(mut ctx.override, er)
+}
+
+priv fn log_xack(mut ctx: pulse.ctx.Ctx, k: [u8], g: [u8], ids: [pulse.stream.Id]) {
+    // Several requests when there are many, since replay limits the size of one.
+    let i: u64 = 0
+    while i < ids.len() {
+        let end = pulse.cmd.least(ids.len(), i + 1000)
+        pulse.resp.array(mut ctx.override, 3u64 + end - i)
+        pulse.resp.bulk(mut ctx.override, "XACK")
+        pulse.resp.bulk(mut ctx.override, k)
+        pulse.resp.bulk(mut ctx.override, g)
+        for j in i..end { bulk_id(mut ctx.override, ids[j]) }
+        i = end
+    }
+}
+
+priv fn log_trim(mut ctx: pulse.ctx.Ctx, k: [u8], len: u64, refs: pulse.stream.RefPolicy) {
+    // `XTRIM key MAXLEN = len [refs]`
+    let extra: u64 = if refs == .KeepRef { 0u64 } else { 1u64 }
+    pulse.resp.array(mut ctx.override, 5u64 + extra)
+    pulse.resp.bulk(mut ctx.override, "XTRIM")
+    pulse.resp.bulk(mut ctx.override, k)
+    pulse.resp.bulk(mut ctx.override, "MAXLEN")
+    pulse.resp.bulk(mut ctx.override, "=")
+    bulk_u64(mut ctx.override, len)
+    if refs == .DelRef { pulse.resp.bulk(mut ctx.override, "DELREF") }
+    if refs == .Acked { pulse.resp.bulk(mut ctx.override, "ACKED") }
+}
+
+fn map_add_error(mut out: std.bytes.Bytes, e: u8) -> pulse.cmd.Action {
+    if e == 0u8 {
+        pulse.resp.error(mut out, "ERR The ID specified in XADD must be greater than 0-0")
+    } else if e == 1u8 {
+        pulse.resp.error(mut out, "ERR The ID specified in XADD is equal or smaller than the target stream top item")
+    } else if e == 2u8 {
+        pulse.resp.error(mut out, "ERR The stream has exhausted the last possible ID, unable to add more items")
+    } else if e == 3u8 {
+        pulse.resp.error(mut out, "ERR syntax error, IDMP requires a non-empty producer ID")
+    } else if e == 4u8 {
+        pulse.resp.error(mut out, "ERR syntax error, IDMP requires a non-empty idempotent ID")
+    } else {
+        pulse.resp.error(mut out, "ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs")
+    }
+    .Continue
+}
+
+@inline(always)
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_XADD => cmd_xadd(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XLEN => cmd_xlen(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XRANGE => cmd_xrange(mut ctx, mut ses, p, buf, now, mut out, false)?,
+        pulse.table.C_XREVRANGE => cmd_xrange(mut ctx, mut ses, p, buf, now, mut out, true)?,
+        pulse.table.C_XDEL => cmd_xdel(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XDELEX => cmd_xdelex(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XACKDEL => cmd_xackdel(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XTRIM => cmd_xtrim(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XSETID => cmd_xsetid(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XCFGSET => cmd_xcfgset(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XIDMPRECORD => cmd_xidmprecord(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XACK => cmd_xack(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XNACK => cmd_xnack(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XPENDING => cmd_xpending(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XCLAIM => cmd_xclaim(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XAUTOCLAIM => cmd_xautoclaim(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XREAD => cmd_xread(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XREADGROUP => cmd_xreadgroup(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XGROUP_CREATE => cmd_xgroup_create(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XGROUP_CREATECONSUMER => cmd_xgroup_createconsumer(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XGROUP_DELCONSUMER => cmd_xgroup_delconsumer(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XGROUP_DESTROY => cmd_xgroup_destroy(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XGROUP_SETID => cmd_xgroup_setid(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XGROUP_HELP => reply_xgroup_help(mut out),
+        pulse.table.C_XINFO_STREAM => cmd_xinfo_stream(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XINFO_GROUPS => cmd_xinfo_groups(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XINFO_CONSUMERS => cmd_xinfo_consumers(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_XINFO_HELP => reply_xinfo_help(mut out),
+        _ => return .None,
+    })
+}
+
+/// The trimming options XADD and XTRIM share.
+priv struct TrimArgs {
+    kind: Option<pulse.stream.TrimKind> = .None
+    approx: bool = false
+    limit: Option<u64> = .None
+}
+
+/// What became of the argument at hand: it was a trimming option, it was something else, or it
+/// was wrong and the error is in `out`.
+@derive(Copy, Eq)
+priv enum Taken { Yes, No, Failed }
+
+/// Reads the trimming option at argument `i`, if there is one, and moves `i` past it.
+priv fn take_trim(mut t: TrimArgs, p: pulse.resp.Parser, buf: [u8], mut i: u64, mut out: std.bytes.Bytes) -> Taken {
+    let word = p.arg(buf, i)
+    let left = p.argc() - i - 1u64
+    let maxlen = pulse.cmd.name_is(word, "MAXLEN")
+    if maxlen || pulse.cmd.name_is(word, "MINID") {
+        if left == 0u64 { return .No }
+        if t.kind is .Some(_) {
+            pulse.resp.error(mut out, "ERR syntax error, MAXLEN and MINID options at the same time are not compatible")
+            return .Failed
+        }
+        let at = i + 1u64
+        let op = p.arg(buf, at)
+        if left > 1u64 && op.len() == 1u64 && (op[0] == '=' || op[0] == '~') {
+            t.approx = op[0] == '~'
+            at += 1u64
+        }
+        let v = p.arg(buf, at)
+        if maxlen {
+            let .Some(n) = pulse.cmd.parse_int(v) else {
+                let _ = pulse.cmd.reply_not_integer(mut out)
+                return .Failed
+            }
+            if n < 0i64 {
+                pulse.resp.error(mut out, "ERR The MAXLEN argument must be >= 0.")
+                return .Failed
+            }
+            t.kind = .Some(.MaxLen { max: n.to_u64() })
+        } else {
+            let .Some(min) = pulse.stream.Id.parse_incomplete(v, false) else {
+                let _ = err_id(mut out)
+                return .Failed
+            }
+            t.kind = .Some(.MinId { min })
+        }
+        i = at + 1u64
+        return .Yes
+    }
+    if !pulse.cmd.name_is(word, "LIMIT") || left == 0u64 { return .No }
+    let .Some(n) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+        let _ = pulse.cmd.reply_not_integer(mut out)
+        return .Failed
+    }
+    if n < 0i64 {
+        pulse.resp.error(mut out, "ERR The LIMIT argument must be >= 0.")
+        return .Failed
+    }
+    t.limit = .Some(n.to_u64())
+    i += 2u64
+    .Yes
+}
+
+/// The finished trim, with the default LIMIT of an approximate one: a hundred blocks' worth.
+priv fn trim_spec(ctx: pulse.ctx.Ctx, t: TrimArgs) -> Option<pulse.stream.TrimSpec> {
+    let .Some(kind) = t.kind else { return .None }
+    let limit: u64 = 0
+    if t.limit is .Some(n) { limit = n } else if t.approx {
+        let per = ctx.config_u64("stream-node-max-entries")
+        limit = if per == 0u64 { 10_000u64 } else { per.saturating_mul(100u64) }
+    }
+    .Some(pulse.stream.TrimSpec { kind, approx: t.approx, limit })
+}
+
+
+fn cmd_xadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let k = p.arg(buf, 1)
+    let nomk = false
+    let refs = pulse.stream.RefPolicy.KeepRef
+    let ref_set = false
+    let idmp = pulse.stream.IdmpArg.none()
+    let idmp_set = false
+    let trim = TrimArgs {}
+    let i: u64 = 2
+    let at_id = false
+    while i < argc && !at_id {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "NOMKSTREAM") {
+            nomk = true
+            i += 1u64
+        } else if pulse.cmd.name_is(t, "KEEPREF") || pulse.cmd.name_is(t, "DELREF") || pulse.cmd.name_is(t, "ACKED") {
+            if ref_set { at_id = true } else {
+                ref_set = true
+                if pulse.cmd.name_is(t, "DELREF") { refs = .DelRef }
+                else if pulse.cmd.name_is(t, "ACKED") { refs = .Acked }
+                else { refs = .KeepRef }
+                i += 1u64
+            }
+        } else if pulse.cmd.name_is(t, "IDMPAUTO") {
+            if idmp_set {
+                return pulse.cmd.fail_with(mut out, "ERR syntax error, IDMP/IDMPAUTO specified multiple times")
+            }
+            if i + 1u64 >= argc { return pulse.cmd.reply_arity(mut out, "xadd") }
+            idmp_set = true
+            idmp = pulse.stream.IdmpArg { kind: .Auto, pid: p.arg(buf, i + 1u64), iid: [] }
+            if idmp.pid.len() == 0 {
+                return pulse.cmd.fail_with(mut out, "ERR syntax error, IDMPAUTO requires a non-empty producer ID")
+            }
+            i += 2u64
+        } else if pulse.cmd.name_is(t, "IDMP") {
+            if idmp_set {
+                return pulse.cmd.fail_with(mut out, "ERR syntax error, IDMP/IDMPAUTO specified multiple times")
+            }
+            if i + 2u64 >= argc { return pulse.cmd.reply_arity(mut out, "xadd") }
+            idmp_set = true
+            idmp = pulse.stream.IdmpArg { kind: .Manual, pid: p.arg(buf, i + 1u64), iid: p.arg(buf, i + 2u64) }
+            if idmp.pid.len() == 0 {
+                return pulse.cmd.fail_with(mut out, "ERR syntax error, IDMP requires a non-empty producer ID")
+            }
+            if idmp.iid.len() == 0 {
+                return pulse.cmd.fail_with(mut out, "ERR syntax error, IDMP requires a non-empty idempotent ID")
+            }
+            i += 3u64
+        } else {
+            match take_trim(mut trim, p, buf, mut i, mut out) {
+                .Yes => {},
+                .No => at_id = true,
+                .Failed => return .Continue,
+            }
+        }
+    }
+    let mode = pulse.stream.IdMode.Auto
+    if i < argc {
+        mode = try { pulse.stream.parse_add_mode(p.arg(buf, i))? } catch {
+            pulse.stream.InvalidId { .. } => return err_id(mut out),
+        }
+    }
+    if trim.limit is .Some(_) && !trim.approx {
+        return pulse.cmd.fail_with(mut out, if trim.kind is .None { "ERR syntax error, LIMIT cannot be used without specifying a trimming strategy" } else { "ERR syntax error, LIMIT cannot be used without the special ~ option" })
+    }
+    let data_start = i + 1u64
+    if data_start >= argc || (argc - data_start) % 2u64 != 0u64 {
+        return pulse.cmd.reply_arity(mut out, "xadd")
+    }
+    if idmp.kind != .Off && !(mode is .Auto) && !ctx.replay {
+        return pulse.cmd.fail_with(mut out, "ERR syntax error, IDMP/IDMPAUTO can be used only with auto-generated IDs")
+    }
+    let trim_opt = trim_spec(ctx, trim)
+    let has_trim = trim_opt is .Some(_)
+    let nfields = (argc - data_start) / 2u64
+    let fields: Vec<pulse.stream.FieldArg> = Vec.with_capacity(nfields)
+    for j in 0..nfields {
+        fields.push(pulse.stream.FieldArg { name: p.arg(buf, data_start + j * 2u64), value: p.arg(buf, data_start + j * 2u64 + 1u64) })
+    }
+    let opts = pulse.stream.AddOpts { trim: trim_opt, refs, idmp }
+    if mode is .Explicit { id: want } {
+        if want.is_zero() { return map_add_error(mut out, 0u8) }
+    }
+    let f = if ctx.db.look(k, .Stream, now)? is .Some(there) { there } else {
+        // Check the ID before making the key, so that a failing command leaves nothing behind.
+        if check_add(mode, pulse.stream.Id.min(), now) is .Some(e) { return map_add_error(mut out, e) }
+        if nomk { return reply_null_bulk(mut out, ses) }
+        ctx.db.make(k, .Stream, now)?
+    }
+    let repeats = ctx.db.streams.at[f.id].duplicates()
+    let len_before = ctx.db.streams.at[f.id].len()
+    let id = try {
+        if ctx.replay { ctx.db.streams.at[f.id].add_replay(mode, fields.view_of(), opts, now)? } else { ctx.db.streams.at[f.id].add(mode, fields.view_of(), opts, now)? }
+    } catch {
+        pulse.stream.MustBeGreaterThanZero { .. } => return map_add_error(mut out, 0u8),
+        pulse.stream.EqualOrSmaller { .. } => return map_add_error(mut out, 1u8),
+        pulse.stream.Exhausted { .. } => return map_add_error(mut out, 2u8),
+        pulse.stream.EmptyProducerId { .. } => return map_add_error(mut out, 3u8),
+        pulse.stream.EmptyIdempotentId { .. } => return map_add_error(mut out, 4u8),
+        pulse.stream.IdmpNeedsAutoId { .. } => return map_add_error(mut out, 5u8),
+    }
+    bulk_id(mut out, id)
+    if ctx.db.streams.at[f.id].duplicates() != repeats {
+        // A repeated idempotent message only changes a counter, which the log doesn't keep.
+        return .Continue
+    }
+    let len_after = ctx.db.streams.at[f.id].len()
+    emit_xadd_change(mut ctx, k, id, len_before, len_after, has_trim, opts, mode, idmp, p, buf, data_start, nfields)
+    .Continue
+}
+
+/// What is wrong with adding at `mode` after `last`, as `map_add_error` numbers it.
+priv fn check_add(mode: pulse.stream.IdMode, last: pulse.stream.Id, now: i64) -> Option<u8> {
+    try {
+        let _ = pulse.stream.Id.resolve_add(mode, last, now)?
+        .None
+    } catch {
+        pulse.stream.MustBeGreaterThanZero { .. } => .Some(0u8),
+        pulse.stream.EqualOrSmaller { .. } => .Some(1u8),
+        pulse.stream.Exhausted { .. } => .Some(2u8),
+    }
+}
+
+// Applies the keyspace bookkeeping and deterministic log of a successful XADD.
+priv fn emit_xadd_change(mut ctx: pulse.ctx.Ctx, k: [u8], id: pulse.stream.Id, len_before: u64, len_after: u64, has_trim: bool, opts: pulse.stream.AddOpts, mode: pulse.stream.IdMode, idmp: pulse.stream.IdmpArg, p: pulse.resp.Parser, buf: [u8], data_start: u64, nfields: u64) {
+    let removed = if len_before + 1u64 > len_after { len_before + 1u64 - len_after } else { 0u64 }
+    ctx.changed(k)
+    ctx.event(pulse.ctx.EV_STREAM, "xadd", k)
+    if has_trim && removed > 0u64 { ctx.event(pulse.ctx.EV_STREAM, "xtrim", k) }
+    let do_log = ctx.db.journaling && !ctx.replay
+    let need_override = !(mode is .Explicit) || has_trim || idmp.kind != .Off
+    if do_log && need_override {
+        let refs_log = if has_trim { opts.refs } else { pulse.stream.RefPolicy.KeepRef }
+        let nargs: u64 = 3u64 + 2u64 * nfields
+        if idmp.kind == .Manual { nargs += 3u64 } else if idmp.kind == .Auto { nargs += 2u64 }
+        if refs_log != .KeepRef { nargs += 1u64 }
+        if has_trim { nargs += 3u64 }
+        ctx.prop_start()
+        pulse.resp.array(mut ctx.override, nargs)
+        pulse.resp.bulk(mut ctx.override, "XADD")
+        pulse.resp.bulk(mut ctx.override, k)
+        if idmp.kind == .Manual {
+            pulse.resp.bulk(mut ctx.override, "IDMP")
+            pulse.resp.bulk(mut ctx.override, idmp.pid)
+            pulse.resp.bulk(mut ctx.override, idmp.iid)
+        } else if idmp.kind == .Auto {
+            pulse.resp.bulk(mut ctx.override, "IDMPAUTO")
+            pulse.resp.bulk(mut ctx.override, idmp.pid)
+        }
+        if refs_log == .DelRef { pulse.resp.bulk(mut ctx.override, "DELREF") }
+        else if refs_log == .Acked { pulse.resp.bulk(mut ctx.override, "ACKED") }
+        if has_trim {
+            pulse.resp.bulk(mut ctx.override, "MAXLEN")
+            pulse.resp.bulk(mut ctx.override, "=")
+            bulk_u64(mut ctx.override, len_after)
+        }
+        bulk_id(mut ctx.override, id)
+        let j: u64 = 0
+        while j < nfields {
+            pulse.resp.bulk(mut ctx.override, p.arg(buf, data_start + j * 2u64))
+            pulse.resp.bulk(mut ctx.override, p.arg(buf, data_start + j * 2u64 + 1u64))
+            j += 1u64
+        }
+    }
+}
+
+priv fn reply_null_bulk(mut out: std.bytes.Bytes, ses: pulse.ctx.Session) -> pulse.cmd.Action {
+    pulse.resp.null_bulk_resp(mut out, ses.resp)
+    .Continue
+}
+
+fn cmd_xlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 1)
+    if ctx.db.look(k, .Stream, now)? is .Some(f) {
+        pulse.resp.integer(mut out, ctx.db.streams.at[f.id].len().to_i64())
+    } else {
+        pulse.resp.integer(mut out, 0i64)
+    }
+    .Continue
+}
+
+priv fn parse_bound_or(mut out: std.bytes.Bytes, s: [u8], is_end: bool) -> Option<pulse.stream.Id> {
+    let v = try { pulse.stream.Id.parse_bound(s, is_end)? } catch {
+        pulse.stream.InvalidStartId { .. } => { let _ = err_invalid_start(mut out); return .None },
+        pulse.stream.InvalidEndId { .. } => { let _ = err_invalid_end(mut out); return .None },
+        pulse.stream.InvalidId { .. } => { let _ = err_id(mut out); return .None },
+    }
+    .Some(v)
+}
+
+fn cmd_xrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, reverse: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let lo_s = if reverse { p.arg(buf, 3) } else { p.arg(buf, 2) }
+    let hi_s = if reverse { p.arg(buf, 2) } else { p.arg(buf, 3) }
+    let .Some(lo) = parse_bound_or(mut out, lo_s, false) else { return .Continue }
+    let .Some(hi) = parse_bound_or(mut out, hi_s, true) else { return .Continue }
+    let count_set = false
+    let count_i: i64 = 0
+    let ci: u64 = 4
+    while ci < argc {
+        if !pulse.cmd.name_is(p.arg(buf, ci), "COUNT") || ci + 1u64 >= argc {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+        let .Some(cv) = pulse.cmd.parse_int(p.arg(buf, ci + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+        count_set = true
+        count_i = cv
+        ci += 2u64
+    }
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    if count_set && count_i <= 0i64 {
+        pulse.resp.null_array_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let limit: u64 = if count_set { count_i.to_u64() } else { 0u64 }
+    let n: u64 = 0
+    ctx.db.streams.at[f.id].for_each_entry(lo, hi, reverse, limit, |_v: pulse.stream.EntryView| { n += 1u64 })
+    pulse.resp.array(mut out, n)
+    ctx.db.streams.at[f.id].for_each_entry(lo, hi, reverse, limit, |v: pulse.stream.EntryView| {
+        write_entry(mut out, v)
+    })
+    .Continue
+}
+
+fn cmd_xdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        pulse.resp.integer(mut out, 0i64)
+        return .Continue
+    }
+    let ids: Vec<pulse.stream.Id> = Vec.with_capacity(p.argc() - 2u64)
+    for i in 2..p.argc() {
+        let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, i), false) else { return err_id(mut out) }
+        ids.push(idv)
+    }
+    let removed = ctx.db.streams.at[f.id].del(ids.view_of())
+    if removed > 0u64 {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_STREAM, "xdel", k)
+    }
+    pulse.resp.integer(mut out, removed.to_i64())
+    .Continue
+}
+
+priv fn parse_ref_token(t: [u8]) -> Option<pulse.stream.RefPolicy> {
+    if pulse.cmd.name_is(t, "KEEPREF") { return .Some(pulse.stream.RefPolicy.KeepRef) }
+    if pulse.cmd.name_is(t, "DELREF") { return .Some(pulse.stream.RefPolicy.DelRef) }
+    if pulse.cmd.name_is(t, "ACKED") { return .Some(pulse.stream.RefPolicy.Acked) }
+    .None
+}
+
+
+fn parse_delex_header(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8], start: u64) -> Option<(pulse.stream.RefPolicy, u64, u64, u64)> {
+    // Returns (refs, numids, first_id_arg, argc) after the full shape has been validated.
+    let argc = p.argc()
+    let refs = pulse.stream.RefPolicy.KeepRef
+    let ref_set = false
+    let i = start
+    let saw_ids = false
+    let numids_i: u64 = 0
+    while i < argc {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "IDS") {
+            if saw_ids { return { let _ = pulse.cmd.reply_syntax(mut out); .None } }
+            if i + 1u64 >= argc { return { let _ = pulse.cmd.reply_syntax(mut out); .None } }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+                let _ = pulse.cmd.fail_with(mut out, "ERR Number of IDs must be a positive integer")
+                return .None
+            }
+            if v <= 0i64 {
+                let _ = pulse.cmd.fail_with(mut out, "ERR Number of IDs must be a positive integer")
+                return .None
+            }
+            saw_ids = true
+            numids_i = v.to_u64()
+            i += 2u64
+            break
+        } else if parse_ref_token(t) is .Some(r) {
+            if ref_set { let _ = pulse.cmd.reply_syntax(mut out); return .None }
+            ref_set = true
+            refs = r
+            i += 1u64
+        } else {
+            let _ = pulse.cmd.reply_syntax(mut out)
+            return .None
+        }
+        if i >= argc { let _ = pulse.cmd.reply_syntax(mut out); return .None }
+    }
+    if !saw_ids { let _ = pulse.cmd.reply_syntax(mut out); return .None }
+    // Remaining arguments are numids IDs and an optional trailing condition.
+    let rem = argc - i
+    if rem < numids_i {
+        let _ = pulse.cmd.fail_with(mut out, "ERR The `numids` parameter must match the number of arguments")
+        return .None
+    }
+    if rem > numids_i {
+        if rem == numids_i + 1u64 && parse_ref_token(p.arg(buf, argc - 1u64)) is .Some(r) {
+            if ref_set { let _ = pulse.cmd.reply_syntax(mut out); return .None }
+            ref_set = true
+            refs = r
+        } else {
+            let _ = pulse.cmd.reply_syntax(mut out)
+            return .None
+        }
+    }
+    .Some((refs, numids_i, i, argc))
+}
+
+fn cmd_xdelex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    // The type comes before the syntax here, unlike in most commands.
+    let _ = ctx.db.look(p.arg(buf, 1), .Stream, now)?
+    let .Some(info) = parse_delex_header(mut out, p, buf, 2u64) else { return .Continue }
+    let refs = info.0
+    let numids = info.1
+    let first = info.2
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        pulse.resp.array(mut out, numids)
+        for _ in 0..numids { pulse.resp.integer(mut out, -1i64) }
+        return .Continue
+    }
+    let ids: Vec<pulse.stream.Id> = Vec.with_capacity(numids)
+    for j in 0..numids {
+        let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, first + j), false) else { return err_id(mut out) }
+        ids.push(idv)
+    }
+    let before_pending = ctx.db.streams.at[f.id].pending_total()
+    let codes = ctx.db.streams.at[f.id].xdelex(ids.view_of(), refs)
+    let after_pending = ctx.db.streams.at[f.id].pending_total()
+    let deleted = false
+    let changed = after_pending != before_pending
+    for j in 0..codes.len() {
+        if codes[j] == pulse.stream.DELEX_DELETED { deleted = true; changed = true }
+    }
+    if deleted {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_STREAM, "xdel", k)
+    } else if changed {
+        ctx.touched()
+    }
+    pulse.resp.array(mut out, codes.len())
+    for j in 0..codes.len() { pulse.resp.integer(mut out, codes[j]) }
+    .Continue
+}
+
+fn cmd_xackdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    // The type comes before the syntax here, unlike in most commands.
+    let _ = ctx.db.look(p.arg(buf, 1), .Stream, now)?
+    let .Some(info) = parse_delex_header(mut out, p, buf, 3u64) else { return .Continue }
+    let refs = info.0
+    let numids = info.1
+    let first = info.2
+    let k = p.arg(buf, 1)
+    let g = p.arg(buf, 2)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        pulse.resp.array(mut out, numids)
+        for _ in 0..numids { pulse.resp.integer(mut out, -1i64) }
+        return .Continue
+    }
+    if !ctx.db.streams.at[f.id].group_exists(g) {
+        pulse.resp.array(mut out, numids)
+        for _ in 0..numids { pulse.resp.integer(mut out, -1i64) }
+        return .Continue
+    }
+    let ids: Vec<pulse.stream.Id> = Vec.with_capacity(numids)
+    for j in 0..numids {
+        let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, first + j), false) else { return err_id(mut out) }
+        ids.push(idv)
+    }
+    let before_pending = ctx.db.streams.at[f.id].pending_total()
+    let codes = ctx.db.streams.at[f.id].xackdel(g, ids.view_of(), refs)
+    let after_pending = ctx.db.streams.at[f.id].pending_total()
+    let deleted = false
+    let changed = after_pending != before_pending
+    for j in 0..codes.len() {
+        if codes[j] == pulse.stream.DELEX_DELETED { deleted = true; changed = true }
+    }
+    if deleted {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_STREAM, "xdel", k)
+    } else if changed {
+        ctx.touched()
+    }
+    pulse.resp.array(mut out, codes.len())
+    for j in 0..codes.len() { pulse.resp.integer(mut out, codes[j]) }
+    .Continue
+}
+
+fn cmd_xtrim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let refs = pulse.stream.RefPolicy.KeepRef
+    let ref_set = false
+    let trim = TrimArgs {}
+    let i: u64 = 2
+    while i < argc {
+        if parse_ref_token(p.arg(buf, i)) is .Some(r) {
+            if ref_set { return pulse.cmd.reply_syntax(mut out) }
+            ref_set = true
+            refs = r
+            i += 1u64
+            continue
+        }
+        match take_trim(mut trim, p, buf, mut i, mut out) {
+            .Yes => {},
+            .No => return pulse.cmd.reply_syntax(mut out),
+            .Failed => return .Continue,
+        }
+    }
+    let .Some(spec) = trim_spec(ctx, trim) else {
+        if trim.limit is .None { return pulse.cmd.reply_syntax(mut out) }
+        return pulse.cmd.fail_with(mut out, "ERR syntax error, LIMIT cannot be used without specifying a trimming strategy")
+    }
+    if trim.limit is .Some(_) && !trim.approx {
+        return pulse.cmd.fail_with(mut out, "ERR syntax error, LIMIT cannot be used without the special ~ option")
+    }
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        pulse.resp.integer(mut out, 0i64)
+        return .Continue
+    }
+    let removed = ctx.db.streams.at[f.id].trim(spec, refs)
+    if removed > 0u64 {
+        let after_len = ctx.db.streams.at[f.id].len()
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_STREAM, "xtrim", k)
+        if ctx.db.journaling && !ctx.replay {
+            ctx.prop_start()
+            log_trim(mut ctx, k, after_len, refs)
+        }
+    }
+    pulse.resp.integer(mut out, removed.to_i64())
+    .Continue
+}
+
+fn cmd_xsetid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let .Some(last) = pulse.stream.Id.parse_incomplete(p.arg(buf, 2), false) else { return err_id(mut out) }
+    let entries_added: Option<u64> = .None
+    let max_deleted: Option<pulse.stream.Id> = .None
+    let i: u64 = 3
+    while i < argc {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "ENTRIESADDED") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if v < 0i64 { return pulse.cmd.fail_with(mut out, "ERR entries_added must be positive") }
+            entries_added = .Some(v.to_u64())
+            i += 2u64
+        } else if pulse.cmd.name_is(t, "MAXDELETEDID") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, i + 1u64), false) else { return err_id(mut out) }
+            max_deleted = .Some(idv)
+            i += 2u64
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+    }
+    if max_deleted is .Some(md) && md > last {
+        return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id")
+    }
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        return pulse.cmd.fail_with(mut out, "ERR no such key")
+    }
+    try {
+        ctx.db.streams.at[f.id].set_id(last, entries_added, max_deleted)?
+    } catch {
+        pulse.stream.SetIdTooSmallMaxDeleted { .. } => return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than current max_deleted_entry_id"),
+        pulse.stream.SetIdTooSmallTop { .. } => return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than the target stream top item"),
+        pulse.stream.SetIdEntriesTooSmall { .. } => return pulse.cmd.fail_with(mut out, "ERR The entries_added specified in XSETID is smaller than the target stream length"),
+        pulse.stream.SetIdMaxDeletedAboveLast { .. } => return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id"),
+    }
+    ctx.touched()
+    ctx.event(pulse.ctx.EV_STREAM, "xsetid", k)
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+fn cmd_xcfgset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        return pulse.cmd.fail_with(mut out, "ERR no such key")
+    }
+    if argc == 2u64 {
+        return pulse.cmd.fail_with(mut out, "ERR At least one parameter must be specified")
+    }
+    let duration: Option<u64> = .None
+    let maxsize: Option<u64> = .None
+    let seen_d = false
+    let seen_m = false
+    let i: u64 = 2
+    while i < argc {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "IDMP-DURATION") {
+            if seen_d { return pulse.cmd.fail_with(mut out, "ERR IDMP-DURATION specified multiple times") }
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if v < 1i64 || v > 86400i64 {
+                return pulse.cmd.fail_with(mut out, "ERR IDMP-DURATION must be between 1 and 86400 seconds")
+            }
+            seen_d = true
+            duration = .Some(v.to_u64())
+            i += 2u64
+        } else if pulse.cmd.name_is(t, "IDMP-MAXSIZE") {
+            if seen_m { return pulse.cmd.fail_with(mut out, "ERR IDMP-MAXSIZE specified multiple times") }
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if v < 1i64 || v > 10000i64 {
+                return pulse.cmd.fail_with(mut out, "ERR IDMP-MAXSIZE must be between 1 and 10000 entries")
+            }
+            seen_m = true
+            maxsize = .Some(v.to_u64())
+            i += 2u64
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+    }
+    try {
+        ctx.db.streams.at[f.id].xcfgset(duration, maxsize)?
+    } catch {
+        pulse.stream.InvalidDuration { .. } => return pulse.cmd.fail_with(mut out, "ERR IDMP-DURATION must be between 1 and 86400 seconds"),
+        pulse.stream.InvalidMaxsize { .. } => return pulse.cmd.fail_with(mut out, "ERR IDMP-MAXSIZE must be between 1 and 10000 entries"),
+        pulse.stream.AtLeastOneParam { .. } => return pulse.cmd.fail_with(mut out, "ERR At least one parameter must be specified"),
+    }
+    ctx.touched()
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+fn cmd_xidmprecord(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, 4), false) else { return err_id(mut out) }
+    let pid = p.arg(buf, 2)
+    let iid = p.arg(buf, 3)
+    if pid.len() == 0 { return pulse.cmd.fail_with(mut out, "ERR producer ID must be non-empty") }
+    if iid.len() == 0 { return pulse.cmd.fail_with(mut out, "ERR idempotent ID must be non-empty") }
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        return pulse.cmd.fail_with(mut out, "ERR no such key")
+    }
+    try {
+        ctx.db.streams.at[f.id].idmp_record(pid, iid, idv, now)?
+    } catch {
+        pulse.stream.EmptyProducerId { .. } => return pulse.cmd.fail_with(mut out, "ERR producer ID must be non-empty"),
+        pulse.stream.EmptyIdempotentId { .. } => return pulse.cmd.fail_with(mut out, "ERR idempotent ID must be non-empty"),
+        pulse.stream.NoSuchEntry { .. } => return pulse.cmd.fail_with(mut out, "ERR No such message in stream"),
+        pulse.stream.IidConflict { .. } => return pulse.cmd.fail_with(mut out, "ERR IID already exists for this producer with a different stream ID"),
+    }
+    ctx.touched()
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+/// The time at which a command happens for a consumer. Loading counts as a use.
+priv fn use_time(ctx: pulse.ctx.Ctx, now: i64) -> i64 { if ctx.replay { ctx.db.loaded_ms } else { now } }
+
+fn cmd_xack(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 1)
+    let g = p.arg(buf, 2)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        pulse.resp.integer(mut out, 0i64)
+        return .Continue
+    }
+    if !ctx.db.streams.at[f.id].group_exists(g) {
+        pulse.resp.integer(mut out, 0i64)
+        return .Continue
+    }
+    let ids: Vec<pulse.stream.Id> = Vec.with_capacity(p.argc() - 3u64)
+    for i in 3..p.argc() {
+        let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, i), false) else { return err_id(mut out) }
+        ids.push(idv)
+    }
+    let acked = ctx.db.streams.at[f.id].xack(g, ids.view_of())
+    if acked > 0u64 { ctx.touched() }
+    pulse.resp.integer(mut out, acked.to_i64())
+    .Continue
+}
+
+fn cmd_xnack(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let k = p.arg(buf, 1)
+    let g = p.arg(buf, 2)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        return reply_nogroup_key(mut out, k, g)
+    }
+    if !ctx.db.streams.at[f.id].group_exists(g) {
+        return reply_nogroup_key(mut out, k, g)
+    }
+    let mt = p.arg(buf, 3)
+    let mode = if pulse.cmd.name_is(mt, "SILENT") { pulse.stream.NackMode.Silent }
+        else if pulse.cmd.name_is(mt, "FAIL") { pulse.stream.NackMode.Fail }
+        else if pulse.cmd.name_is(mt, "FATAL") { pulse.stream.NackMode.Fatal }
+        else { return pulse.cmd.fail_with(mut out, "ERR mode must be SILENT, FAIL, or FATAL") }
+    if !pulse.cmd.name_is(p.arg(buf, 4), "IDS") {
+        return reply_unrecognized_nack(mut out, p.arg(buf, 4))
+    }
+    let .Some(nv) = pulse.cmd.parse_int(p.arg(buf, 5)) else {
+        return pulse.cmd.fail_with(mut out, "ERR numids must be a positive integer")
+    }
+    if nv <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR numids must be a positive integer") }
+    let numids = nv.to_u64()
+    if argc < 6u64 + numids {
+        return pulse.cmd.fail_with(mut out, "ERR number of IDs doesn't match numids")
+    }
+    let i = 6u64 + numids
+    let retrycount: Option<i64> = .None
+    let force = false
+    while i < argc {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "FORCE") {
+            force = true
+            i += 1u64
+        } else if pulse.cmd.name_is(t, "RETRYCOUNT") {
+            if i + 1u64 >= argc { return reply_unrecognized_nack(mut out, t) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if v < 0i64 { return pulse.cmd.fail_with(mut out, "ERR Invalid RETRYCOUNT value, must be >= 0") }
+            retrycount = .Some(v)
+            i += 2u64
+        } else {
+            return reply_unrecognized_nack(mut out, t)
+        }
+    }
+    let ids: Vec<pulse.stream.Id> = Vec.with_capacity(numids)
+    for j in 6u64..6u64 + numids {
+        let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, j), false) else { return err_id(mut out) }
+        ids.push(idv)
+    }
+    let processed = try { ctx.db.streams.at[f.id].xnack(g, mode, ids.view_of(), retrycount, force)? } catch {
+        pulse.stream.NoSuchGroup { .. } => return reply_nogroup_key(mut out, k, g),
+        pulse.stream.InvalidRetryCount { .. } => return pulse.cmd.fail_with(mut out, "ERR Invalid RETRYCOUNT value, must be >= 0"),
+    }
+    if processed > 0u64 {
+        ctx.touched()
+        ctx.wake_claimers(k)
+    }
+    pulse.resp.integer(mut out, processed.to_i64())
+    .Continue
+}
+
+fn cmd_xpending(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let k = p.arg(buf, 1)
+    let g = p.arg(buf, 2)
+    if argc == 3u64 {
+        let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_nogroup_key(mut out, k, g) }
+        let sum = try { ctx.db.streams.at[f.id].xpending_summary(g)? } catch {
+            pulse.stream.NoSuchGroup { .. } => return reply_nogroup_key(mut out, k, g),
+        }
+        pulse.resp.array(mut out, 4u64)
+        pulse.resp.integer(mut out, sum.count.to_i64())
+        if sum.min is .Some(_) { bulk_id(mut out, sum.min ?? pulse.stream.Id.min()) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+        if sum.max is .Some(_) { bulk_id(mut out, sum.max ?? pulse.stream.Id.min()) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+        if sum.count == 0u64 {
+            pulse.resp.null_array_resp(mut out, ses.resp)
+        } else {
+            pulse.resp.array(mut out, sum.consumers.len())
+            for ci in 0..sum.consumers.len() {
+                pulse.resp.array(mut out, 2u64)
+                pulse.resp.bulk(mut out, sum.consumers[ci].name.view_of())
+                bulk_u64(mut out, sum.consumers[ci].count)
+            }
+        }
+        return .Continue
+    }
+    if argc < 6u64 {
+        return pulse.cmd.reply_syntax(mut out)
+    }
+    let i: u64 = 3
+    let min_idle: Option<i64> = .None
+    if pulse.cmd.name_is(p.arg(buf, i), "IDLE") {
+        if argc < 8u64 { return pulse.cmd.reply_syntax(mut out) }
+        let .Some(iv) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+        min_idle = .Some(iv)
+        i += 2u64
+    }
+    if i + 3u64 > argc { return pulse.cmd.reply_syntax(mut out) }
+    let .Some(cv) = pulse.cmd.parse_int(p.arg(buf, i + 2u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+    let .Some(start) = parse_bound_or(mut out, p.arg(buf, i), false) else { return .Continue }
+    let .Some(end) = parse_bound_or(mut out, p.arg(buf, i + 1u64), true) else { return .Continue }
+    let consumer_opt: Option<[u8]> = if i + 3u64 < argc { .Some(p.arg(buf, i + 3u64)) } else { .None }
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_nogroup_key(mut out, k, g) }
+    if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_key(mut out, k, g) }
+    if cv <= 0i64 {
+        pulse.resp.array(mut out, 0u64)
+        return .Continue
+    }
+    let hdr = reserve_header(mut out)
+    let emitted: u64 = 0
+    let _ = try {
+        ctx.db.streams.at[f.id].for_each_pending_detail(g, start, end, cv.to_u64(), min_idle, consumer_opt, now, |id: pulse.stream.Id, owner: [u8], idle: i64, count: i64| -> () {
+            pulse.resp.array(mut out, 4u64)
+            bulk_id(mut out, id)
+            pulse.resp.bulk(mut out, owner)
+            pulse.resp.integer(mut out, idle)
+            pulse.resp.integer(mut out, count)
+            emitted += 1u64
+        })?; 0u64
+    } catch {
+        pulse.stream.NoSuchGroup { .. } => return reply_nogroup_key(mut out, k, g),
+
+    }
+    finish_header(mut out, hdr, 42u8, emitted)
+    .Continue
+}
+
+priv fn reserve_placeholder(mut out: std.bytes.Bytes, n: u64) -> u64 {
+    let pos = out.len()
+    out.resize(pos + n, 0u8)
+    pos
+}
+
+priv fn finish_placeholder(mut out: std.bytes.Bytes, pos: u64, reserved: u64, data: [u8]) {
+    let dlen = data.len()
+    let content_start = pos + reserved
+    let content_len = out.len() - content_start
+    if dlen < reserved && content_len > 0u64 {
+        out.copy_within(pos + dlen, content_start, content_len)
+    }
+    out.truncate(pos + dlen + content_len)
+    let i: u64 = 0
+    while i < dlen {
+        out.set(pos + i, data[i])
+        i += 1u64
+    }
+}
+
+fn cmd_xclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let k = p.arg(buf, 1)
+    let g = p.arg(buf, 2)
+    let c = p.arg(buf, 3)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_nogroup_key(mut out, k, g) }
+    if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_key(mut out, k, g) }
+    let .Some(min_idle) = pulse.cmd.parse_int(p.arg(buf, 4)) else {
+        return pulse.cmd.fail_with(mut out, "ERR Invalid min-idle-time argument for XCLAIM")
+    }
+    let opts = pulse.stream.ClaimOpts.new(min_idle)
+    // The log has only claims that were made, and there is no time while it is loaded.
+    if ctx.replay { opts.min_idle = std.i64.MIN }
+    let ids: Vec<pulse.stream.Id> = []
+    let i: u64 = 5
+    let in_opts = false
+    while i < argc && !in_opts {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "IDLE") || pulse.cmd.name_is(t, "TIME") || pulse.cmd.name_is(t, "RETRYCOUNT")
+            || pulse.cmd.name_is(t, "FORCE") || pulse.cmd.name_is(t, "JUSTID") || pulse.cmd.name_is(t, "LASTID") {
+            in_opts = true
+        } else if pulse.stream.Id.parse_incomplete(t, false) is .Some(idv) {
+            ids.push(idv)
+            i += 1u64
+        } else {
+            return reply_unrecognized_claim(mut out, t)
+        }
+    }
+    if !in_opts && i >= argc && ids.len() == 0 {
+        return pulse.cmd.fail_with(mut out, "ERR Invalid min-idle-time argument for XCLAIM")
+    }
+    while i < argc {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "IDLE") {
+            if i + 1u64 >= argc { return reply_unrecognized_claim(mut out, t) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR Invalid IDLE option argument for XCLAIM")
+            }
+            if v >= 0i64 {
+                let dt: i64 = try { now.checked_sub(v)? } catch { std.Overflow { .. } => std.i64.MIN }
+                opts.delivery_time = .Some(dt)
+            }
+            i += 2u64
+        } else if pulse.cmd.name_is(t, "TIME") {
+            if i + 1u64 >= argc { return reply_unrecognized_claim(mut out, t) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR Invalid TIME option argument for XCLAIM")
+            }
+            opts.delivery_time = .Some(v)
+            i += 2u64
+        } else if pulse.cmd.name_is(t, "RETRYCOUNT") {
+            if i + 1u64 >= argc { return reply_unrecognized_claim(mut out, t) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR Invalid RETRYCOUNT option argument for XCLAIM")
+            }
+            opts.retrycount = .Some(v)
+            i += 2u64
+        } else if pulse.cmd.name_is(t, "FORCE") {
+            opts.force = true
+            i += 1u64
+        } else if pulse.cmd.name_is(t, "JUSTID") {
+            opts.justid = true
+            i += 1u64
+        } else if pulse.cmd.name_is(t, "LASTID") {
+            if i + 1u64 >= argc { return reply_unrecognized_claim(mut out, t) }
+            let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, i + 1u64), false) else { return err_id(mut out) }
+            opts.lastid = .Some(idv)
+            i += 2u64
+        } else {
+            return reply_unrecognized_claim(mut out, t)
+        }
+    }
+    let do_log = ctx.db.journaling && !ctx.replay
+    let new_consumer = !ctx.db.streams.at[f.id].group_has_consumer(g, c)
+    let before_pending = ctx.db.streams.at[f.id].pending_total()
+    let before_last = ctx.db.streams.at[f.id].group_last_id(g) ?? pulse.stream.Id.min()
+    let dangling: Vec<pulse.stream.Id> = []
+    if do_log {
+        for di in 0..ids.len() {
+            if !ctx.db.streams.at[f.id].contains(ids[di]) { dangling.push(ids[di]) }
+        }
+    }
+    let eff_now = use_time(ctx, now)
+    let hdr = reserve_header(mut out)
+    let count: u64 = 0
+    let lines: Vec<LogClaim> = []
+    let _ = try {
+        ctx.db.streams.at[f.id].for_each_xclaim_out(g, c, ids.view_of(), opts, eff_now, |id: pulse.stream.Id, entry: Option<pulse.stream.EntryView>, dt: i64, nc: i64| -> () {
+            if opts.justid { bulk_id(mut out, id) }
+            else {
+                if entry is .Some(v) { write_entry(mut out, v) } else { bulk_id(mut out, id) }
+            }
+            count += 1u64
+            if do_log { lines.push(LogClaim { id, dt, count: nc }) }
+        })?; 0u64
+    } catch {
+        pulse.stream.NoSuchGroup { .. } => return reply_nogroup_key(mut out, k, g),
+    }
+    finish_header(mut out, hdr, 42u8, count)
+    let after_pending = ctx.db.streams.at[f.id].pending_total()
+    let after_last = ctx.db.streams.at[f.id].group_last_id(g) ?? before_last
+    let changed = count > 0u64 || after_pending != before_pending || after_last != before_last || new_consumer
+    if new_consumer { ctx.event(pulse.ctx.EV_STREAM, "xgroup-createconsumer", k) }
+    if changed {
+        ctx.touched()
+        ctx.wake_claimers(k)
+    }
+    if do_log && changed {
+        ctx.prop_start()
+        if lines.len() > 0 {
+            for li in 0..lines.len() {
+                log_claim_line(mut ctx, k, g, c, lines[li].id, lines[li].dt, lines[li].count, after_last)
+            }
+        } else {
+            if new_consumer { log_createconsumer(mut ctx, k, g, c) }
+            if after_last != before_last {
+                log_claim_line(mut ctx, k, g, c, pulse.stream.Id.max(), now, 1i64, after_last)
+            }
+        }
+        if dangling.len() > 0 { log_xack(mut ctx, k, g, dangling.view_of()) }
+    }
+    .Continue
+}
+
+fn cmd_xautoclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let k = p.arg(buf, 1)
+    let g = p.arg(buf, 2)
+    let c = p.arg(buf, 3)
+    let .Some(min_idle) = pulse.cmd.parse_int(p.arg(buf, 4)) else {
+        return pulse.cmd.fail_with(mut out, "ERR Invalid min-idle-time argument for XAUTOCLAIM")
+    }
+    let .Some(start) = parse_bound_or(mut out, p.arg(buf, 5), false) else { return .Continue }
+    let opts = pulse.stream.AutoClaimOpts.new()
+    let i: u64 = 6
+    while i < argc {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "COUNT") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.fail_with(mut out, "ERR COUNT must be > 0")
+            }
+            // Redis makes room for two IDs an entry up front, which bounds the count.
+            if v <= 0i64 || v > std.i64.MAX / 16i64 { return pulse.cmd.fail_with(mut out, "ERR COUNT must be > 0") }
+            opts.count = v.to_u64()
+            i += 2u64
+        } else if pulse.cmd.name_is(t, "JUSTID") {
+            opts.justid = true
+            i += 1u64
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+    }
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_nogroup_key(mut out, k, g) }
+    if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_key(mut out, k, g) }
+    let do_log = ctx.db.journaling && !ctx.replay
+    let new_consumer = !ctx.db.streams.at[f.id].group_has_consumer(g, c)
+    let before_last = ctx.db.streams.at[f.id].group_last_id(g) ?? pulse.stream.Id.min()
+    pulse.resp.array(mut out, 3u64)
+    let cur_pos = reserve_placeholder(mut out, 64u64)
+    let hdr = reserve_header(mut out)
+    let count: u64 = 0
+    let lines: Vec<LogClaim> = []
+    let scan = try {
+        ctx.db.streams.at[f.id].for_each_autoclaim_out(g, c, min_idle, start, opts, now, |id: pulse.stream.Id, entry: Option<pulse.stream.EntryView>, dt: i64, nc: i64| -> () {
+            if opts.justid { bulk_id(mut out, id) }
+            else if entry is .Some(v) { write_entry(mut out, v) }
+            else { bulk_id(mut out, id) }
+            count += 1u64
+            if do_log { lines.push(LogClaim { id, dt, count: nc }) }
+        })?
+    } catch {
+        pulse.stream.NoSuchGroup { .. } => return reply_nogroup_key(mut out, k, g),
+    }
+    finish_header(mut out, hdr, 42u8, count)
+    pulse.resp.array(mut out, scan.deleted.len())
+    for di in 0..scan.deleted.len() { bulk_id(mut out, scan.deleted[di]) }
+    let cur = std.bytes.Bytes.with_capacity(64u64)
+    bulk_id(mut cur, scan.cursor)
+    finish_placeholder(mut out, cur_pos, 64u64, cur.view_of())
+    let changed = scan.claimed > 0u64 || scan.deleted.len() > 0u64 || new_consumer
+    if new_consumer { ctx.event(pulse.ctx.EV_STREAM, "xgroup-createconsumer", k) }
+    if changed { ctx.touched() }
+    if do_log && changed {
+        ctx.prop_start()
+        if lines.len() > 0 {
+            for li in 0..lines.len() {
+                log_claim_line(mut ctx, k, g, c, lines[li].id, lines[li].dt, lines[li].count, before_last)
+            }
+        } else if new_consumer {
+            log_createconsumer(mut ctx, k, g, c)
+        }
+        if scan.deleted.len() > 0 { log_xack(mut ctx, k, g, scan.deleted.view_of()) }
+    }
+    .Continue
+}
+
+priv fn write_entry_payload(mut out: std.bytes.Bytes, id: pulse.stream.Id, entry: Option<pulse.stream.EntryView>, resp: u8) {
+    pulse.resp.array(mut out, 2u64)
+    bulk_id(mut out, id)
+    match entry {
+        .Some(v) => {
+            let n = v.field_count()
+            pulse.resp.array(mut out, n * 2u64)
+            v.for_each_field(|name: [u8], value: [u8]| {
+                pulse.resp.bulk(mut out, name)
+                pulse.resp.bulk(mut out, value)
+            })
+        },
+        .None => pulse.resp.null_array_resp(mut out, resp),
+    }
+}
+
+
+
+priv fn read_selector_ok(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8], id_base: u64, nkeys: u64, group_mode: bool) -> bool {
+    let j: u64 = 0
+    while j < nkeys {
+        let tok = p.arg(buf, id_base + j)
+        if tok.len() == 1u64 && tok[0] == 62u8 {
+            if !group_mode {
+                let _ = pulse.cmd.fail_with(mut out, "ERR The > ID can be specified only when calling XREADGROUP using the GROUP <group> <consumer> option.")
+                return false
+            }
+        } else if tok.len() == 1u64 && tok[0] == 36u8 {
+            if group_mode {
+                let _ = pulse.cmd.fail_with(mut out, "ERR The $ ID is meaningless in the context of XREADGROUP: you want to read the history of this consumer by specifying a proper ID, or use the > ID to get new messages. The $ ID would just return an empty result set.")
+                return false
+            }
+        } else if tok.len() == 1u64 && tok[0] == 43u8 {
+            if group_mode {
+                let _ = pulse.cmd.fail_with(mut out, "ERR The + ID is meaningless in the context of XREADGROUP: you want to read the history of this consumer by specifying a proper ID, or use the > ID to get new messages. The + ID would just return an empty result set.")
+                return false
+            }
+        } else {
+            if pulse.stream.Id.parse_incomplete(tok, false) is .None {
+                let _ = err_id(mut out)
+                return false
+            }
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn sel_of(tok: [u8]) -> ReadSel {
+    if tok.len() == 1u64 && tok[0] == 36u8 { return ReadSel { kind: .Dollar, id: pulse.stream.Id.min() } }
+    if tok.len() == 1u64 && tok[0] == 43u8 { return ReadSel { kind: .Plus, id: pulse.stream.Id.min() } }
+    if tok.len() == 1u64 && tok[0] == 62u8 { return ReadSel { kind: .Id, id: pulse.stream.Id.max() } }
+    let v = pulse.stream.Id.parse_incomplete(tok, false) ?? pulse.stream.Id.min()
+    ReadSel { kind: .Id, id: v }
+}
+
+
+/// The options of XREAD and XREADGROUP.
+@derive(Copy)
+priv struct ReadArgs {
+    /// Arguments that hold the group and the consumer, 0 without GROUP.
+    group: u64 = 0
+    /// 0 means no limit, here and below.
+    count: u64 = 0
+    maxcount: u64 = 0
+    maxsize: u64 = 0
+    block: Option<i64> = .None
+    claim: Option<i64> = .None
+    noack: bool = false
+    /// The first key, and how many there are; their IDs come after them.
+    keys: u64 = 0
+    n: u64 = 0
+}
+
+/// Reads the options up to the IDs. None when the error is in `out`.
+priv fn parse_read(p: pulse.resp.Parser, buf: [u8], grouped: bool, mut out: std.bytes.Bytes) -> Option<ReadArgs> {
+    let a = ReadArgs {}
+    let argc = p.argc()
+    let i: u64 = 1
+    while i < argc {
+        let t = p.arg(buf, i)
+        let left = argc - i - 1u64
+        if pulse.cmd.name_is(t, "STREAMS") && left > 0u64 {
+            a.keys = i + 1u64
+            break
+        }
+        if grouped && pulse.cmd.name_is(t, "NOACK") {
+            a.noack = true
+            i += 1u64
+            continue
+        }
+        if grouped && pulse.cmd.name_is(t, "GROUP") && left >= 2u64 {
+            a.group = i + 1u64
+            i += 3u64
+            continue
+        }
+        let which: u8 = if pulse.cmd.name_is(t, "COUNT") { 1 } else if pulse.cmd.name_is(t, "MAXCOUNT") { 2 } else if pulse.cmd.name_is(t, "MAXSIZE") { 3 }
+            else if pulse.cmd.name_is(t, "BLOCK") { 4 } else if grouped && pulse.cmd.name_is(t, "CLAIM") { 5 } else { 0 }
+        if which == 5u8 && left == 0u64 {
+            pulse.resp.error(mut out, "ERR min-idle-time is not an integer or out of range")
+            return .None
+        }
+        if which == 0u8 || left == 0u64 {
+            let _ = pulse.cmd.reply_syntax(mut out)
+            return .None
+        }
+        let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+            pulse.resp.error(mut out, match which {
+                4 => "ERR timeout is not an integer or out of range",
+                5 => "ERR min-idle-time is not an integer or out of range",
+                _ => "ERR value is not an integer or out of range",
+            })
+            return .None
+        }
+        let wrong: Option<str> = match which {
+            1 => { a.count = if v > 0i64 { v.to_u64() } else { 0u64 }; .None },
+            2 => if v <= 0i64 { .Some("ERR MAXCOUNT must be a positive integer") } else { a.maxcount = v.to_u64(); .None },
+            3 => if v <= 0i64 { .Some("ERR MAXSIZE must be a positive integer") } else { a.maxsize = v.to_u64(); .None },
+            4 => if v < 0i64 { .Some("ERR timeout is negative") } else { a.block = .Some(v); .None },
+            _ => if v < 0i64 { .Some("ERR min-idle-time must be a positive integer") } else { a.claim = .Some(v); .None },
+        }
+        if wrong is .Some(e) {
+            pulse.resp.error(mut out, e)
+            return .None
+        }
+        i += 2u64
+    }
+    if a.keys == 0u64 {
+        let _ = pulse.cmd.reply_syntax(mut out)
+        return .None
+    }
+    let rest = argc - a.keys
+    if rest % 2u64 != 0u64 {
+        pulse.resp.error(mut out, if grouped { "ERR Unbalanced 'xreadgroup' list of streams: for each stream key an ID or '>' must be specified." }
+            else { "ERR Unbalanced 'xread' list of streams: for each stream key an ID, '+', or '$$' must be specified." })
+        return .None
+    }
+    if a.maxcount != 0u64 && a.count > a.maxcount {
+        pulse.resp.error(mut out, "ERR MAXCOUNT must be greater than or equal to COUNT")
+        return .None
+    }
+    if grouped && a.group == 0u64 {
+        pulse.resp.error(mut out, "ERR Missing GROUP option for XREADGROUP")
+        return .None
+    }
+    a.n = rest / 2u64
+    .Some(a)
+}
+
+/// The reply of a read while it is being written, for MAXCOUNT and MAXSIZE. MAXSIZE counts the
+/// bytes of the reply so far, headers of open arrays left out, and lets the entry that crosses
+/// it through.
+priv struct ReadReply {
+    outer: u64 = 0
+    inner: u64 = 0
+    streams: u64 = 0
+    entries: u64 = 0
+    total: u64 = 0
+}
+
+priv fn ReadReply.start(mut out: std.bytes.Bytes) -> ReadReply { ReadReply { outer: reserve_header(mut out) } }
+
+/// Whether MAXCOUNT and MAXSIZE leave room for another entry, or another stream.
+@inline(always)
+priv fn ReadReply.room(r: ReadReply, a: ReadArgs, out: std.bytes.Bytes) -> bool {
+    if a.maxcount != 0u64 && r.total >= a.maxcount { return false }
+    if a.maxsize == 0u64 || r.total == 0u64 { return true }
+    let open = if r.inner == 0u64 { HDR_RESERVE } else { 2u64 * HDR_RESERVE }
+    out.len() - r.outer - open < a.maxsize
+}
+
+/// How many entries the next stream may give, 0 for no limit.
+priv fn ReadReply.limit(r: ReadReply, a: ReadArgs) -> u64 {
+    if a.maxcount == 0u64 { return a.count }
+    let left = a.maxcount - r.total
+    if a.count == 0u64 || left < a.count { left } else { a.count }
+}
+
+/// Starts the entries of stream `k`.
+priv fn ReadReply.open(mut r: ReadReply, resp: u8, k: [u8], mut out: std.bytes.Bytes) {
+    if resp < 3u8 { pulse.resp.array(mut out, 2u64) }
+    pulse.resp.bulk(mut out, k)
+    r.inner = reserve_header(mut out)
+    r.entries = 0
+}
+
+priv fn ReadReply.close(mut r: ReadReply, mut out: std.bytes.Bytes) {
+    finish_header(mut out, r.inner, '*', r.entries)
+    r.inner = 0
+    r.streams += 1u64
+}
+
+/// Ends the reply. When nothing came of it, the client waits if it asked to.
+priv fn end_read(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], a: ReadArgs, r: ReadReply, now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if r.streams > 0u64 {
+        finish_header(mut out, r.outer, if ses.resp >= 3u8 { '%' } else { '*' }, r.streams)
+        return .Continue
+    }
+    out.truncate(r.outer)
+    let .Some(wait) = a.block else {
+        pulse.resp.null_array_resp(mut out, ses.resp)
+        return .Continue
+    }
+    if ses.in_exec {
+        pulse.resp.null_array_resp(mut out, ses.resp)
+        return .Continue
+    }
+    if wait > std.i64.MAX - now { return pulse.cmd.fail_with(mut out, "ERR timeout is out of range") }
+    let keys: Vec<Vec<u8>> = Vec.with_capacity(a.n)
+    for j in 0..a.n { keys.push(p.arg(buf, a.keys + j).to_vec()) }
+    // A group read also ends, with an error, when its stream or group goes.
+    let kind: Option<pulse.db.Kind> = if a.group == 0u64 { .Some(.Stream) } else { .None }
+    ctx.block(mut ses, move keys, kind, if wait == 0i64 { 0i64 } else { now + wait })
+    .Continue
+}
+
+fn cmd_xread(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(a) = parse_read(p, buf, false, mut out) else { return .Continue }
+    let ids = a.keys + a.n
+    for j in 0..a.n {
+        let _ = ctx.db.look(p.arg(buf, a.keys + j), .Stream, now)?
+        if !read_selector_ok(mut out, p, buf, ids + j, 1u64, false) { return .Continue }
+    }
+    let r = ReadReply.start(mut out)
+    for j in 0..a.n {
+        if !r.room(a, out) { break }
+        let k = p.arg(buf, a.keys + j)
+        let .Some(f) = ctx.db.look(k, .Stream, now)? else { continue }
+        let .Some(newest) = ctx.db.streams.at[f.id].last_entry_id() else { continue }
+        let sel = sel_of(p.arg(buf, ids + j))
+        if sel.kind == .Dollar || sel.kind == .Id && sel.id >= newest { continue }
+        let from = if sel.kind == .Plus { newest } else { sel.id.increment() ?? newest }
+        let limit = r.limit(a)
+        r.open(ses.resp, k, mut out)
+        if r.room(a, out) {
+            ctx.db.streams.at[f.id].walk(from, pulse.stream.Id.max(), false, limit, |v: pulse.stream.EntryView| -> bool {
+                write_entry(mut out, v)
+                r.entries += 1u64
+                r.total += 1u64
+                r.room(a, out)
+            })
+        }
+        r.close(mut out)
+    }
+    if r.streams == 0u64 && a.block is .Some(_) && !ses.in_exec {
+        // The command runs again when a key is ready, by then with `$$` as it is now.
+        let args: Vec<Vec<u8>> = Vec.with_capacity(p.argc())
+        for i in 0..p.argc() { args.push(p.arg(buf, i).to_vec()) }
+        for j in 0..a.n {
+            if sel_of(p.arg(buf, ids + j)).kind != .Dollar { continue }
+            let last = if ctx.db.look(p.arg(buf, a.keys + j), .Stream, now)? is .Some(f) { ctx.db.streams.at[f.id].last_id() } else { pulse.stream.Id.min() }
+            let b = std.bytes.Bytes.with_capacity(42u64)
+            last.write(mut b)
+            args[ids + j] = b.into_vec()
+        }
+        ses.block_args = args
+    }
+    end_read(mut ctx, mut ses, p, buf, a, r, now, mut out)
+}
+
+
+fn cmd_xreadgroup(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(a) = parse_read(p, buf, true, mut out) else { return .Continue }
+    let ids = a.keys + a.n
+    let group = p.arg(buf, a.group)
+    let consumer = p.arg(buf, a.group + 1u64)
+    // Every stream and group must be there before anything changes.
+    for j in 0..a.n {
+        let k = p.arg(buf, a.keys + j)
+        let there = if ctx.db.look(k, .Stream, now)? is .Some(f) { ctx.db.streams.at[f.id].group_exists(group) } else { false }
+        if !there { return reply_nogroup_xreadgroup(mut out, k, group) }
+        if !read_selector_ok(mut out, p, buf, ids + j, 1u64, true) { return .Continue }
+    }
+    let logging = ctx.db.journaling && !ctx.replay
+    if logging { ctx.prop_start() }
+    let r = ReadReply.start(mut out)
+    let claim = a.claim
+    for j in 0..a.n {
+        if !r.room(a, out) { break }
+        let k = p.arg(buf, a.keys + j)
+        let tok = p.arg(buf, ids + j)
+        let .Some(f) = ctx.db.look(k, .Stream, now)? else { continue }
+        let last = ctx.db.streams.at[f.id].group_last_id(group) ?? pulse.stream.Id.min()
+        let read = ctx.db.streams.at[f.id].group_entries_read(group)
+        let new_consumer = ctx.db.streams.at[f.id].group_createconsumer(group, consumer, now) catch { pulse.stream.NoSuchGroup { .. } => false }
+        let limit = r.limit(a)
+        let lines: Vec<LogClaim> = []
+        // `>` and the highest ID are the same thing.
+        let after = pulse.stream.Id.parse_incomplete(tok, false) ?? pulse.stream.Id.max()
+        let fresh = after == pulse.stream.Id.max()
+        // CLAIM ends at the first history read, for the streams after it too.
+        if !fresh { claim = .None }
+        // A history read always names the stream, new entries only when there are some.
+        let more = !fresh || (ctx.db.streams.at[f.id].last_entry_id() ?? pulse.stream.Id.min()) > last
+        if !more && claim is .Some(min_idle) { more = ctx.db.streams.at[f.id].group_has_due(group, min_idle, now) }
+        let mark = out.len()
+        if more { r.open(ses.resp, k, mut out) }
+        let full = !r.room(a, out)
+        if more && !full {
+            try {
+                if !fresh {
+                    ctx.db.streams.at[f.id].for_each_group_history(group, consumer, after, limit, now, |id: pulse.stream.Id, entry: Option<pulse.stream.EntryView>, _idle: i64, count: i64, _claimed: bool| -> bool {
+                        write_entry_payload(mut out, id, entry, ses.resp)
+                        if logging && entry is .Some(_) { lines.push(LogClaim { id, dt: now, count: count.saturating_add(1i64) }) }
+                        r.entries += 1u64
+                        r.total += 1u64
+                        r.room(a, out)
+                    })?
+                } else if claim is .Some(min_idle) {
+                    ctx.db.streams.at[f.id].for_each_group_claim(group, consumer, min_idle, limit, a.noack, now, |id: pulse.stream.Id, entry: Option<pulse.stream.EntryView>, idle: i64, count: i64, claimed: bool| -> bool {
+                        if entry is .Some(v) { write_entry_ext(mut out, v, idle, count) } else { write_entry_payload(mut out, id, entry, ses.resp) }
+                        if logging && (claimed || !a.noack) { lines.push(LogClaim { id, dt: now, count: count.saturating_add(1i64) }) }
+                        r.entries += 1u64
+                        r.total += 1u64
+                        r.room(a, out)
+                    })?
+                } else {
+                    ctx.db.streams.at[f.id].for_each_group_new(group, consumer, limit, a.noack, now, |v: pulse.stream.EntryView| -> bool {
+                        write_entry(mut out, v)
+                        if logging && !a.noack { lines.push(LogClaim { id: v.id, dt: now, count: 1i64 }) }
+                        r.entries += 1u64
+                        r.total += 1u64
+                        r.room(a, out)
+                    })?
+                }
+            } catch {
+                pulse.stream.NoSuchGroup { .. } => return reply_nogroup_xreadgroup(mut out, k, group),
+            }
+        }
+        let got = r.entries
+        if more {
+            if fresh && got == 0u64 && !full {
+                out.truncate(mark)
+                r.inner = 0
+            } else {
+                r.close(mut out)
+            }
+        }
+        let new_last = ctx.db.streams.at[f.id].group_last_id(group) ?? last
+        let new_read = ctx.db.streams.at[f.id].group_entries_read(group)
+        if new_consumer { ctx.event(pulse.ctx.EV_STREAM, "xgroup-createconsumer", k) }
+        if more && got > 0u64 || new_consumer {
+            ctx.touched()
+            ctx.wake_claimers(k)
+        }
+        if !logging { continue }
+        for l in lines { log_claim_line(mut ctx, k, group, consumer, l.id, l.dt, l.count, new_last) }
+        if new_consumer && lines.len() == 0u64 { log_createconsumer(mut ctx, k, group, consumer) }
+        if new_last != last || new_read != read { log_setid(mut ctx, k, group, new_last, new_read) }
+    }
+    let act = end_read(mut ctx, mut ses, p, buf, a, r, now, mut out)
+    if ses.blocked && claim is .Some(min_idle) {
+        // A pending entry can become old enough without any command.
+        let first = std.i64.MAX
+        for j in 0..a.n {
+            let .Some(f) = ctx.db.look(p.arg(buf, a.keys + j), .Stream, now)? else { continue }
+            if ctx.db.streams.at[f.id].group_first_due(group) is .Some(at) {
+                if at.saturating_add(min_idle) < first { first = at.saturating_add(min_idle) }
+            }
+        }
+        ctx.wait_to_claim(ses, if first == std.i64.MAX { 0 } else if first < now + 100 { now + 100 } else { first })
+    }
+    act
+}
+
+fn cmd_xgroup_create(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let mkstream = false
+    let has_er = false
+    let er: i64 = -1
+    let i: u64 = 5
+    while i < argc {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "MKSTREAM") {
+            mkstream = true
+            i += 1u64
+        } else if pulse.cmd.name_is(t, "ENTRIESREAD") {
+            if has_er { return reply_xgroup_shape(mut out, "CREATE") }
+            if i + 1u64 >= argc { return reply_xgroup_shape(mut out, "CREATE") }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if v < -1i64 { return pulse.cmd.fail_with(mut out, "ERR value for ENTRIESREAD must be positive or -1") }
+            has_er = true
+            er = v
+            i += 2u64
+        } else {
+            return reply_xgroup_shape(mut out, "CREATE")
+        }
+    }
+    let k = p.arg(buf, 2)
+    let g = p.arg(buf, 3)
+    let id_tok = p.arg(buf, 4)
+    let found = ctx.db.look(k, .Stream, now)?
+    if found is .None && !mkstream { return reply_xgroup_missing(mut out) }
+    let last = if found is .Some(f) { ctx.db.streams.at[f.id].last_id() } else { pulse.stream.Id.min() }
+    if !(id_tok.len() == 1u64 && id_tok[0] == '$') {
+        let .Some(v) = pulse.stream.Id.parse_incomplete(id_tok, false) else { return err_id(mut out) }
+        last = v
+    }
+    let f = if found is .Some(there) { there } else { ctx.db.make(k, .Stream, now)? }
+    try { ctx.db.streams.at[f.id].group_create(g, last, if has_er { .Some(er) } else { .None })? } catch {
+        pulse.stream.GroupExists { .. } => return pulse.cmd.fail_with(mut out, "BUSYGROUP Consumer Group name already exists"),
+    }
+    if found is .None { ctx.changed(k) } else { ctx.touched() }
+    ctx.event(pulse.ctx.EV_STREAM, "xgroup-create", k)
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+fn cmd_xgroup_createconsumer(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 2)
+    let g = p.arg(buf, 3)
+    let c = p.arg(buf, 4)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_xgroup_missing(mut out) }
+    if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_consumer(mut out, k, g) }
+    let created = try { ctx.db.streams.at[f.id].group_createconsumer(g, c, use_time(ctx, now))? } catch {
+        pulse.stream.NoSuchGroup { .. } => return reply_nogroup_consumer(mut out, k, g),
+    }
+    if created {
+        ctx.touched()
+        ctx.event(pulse.ctx.EV_STREAM, "xgroup-createconsumer", k)
+    }
+    pulse.resp.integer(mut out, if created { 1i64 } else { 0i64 })
+    .Continue
+}
+
+fn cmd_xgroup_delconsumer(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 2)
+    let g = p.arg(buf, 3)
+    let c = p.arg(buf, 4)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_xgroup_missing(mut out) }
+    if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_consumer(mut out, k, g) }
+    let existed = ctx.db.streams.at[f.id].group_has_consumer(g, c)
+    let removed = try { ctx.db.streams.at[f.id].group_delconsumer(g, c)? } catch {
+        pulse.stream.NoSuchGroup { .. } => return reply_nogroup_consumer(mut out, k, g),
+    }
+    if existed {
+        ctx.touched()
+        ctx.event(pulse.ctx.EV_STREAM, "xgroup-delconsumer", k)
+    }
+    pulse.resp.integer(mut out, removed.to_i64())
+    .Continue
+}
+
+fn cmd_xgroup_destroy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 2)
+    let g = p.arg(buf, 3)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_xgroup_missing(mut out) }
+    let destroyed = ctx.db.streams.at[f.id].group_destroy(g)
+    if destroyed {
+        ctx.touched()
+        // Those who wait for the group get an error.
+        ctx.wake_blocked(ctx.db.active, k)
+        ctx.event(pulse.ctx.EV_STREAM, "xgroup-destroy", k)
+    }
+    pulse.resp.integer(mut out, if destroyed { 1i64 } else { 0i64 })
+    .Continue
+}
+
+fn cmd_xgroup_setid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let read: Option<i64> = .None
+    let i: u64 = 5
+    while i < argc {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "ENTRIESREAD") {
+            if i + 1u64 >= argc { return reply_xgroup_shape(mut out, "SETID") }
+            let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if v < -1i64 { return pulse.cmd.fail_with(mut out, "ERR value for ENTRIESREAD must be positive or -1") }
+            read = .Some(v)
+            i += 2u64
+        } else {
+            return reply_xgroup_shape(mut out, "SETID")
+        }
+    }
+    let k = p.arg(buf, 2)
+    let g = p.arg(buf, 3)
+    let id_tok = p.arg(buf, 4)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_xgroup_missing(mut out) }
+    if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_consumer(mut out, k, g) }
+    let last: pulse.stream.Id = if id_tok.len() == 1u64 && id_tok[0] == 36u8 { ctx.db.streams.at[f.id].last_id() } else {
+        // Unlike XGROUP CREATE, this takes `-` and `+` too.
+        if id_tok.len() > 0 && id_tok[0] == '(' { return err_id(mut out) }
+        try { pulse.stream.Id.parse_bound(id_tok, false)? } catch {
+            pulse.stream.InvalidId { .. } | pulse.stream.InvalidStartId { .. } | pulse.stream.InvalidEndId { .. } => return err_id(mut out),
+        }
+    }
+    try { ctx.db.streams.at[f.id].group_setid(g, last, read)? } catch {
+        pulse.stream.NoSuchGroup { .. } => return reply_nogroup_consumer(mut out, k, g),
+    }
+    if read is .Some(v) {
+        // The log has the number that the group ended up with.
+        if ctx.replay { ctx.db.streams.at[f.id].group_restore_read(g, v) } else if ctx.db.journaling {
+            ctx.prop_start()
+            log_setid(mut ctx, k, g, last, ctx.db.streams.at[f.id].group_entries_read(g))
+        }
+    }
+    ctx.touched()
+    ctx.event(pulse.ctx.EV_STREAM, "xgroup-setid", k)
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+priv fn reply_xgroup_help(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.array(mut out, 17u64)
+    pulse.resp.simple(mut out, "XGROUP <subcommand> [<arg> [value] [opt] ...]. Subcommands are:")
+    pulse.resp.simple(mut out, "CREATE <key> <groupname> <id|$> [option]")
+    pulse.resp.simple(mut out, "    Create a new consumer group. Options are:")
+    pulse.resp.simple(mut out, "    * MKSTREAM")
+    pulse.resp.simple(mut out, "      Create the empty stream if it does not exist.")
+    pulse.resp.simple(mut out, "    * ENTRIESREAD entries_read")
+    pulse.resp.simple(mut out, "      Set the group's entries_read counter (internal use).")
+    pulse.resp.simple(mut out, "CREATECONSUMER <key> <groupname> <consumer>")
+    pulse.resp.simple(mut out, "    Create a new consumer in the specified group.")
+    pulse.resp.simple(mut out, "DELCONSUMER <key> <groupname> <consumer>")
+    pulse.resp.simple(mut out, "    Remove the specified consumer.")
+    pulse.resp.simple(mut out, "DESTROY <key> <groupname>")
+    pulse.resp.simple(mut out, "    Remove the specified group.")
+    pulse.resp.simple(mut out, "SETID <key> <groupname> <id|$> [ENTRIESREAD entries_read]")
+    pulse.resp.simple(mut out, "    Set the current group ID and entries_read counter.")
+    pulse.resp.simple(mut out, "HELP")
+    pulse.resp.simple(mut out, "    Print this help.")
+    .Continue
+}
+
+priv fn write_id_or_null(mut out: std.bytes.Bytes, id: pulse.stream.Id, resp: u8) {
+    let _ = resp
+    bulk_id(mut out, id)
+}
+
+priv fn write_opt_i64(mut out: std.bytes.Bytes, v: Option<i64>, resp: u8) {
+    if v is .Some(_) { pulse.resp.integer(mut out, v ?? 0i64) } else { pulse.resp.null_bulk_resp(mut out, resp) }
+}
+
+priv fn write_consumer_full(mut out: std.bytes.Bytes, c: pulse.stream.ConsumerFullInfo, resp: u8) {
+    pulse.resp.map(mut out, resp, 5u64)
+    pulse.resp.bulk(mut out, "name")
+    pulse.resp.bulk(mut out, c.name.view_of())
+    pulse.resp.bulk(mut out, "seen-time")
+    pulse.resp.integer(mut out, c.seen)
+    pulse.resp.bulk(mut out, "active-time")
+    pulse.resp.integer(mut out, if c.active == 0i64 { -1i64 } else { c.active })
+    pulse.resp.bulk(mut out, "pel-count")
+    pulse.resp.integer(mut out, c.total.to_i64())
+    pulse.resp.bulk(mut out, "pending")
+    pulse.resp.array(mut out, c.pending.len())
+    for pi in 0..c.pending.len() {
+        let p = c.pending[pi]
+        pulse.resp.array(mut out, 3u64)
+        bulk_id(mut out, p.id)
+        pulse.resp.integer(mut out, p.delivery_time)
+        pulse.resp.integer(mut out, p.count)
+    }
+}
+
+priv fn write_group_full(mut out: std.bytes.Bytes, gf: pulse.stream.GroupFullInfo, resp: u8) {
+    pulse.resp.map(mut out, resp, 8u64)
+    pulse.resp.bulk(mut out, "name")
+    pulse.resp.bulk(mut out, gf.name.view_of())
+    pulse.resp.bulk(mut out, "last-delivered-id")
+    bulk_id(mut out, gf.last_delivered)
+    pulse.resp.bulk(mut out, "entries-read")
+    write_opt_i64(mut out, gf.entries_read, resp)
+    pulse.resp.bulk(mut out, "lag")
+    write_opt_i64(mut out, gf.lag, resp)
+    pulse.resp.bulk(mut out, "pel-count")
+    pulse.resp.integer(mut out, gf.pel_count.to_i64())
+    pulse.resp.bulk(mut out, "nacked-count")
+    pulse.resp.integer(mut out, gf.nacked_count.to_i64())
+    pulse.resp.bulk(mut out, "pending")
+    pulse.resp.array(mut out, gf.pending.len())
+    for pi in 0..gf.pending.len() {
+        let p = gf.pending[pi]
+        pulse.resp.array(mut out, 4u64)
+        bulk_id(mut out, p.id)
+        pulse.resp.bulk(mut out, p.owner.view_of())
+        pulse.resp.integer(mut out, p.delivery_time)
+        pulse.resp.integer(mut out, p.count)
+    }
+    pulse.resp.bulk(mut out, "consumers")
+    pulse.resp.array(mut out, gf.consumers.len())
+    for ci in 0..gf.consumers.len() {
+        write_consumer_full(mut out, gf.consumers[ci], resp)
+    }
+}
+
+priv fn write_group_summary(mut out: std.bytes.Bytes, g: pulse.stream.GroupSummaryInfo, resp: u8) {
+    pulse.resp.map(mut out, resp, 6u64)
+    pulse.resp.bulk(mut out, "name")
+    pulse.resp.bulk(mut out, g.name.view_of())
+    pulse.resp.bulk(mut out, "consumers")
+    pulse.resp.integer(mut out, g.consumers.to_i64())
+    pulse.resp.bulk(mut out, "pending")
+    pulse.resp.integer(mut out, g.pending.to_i64())
+    pulse.resp.bulk(mut out, "last-delivered-id")
+    bulk_id(mut out, g.last_delivered)
+    pulse.resp.bulk(mut out, "entries-read")
+    write_opt_i64(mut out, g.entries_read, resp)
+    pulse.resp.bulk(mut out, "lag")
+    write_opt_i64(mut out, g.lag, resp)
+}
+
+fn cmd_xinfo_stream(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let k = p.arg(buf, 2)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        return pulse.cmd.fail_with(mut out, "ERR no such key")
+    }
+    let full = false
+    let count_limit: u64 = 0
+    if argc > 3u64 {
+        if !pulse.cmd.name_is(p.arg(buf, 3), "FULL") {
+            return reply_xinfo_shape(mut out, "STREAM")
+        }
+        full = true
+        if argc == 4u64 {
+            count_limit = 10u64
+        } else if argc == 6u64 && pulse.cmd.name_is(p.arg(buf, 4), "COUNT") {
+            let .Some(cv) = pulse.cmd.parse_int(p.arg(buf, 5)) else { return pulse.cmd.reply_not_integer(mut out) }
+            count_limit = if cv < 0i64 { 10u64 } else { cv.to_u64() }
+        } else {
+            return reply_xinfo_shape(mut out, "STREAM")
+        }
+    }
+    let inf = ctx.db.streams.at[f.id].info(now)
+    let rt_nodes = ctx.db.streams.at[f.id].radix_tree_nodes()
+    if !full {
+        pulse.resp.map(mut out, ses.resp, 16u64)
+        pulse.resp.bulk(mut out, "length")
+        pulse.resp.integer(mut out, inf.length.to_i64())
+        pulse.resp.bulk(mut out, "radix-tree-keys")
+        pulse.resp.integer(mut out, inf.blocks.to_i64())
+        pulse.resp.bulk(mut out, "radix-tree-nodes")
+        pulse.resp.integer(mut out, rt_nodes.to_i64())
+        pulse.resp.bulk(mut out, "last-generated-id")
+        bulk_id(mut out, inf.last_id)
+        pulse.resp.bulk(mut out, "max-deleted-entry-id")
+        bulk_id(mut out, inf.max_deleted)
+        pulse.resp.bulk(mut out, "entries-added")
+        pulse.resp.integer(mut out, inf.entries_added.to_i64())
+        pulse.resp.bulk(mut out, "recorded-first-entry-id")
+        bulk_id(mut out, inf.recorded_first_id)
+        pulse.resp.bulk(mut out, "idmp-duration")
+        pulse.resp.integer(mut out, inf.idmp.duration.to_i64())
+        pulse.resp.bulk(mut out, "idmp-maxsize")
+        pulse.resp.integer(mut out, inf.idmp.maxsize.to_i64())
+        pulse.resp.bulk(mut out, "pids-tracked")
+        pulse.resp.integer(mut out, inf.idmp.pids.to_i64())
+        pulse.resp.bulk(mut out, "iids-tracked")
+        pulse.resp.integer(mut out, inf.idmp.iids.to_i64())
+        pulse.resp.bulk(mut out, "iids-added")
+        pulse.resp.integer(mut out, inf.idmp.added.to_i64())
+        pulse.resp.bulk(mut out, "iids-duplicates")
+        pulse.resp.integer(mut out, inf.idmp.duplicates.to_i64())
+        pulse.resp.bulk(mut out, "groups")
+        pulse.resp.integer(mut out, inf.groups.to_i64())
+        pulse.resp.bulk(mut out, "first-entry")
+        if ctx.db.streams.at[f.id].first_entry() is .Some(v) { write_entry(mut out, v) }
+        else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+        pulse.resp.bulk(mut out, "last-entry")
+        if ctx.db.streams.at[f.id].last_entry() is .Some(v) { write_entry(mut out, v) }
+        else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+        return .Continue
+    }
+    pulse.resp.map(mut out, ses.resp, 15u64)
+    pulse.resp.bulk(mut out, "length")
+    pulse.resp.integer(mut out, inf.length.to_i64())
+    pulse.resp.bulk(mut out, "radix-tree-keys")
+    pulse.resp.integer(mut out, inf.blocks.to_i64())
+    pulse.resp.bulk(mut out, "radix-tree-nodes")
+    pulse.resp.integer(mut out, rt_nodes.to_i64())
+    pulse.resp.bulk(mut out, "last-generated-id")
+    bulk_id(mut out, inf.last_id)
+    pulse.resp.bulk(mut out, "max-deleted-entry-id")
+    bulk_id(mut out, inf.max_deleted)
+    pulse.resp.bulk(mut out, "entries-added")
+    pulse.resp.integer(mut out, inf.entries_added.to_i64())
+    pulse.resp.bulk(mut out, "recorded-first-entry-id")
+    bulk_id(mut out, inf.recorded_first_id)
+    pulse.resp.bulk(mut out, "idmp-duration")
+    pulse.resp.integer(mut out, inf.idmp.duration.to_i64())
+    pulse.resp.bulk(mut out, "idmp-maxsize")
+    pulse.resp.integer(mut out, inf.idmp.maxsize.to_i64())
+    pulse.resp.bulk(mut out, "pids-tracked")
+    pulse.resp.integer(mut out, inf.idmp.pids.to_i64())
+    pulse.resp.bulk(mut out, "iids-tracked")
+    pulse.resp.integer(mut out, inf.idmp.iids.to_i64())
+    pulse.resp.bulk(mut out, "iids-added")
+    pulse.resp.integer(mut out, inf.idmp.added.to_i64())
+    pulse.resp.bulk(mut out, "iids-duplicates")
+    pulse.resp.integer(mut out, inf.idmp.duplicates.to_i64())
+    pulse.resp.bulk(mut out, "entries")
+    let eh = reserve_header(mut out)
+    let ec: u64 = 0
+    ctx.db.streams.at[f.id].for_each_entry(pulse.stream.Id.min(), pulse.stream.Id.max(), false, count_limit, |v: pulse.stream.EntryView| {
+        write_entry(mut out, v)
+        ec += 1u64
+    })
+    finish_header(mut out, eh, 42u8, ec)
+    pulse.resp.bulk(mut out, "groups")
+    let gs = ctx.db.streams.at[f.id].groups_info()
+    pulse.resp.array(mut out, gs.len())
+    for gi in 0..gs.len() {
+        let gf = try { ctx.db.streams.at[f.id].group_full_info(gs[gi].name.view_of(), count_limit)? } catch {
+            pulse.stream.NoSuchGroup { .. } => continue,
+        }
+        write_group_full(mut out, gf, ses.resp)
+    }
+    .Continue
+}
+
+fn cmd_xinfo_groups(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 2)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        return pulse.cmd.fail_with(mut out, "ERR no such key")
+    }
+    let gs = ctx.db.streams.at[f.id].groups_info()
+    pulse.resp.array(mut out, gs.len())
+    for gi in 0..gs.len() { write_group_summary(mut out, gs[gi], ses.resp) }
+    .Continue
+}
+
+fn cmd_xinfo_consumers(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 2)
+    let g = p.arg(buf, 3)
+    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+        return pulse.cmd.fail_with(mut out, "ERR no such key")
+    }
+    let cs = try { ctx.db.streams.at[f.id].consumers_info(g)? } catch {
+        pulse.stream.NoSuchGroup { .. } => return reply_nogroup_consumer(mut out, k, g),
+    }
+    pulse.resp.array(mut out, cs.len())
+    for ci in 0..cs.len() {
+        let c = cs[ci]
+        pulse.resp.map(mut out, ses.resp, 4u64)
+        pulse.resp.bulk(mut out, "name")
+        pulse.resp.bulk(mut out, c.name.view_of())
+        pulse.resp.bulk(mut out, "pending")
+        pulse.resp.integer(mut out, c.pending.to_i64())
+        pulse.resp.bulk(mut out, "idle")
+        let idle = if now >= c.seen { now - c.seen } else { 0i64 }
+        pulse.resp.integer(mut out, idle)
+        pulse.resp.bulk(mut out, "inactive")
+        let inactive = if c.active == 0i64 { -1i64 } else if now >= c.active { now - c.active } else { 0i64 }
+        pulse.resp.integer(mut out, inactive)
+    }
+    .Continue
+}
+
+priv fn reply_xinfo_help(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.array(mut out, 9u64)
+    pulse.resp.simple(mut out, "XINFO <subcommand> [<arg> [value] [opt] ...]. Subcommands are:")
+    pulse.resp.simple(mut out, "CONSUMERS <key> <groupname>")
+    pulse.resp.simple(mut out, "    Show consumers of <groupname>.")
+    pulse.resp.simple(mut out, "GROUPS <key>")
+    pulse.resp.simple(mut out, "    Show the stream consumer groups.")
+    pulse.resp.simple(mut out, "STREAM <key> [FULL [COUNT <count>]")
+    pulse.resp.simple(mut out, "    Show information about the stream.")
+    pulse.resp.simple(mut out, "HELP")
+    pulse.resp.simple(mut out, "    Print this help.")
+    .Continue
+}

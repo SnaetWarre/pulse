@@ -20,8 +20,8 @@ pub linear struct Aof {
 
 const CHUNK: u64 = 1_048_576
 const JOURNAL_CAP: u64 = 1_048_576
-/// `SET k v EX 1` is journaled as `SET k v PXAT <ms>`, up to 21 bytes longer than the client sent.
-const REWRITE_SLACK: u64 = 64
+/// What a client sends can get longer in the log: `SET k v EX 1` becomes `SET k v PXAT <ms>`, for one.
+const MAX_LOGGED: u64 = 2 * pulse.resp.MAX_REQUEST
 
 priv fn named(e: std.sys.IoError, path: str) -> std.sys.IoError {
     e.with_path(path)
@@ -37,7 +37,17 @@ priv fn truncate_quiet(fd: std.os.Fd, len: u64) needs { std.sys.Fs } {
 
 /// Reads every whole request into `db` and cuts off a crash tail at the end.
 priv fn replay(fd: std.os.Fd, path: str, mut db: pulse.db.Db) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
-    let parser = pulse.resp.Parser { max: pulse.resp.MAX_REQUEST + REWRITE_SLACK }
+    let ctx = pulse.cmd.lend(mut db, 0)
+    defer pulse.cmd.give_back(mut ctx, mut db)
+    let dropped = replay_into(fd, path, mut ctx)?
+    ctx.db.journal_db = ctx.db.active
+    dropped
+}
+
+priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Corrupt } {
+    let ses = pulse.ctx.Session.new()
+    let sink = std.bytes.Bytes.new()
+    let parser = pulse.resp.Parser { max: MAX_LOGGED, max_args: 2 * pulse.resp.MAX_ARGS }
     let buf = std.bytes.Bytes.with_capacity(CHUNK)
     let base: u64 = 0
     let end: u64 = 0
@@ -52,7 +62,7 @@ priv fn replay(fd: std.os.Fd, path: str, mut db: pulse.db.Db) -> u64 needs { std
                 if parser.start >= buf.len() || buf.view_of()[parser.start] != '*' {
                     fail Corrupt { at }
                 }
-                if !pulse.cmd.replay(mut db, parser, buf.view_of()) {
+                if !pulse.cmd.replay(mut ctx, mut ses, parser, buf.view_of(), mut sink) {
                     fail Corrupt { at }
                 }
                 parser.finish()

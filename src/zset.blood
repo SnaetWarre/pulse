@@ -1,0 +1,1931 @@
+/// The ordered part of a sorted set: `(score, member)` pairs sorted by score, then member bytes.
+///
+/// Members are unique; the caller owns the member-to-score index and passes the old score when
+/// it removes or moves a member. Scores are finite doubles or +/-infinity (`NaN` never arrives);
+/// `-0.0` and `0.0` compare equal.
+///
+/// Layout: sets of at most `SMALL_MAX` entries live in two plain sorted `Vec`s (scores and
+/// members). Larger sets use a B+ tree whose nodes are indexed by `u32` in one `Vec` arena, so
+/// freed nodes are reused and churn does not grow memory. Each node stores its keys' scores and
+/// member offsets in contiguous fixed arrays, with member bytes in a separate per-node buffer:
+/// a search compares cached scores first and touches member bytes only on ties. Leaves are
+/// linked in both directions so a cursor walks in O(1) per step. Every non-root node is at least
+/// half full; root-to-leaf insertion splits top-down and deletion rebalances top-down, so both
+/// are O(log n). `remove_range` removes whole leaves in order and returns the removed pairs.
+/// The chosen capacity is 32: measured against 16 and 64 on a million 16-byte members, it had
+/// the best insert/rank time and memory (see bench/zset_bench.blood).
+///
+/// Blood 0.0.21 requires a literal size in `[T; N]`, so `CAP` (32) is also written as the literal
+/// `32` in `Node` and in the fixed path stacks below. Keep them in sync when changing `CAP`.
+///
+/// A node holds at most 4 GiB of member bytes (`u32` offsets), so members must stay under 128 MiB.
+///
+/// API:
+/// - `insert(score, member)` adds a member that is not present.
+/// - `remove(score, member) -> bool` removes it if present.
+/// - `update(old, new, member) -> bool` changes a member's score; updates the score in place
+///   when the neighbouring keys still bracket it, otherwise removes and reinserts.
+/// - `len()`, `rank(score, member) -> Option<u64>`, `at(rank) -> Option<(f64, view [u8])>`.
+/// - `lower_bound_score(x)` / `upper_bound_score(x)`: first rank with score >= / > x.
+/// - `lower_bound_key(score, member)` / `upper_bound_key(score, member)`: first rank with
+///   `(score, member)` >= / > the given key (inclusive tie search at that score).
+/// - `lower_bound_member(member)` / `upper_bound_member(member)`: first rank with member >= / >
+///   `member` for lexicographic ranges, anchored at the smallest score (all scores equal in
+///   Redis's lex range commands).
+/// - `cursor_at(rank) -> Option<Cursor>`; `cursor.value(z)`, `cursor.next(z)` returns the current
+///   element and steps forward, `cursor.prev(z)` returns the current element and steps backward.
+/// - `remove_range(from, to) -> Vec<(f64, Vec<u8>)>` removes the half-open rank range and returns
+///   the removed pairs in order; `pop_min()` / `pop_max()` remove and return one end.
+/// - `bytes_used()`: live allocated bytes (capacities of all arrays and member buffers).
+namespace pulse.zset
+
+priv const CAP: u64 = 32
+priv const HALF: u64 = 16
+priv const SMALL_MAX: u64 = 128
+priv const DEMOTE: u64 = 64
+priv const NO_NODE: u32 = 0xffff_ffff
+priv const MAX_DEPTH: u64 = 32
+
+@derive(Copy)
+priv struct Child {
+    id: u32
+    count: u32
+    before: u32
+}
+
+priv struct Node {
+    scores: [f64; 32]
+    offs: [u32; 32]
+    data: Vec<u8>
+    children: Vec<Child>
+    count: u32
+    data_len: u32
+    n: u16
+    leaf: bool
+    prev: u32
+    next: u32
+    parent: u32
+}
+
+priv fn Node.new(leaf: bool) -> Node {
+    Node {
+        scores: [0.0; 32],
+        offs: [0u32; 32],
+        data: Vec.new(),
+        children: [],
+        count: 0,
+        data_len: 0,
+        n: 0,
+        leaf,
+        prev: NO_NODE,
+        next: NO_NODE,
+        parent: NO_NODE,
+    }
+}
+
+/// A position in a `ZSet`, used to walk forwards or backwards one element at a time.
+@derive(Copy)
+pub struct Cursor {
+    node: u32
+    idx: u32
+    small: bool
+    valid: bool
+}
+
+pub struct ZSet {
+    small_scores: Vec<f64>
+    small_members: Vec<Vec<u8>>
+    nodes: Vec<Node>
+    free_nodes: Vec<u32>
+    root: u32
+}
+
+pub fn ZSet.new() -> ZSet {
+    ZSet {
+        small_scores: [],
+        small_members: [],
+        nodes: [],
+        free_nodes: [],
+        root: NO_NODE,
+    }
+}
+
+priv fn copy_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    out.push_bytes(s)
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn lex_cmp(a: [u8], b: [u8]) -> std.Ordering {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        let x: u8 = a[i]
+        let y: u8 = b[i]
+        if x < y { return .Less }
+        if x > y { return .Greater }
+        i += 1
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+@inline
+@overflow(wrap)
+priv fn score_cmp(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+@inline
+@overflow(wrap)
+priv fn key_cmp(s1: f64, m1: [u8], s2: f64, m2: [u8]) -> std.Ordering {
+    let o = score_cmp(s1, s2)
+    if o is .Equal { lex_cmp(m1, m2) } else { o }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small sorted array
+
+priv fn small_cmp(z: ZSet, i: u64, score: f64, member: [u8]) -> std.Ordering {
+    let s: f64 = z.small_scores[i]
+    let so = score_cmp(s, score)
+    if so is .Equal {
+        lex_cmp(z.small_members[i].view_of(), member)
+    } else {
+        so
+    }
+}
+
+priv fn small_lower(z: ZSet, score: f64, member: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = z.small_scores.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if small_cmp(z, mid, score, member) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn small_lower_score(z: ZSet, score: f64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = z.small_scores.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let s: f64 = z.small_scores[mid]
+        if s < score { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn small_upper_score(z: ZSet, score: f64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = z.small_scores.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let s: f64 = z.small_scores[mid]
+        if s > score { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+priv fn small_insert_at(mut z: ZSet, pos: u64, score: f64, member: [u8]) {
+    try { z.small_scores.insert_copy(pos, score)? } catch { std.NotFound { .. } => return }
+    let m = copy_bytes(member)
+    try { z.small_members.insert(pos, move m)? } catch { std.NotFound { .. } => return }
+}
+
+priv fn small_remove_at(mut z: ZSet, pos: u64) -> Vec<u8> {
+    try { let _ = z.small_scores.remove_copy(pos)? } catch { std.NotFound { .. } => return [] }
+    try { z.small_members.remove(pos)? } catch { std.NotFound { .. } => [] }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tree node arena
+
+priv fn ensure_node_room(mut z: ZSet) {
+    let len: u64 = z.nodes.len()
+    if len < z.nodes.cap() { return }
+    // Vec.reserve rounds non-byte capacities up to a power of two; an exact 3/2 growth
+    // keeps the arena's slack bounded and still amortizes the moves.
+    let new_cap: u64 = if len < 32 { 32 } else { len + len / 2 }
+    let old: Vec<Node> = z.nodes
+    let fresh: Vec<Node> = Vec.with_capacity(new_cap)
+    for nd in move old {
+        fresh.push(nd)
+    }
+    z.nodes = move fresh
+}
+
+priv fn alloc_node(mut z: ZSet, leaf: bool) -> u32 {
+    if z.free_nodes.len() > 0 {
+        if z.free_nodes.try_pop() is .Some(id) {
+            z.nodes[id].leaf = leaf
+            z.nodes[id].n = 0
+            z.nodes[id].count = 0
+            z.nodes[id].data_len = 0
+            z.nodes[id].prev = NO_NODE
+            z.nodes[id].next = NO_NODE
+            z.nodes[id].parent = NO_NODE
+            z.nodes[id].data.clear()
+            z.nodes[id].children.clear()
+            return id
+        }
+    }
+    ensure_node_room(mut z)
+    let id: u32 = z.nodes.len().to_u32()
+    let nd = Node.new(leaf)
+    z.nodes.push(move nd)
+    id
+}
+
+priv fn free_node(mut z: ZSet, id: u32) {
+    z.nodes[id].leaf = true
+    z.nodes[id].n = 0
+    z.nodes[id].count = 0
+    z.nodes[id].data_len = 0
+    z.nodes[id].prev = NO_NODE
+    z.nodes[id].next = NO_NODE
+    z.nodes[id].parent = NO_NODE
+    z.nodes[id].data.clear()
+    z.nodes[id].children.clear()
+    z.free_nodes.push(id)
+}
+
+/// Moves the live nodes to a new arena once 7 of 8 are free, so that a set that lost most of its
+/// members gives their memory back.
+priv fn compact(mut z: ZSet) {
+    let n: u64 = z.nodes.len()
+    if n < 64 || z.free_nodes.len() < n - n / 8 { return }
+    let moved: Vec<u32> = Vec.filled(n, 0u32)
+    for id in z.free_nodes { moved[id] = NO_NODE }
+    let live: u32 = 0
+    for i in 0..n {
+        if moved[i] != NO_NODE {
+            moved[i] = live
+            live += 1
+        }
+    }
+    let fresh: Vec<Node> = Vec.with_capacity(live.to_u64() * 2)
+    let i: u64 = 0
+    for nd in move std.mem.replace(mut z.nodes, []) {
+        if moved[i] != NO_NODE {
+            if nd.prev != NO_NODE { nd.prev = moved[nd.prev] }
+            if nd.next != NO_NODE { nd.next = moved[nd.next] }
+            if nd.parent != NO_NODE { nd.parent = moved[nd.parent] }
+            for j in 0..nd.children.len() { nd.children[j].id = moved[nd.children[j].id] }
+            fresh.push(move nd)
+        }
+        i += 1
+    }
+    z.root = moved[z.root]
+    z.nodes = move fresh
+    z.free_nodes = []
+}
+
+priv fn drop_tree(mut z: ZSet) {
+    z.nodes = []
+    z.free_nodes = []
+    z.root = NO_NODE
+}
+
+@overflow(wrap)
+priv fn member_of(z: ZSet, id: u32, idx: u64) -> [u8] from { z } {
+    let n: u64 = z.nodes[id].n.to_u64()
+    let start: u64 = z.nodes[id].offs[idx].to_u64()
+    let end: u64 = if idx + 1 < n {
+        z.nodes[id].offs[idx + 1].to_u64()
+    } else {
+        z.nodes[id].data_len.to_u64()
+    }
+    z.nodes[id].data.view_of()[start..end]
+}
+
+@inline
+@overflow(wrap)
+priv fn node_cmp(z: ZSet, id: u32, idx: u64, score: f64, member: [u8]) -> std.Ordering {
+    let s: f64 = z.nodes[id].scores[idx]
+    let so = score_cmp(s, score)
+    if so is .Equal {
+        lex_cmp(member_of(z, id, idx), member)
+    } else {
+        so
+    }
+}
+
+
+/// First separator > key; the selected child contains the key (or its insertion point).
+@overflow(wrap)
+priv fn internal_pos(z: ZSet, id: u32, score: f64, member: [u8]) -> u64 {
+    let lo: u64 = 0
+    let raw: u64 = z.nodes[id].n.to_u64()
+    let hi: u64 = if raw > CAP { CAP } else { raw }
+    let sc: [f64] = z.nodes[id].scores
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let s: f64 = sc[mid]
+        if s < score {
+            lo = mid + 1
+        } else if s > score {
+            hi = mid
+        } else {
+            if lex_cmp(member_of(z, id, mid), member) is .Greater { hi = mid } else { lo = mid + 1 }
+        }
+    }
+    lo
+}
+
+@overflow(wrap)
+priv fn internal_pos_lower_score(z: ZSet, id: u32, score: f64) -> u64 {
+    let lo: u64 = 0
+    let raw: u64 = z.nodes[id].n.to_u64()
+    let hi: u64 = if raw > CAP { CAP } else { raw }
+    let sc: [f64] = z.nodes[id].scores
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sc[mid] >= score { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+@overflow(wrap)
+priv fn internal_pos_upper_score(z: ZSet, id: u32, score: f64) -> u64 {
+    let lo: u64 = 0
+    let raw: u64 = z.nodes[id].n.to_u64()
+    let hi: u64 = if raw > CAP { CAP } else { raw }
+    let sc: [f64] = z.nodes[id].scores
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sc[mid] > score { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+@overflow(wrap)
+priv fn node_insert_key(mut z: ZSet, id: u32, pos: u64, score: f64, member: [u8]) {
+    let n: u64 = z.nodes[id].n.to_u64()
+    let dlen: u64 = z.nodes[id].data_len.to_u64()
+    let bytepos: u64 = if pos < n { z.nodes[id].offs[pos].to_u64() } else { dlen }
+    let mlen: u64 = member.len()
+    if pos == n {
+        z.nodes[id].scores[pos] = score
+        z.nodes[id].offs[pos] = dlen.to_u32()
+        if mlen > 0 { z.nodes[id].data.push_bytes(member) }
+        z.nodes[id].n = (n + 1).to_u16()
+        z.nodes[id].data_len = (dlen + mlen).to_u32()
+        return
+    }
+    std.slice.copy_within(mut z.nodes[id].scores, pos + 1, pos, n - pos)
+    std.slice.copy_within(mut z.nodes[id].offs, pos + 1, pos, n - pos)
+    let k: u64 = pos
+    while k < n {
+        z.nodes[id].offs[k + 1] += mlen.to_u32()
+        k += 1
+    }
+    z.nodes[id].scores[pos] = score
+    z.nodes[id].offs[pos] = bytepos.to_u32()
+    if mlen > 0 {
+        z.nodes[id].data.resize_u8(dlen + mlen, 0)
+        if bytepos < dlen {
+            z.nodes[id].data.copy_within(bytepos + mlen, bytepos, dlen - bytepos)
+        }
+        let dst: [u8] = z.nodes[id].data.slice_mut(bytepos, bytepos + mlen)
+        let _ = dst.copy_bytes(member)
+    }
+    z.nodes[id].n = (n + 1).to_u16()
+    z.nodes[id].data_len = (dlen + mlen).to_u32()
+}
+
+@overflow(wrap)
+priv fn node_remove_key(mut z: ZSet, id: u32, pos: u64) {
+    let n: u64 = z.nodes[id].n.to_u64()
+    let dlen: u64 = z.nodes[id].data_len.to_u64()
+    let start: u64 = z.nodes[id].offs[pos].to_u64()
+    let end: u64 = if pos + 1 < n {
+        z.nodes[id].offs[pos + 1].to_u64()
+    } else {
+        dlen
+    }
+    let mlen: u64 = end - start
+    if pos + 1 < n {
+        std.slice.copy_within(mut z.nodes[id].scores, pos, pos + 1, n - pos - 1)
+        std.slice.copy_within(mut z.nodes[id].offs, pos, pos + 1, n - pos - 1)
+        let k: u64 = pos
+        while k + 1 < n {
+            z.nodes[id].offs[k] -= mlen.to_u32()
+            k += 1
+        }
+    }
+    if end < dlen {
+        z.nodes[id].data.copy_within(start, end, dlen - end)
+    }
+    z.nodes[id].data.truncate(dlen - mlen)
+    z.nodes[id].n = (n - 1).to_u16()
+    z.nodes[id].data_len = (dlen - mlen).to_u32()
+}
+
+priv fn node_set_key(mut z: ZSet, id: u32, idx: u64, score: f64, member: [u8]) {
+    node_remove_key(mut z, id, idx)
+    node_insert_key(mut z, id, idx, score, member)
+}
+
+priv fn node_set_score(mut z: ZSet, id: u32, idx: u64, score: f64) {
+    z.nodes[id].scores[idx] = score
+}
+
+@overflow(wrap)
+priv fn leaf_find(z: ZSet, id: u32, score: f64, member: [u8]) -> (u64, bool) {
+    let lo: u64 = 0
+    let raw: u64 = z.nodes[id].n.to_u64()
+    let hi: u64 = if raw > CAP { CAP } else { raw }
+    let sc: [f64] = z.nodes[id].scores
+    let l: u64 = lo
+    let h: u64 = hi
+    while l < h {
+        let mid: u64 = l + (h - l) / 2
+        let s: f64 = sc[mid]
+        if s < score {
+            l = mid + 1
+        } else if s > score {
+            h = mid
+        } else {
+            let o = lex_cmp(member_of(z, id, mid), member)
+            if o is .Equal { return (mid, true) }
+            if o is .Less { l = mid + 1 } else { h = mid }
+        }
+    }
+    (l, false)
+}
+
+@overflow(wrap)
+priv fn node_leaf_lower(z: ZSet, id: u32, score: f64, member: [u8]) -> u64 {
+    let lo: u64 = 0
+    let raw: u64 = z.nodes[id].n.to_u64()
+    let hi: u64 = if raw > CAP { CAP } else { raw }
+    let sc: [f64] = z.nodes[id].scores
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let s: f64 = sc[mid]
+        if s < score {
+            lo = mid + 1
+        } else if s > score {
+            hi = mid
+        } else {
+            if lex_cmp(member_of(z, id, mid), member) is .Less { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    lo
+}
+
+@overflow(wrap)
+priv fn node_leaf_lower_score(z: ZSet, id: u32, score: f64) -> u64 {
+    let lo: u64 = 0
+    let raw: u64 = z.nodes[id].n.to_u64()
+    let hi: u64 = if raw > CAP { CAP } else { raw }
+    let sc: [f64] = z.nodes[id].scores
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sc[mid] < score { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@overflow(wrap)
+priv fn node_leaf_upper_score(z: ZSet, id: u32, score: f64) -> u64 {
+    let lo: u64 = 0
+    let raw: u64 = z.nodes[id].n.to_u64()
+    let hi: u64 = if raw > CAP { CAP } else { raw }
+    let sc: [f64] = z.nodes[id].scores
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sc[mid] > score { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+// ---------------------------------------------------------------------------------------------
+// Splitting and tree insertion
+
+/// Splits a full leaf in two, keeping the left half in `id`. Stores the promoted separator key
+/// (the right half's first key) in `key_buf`; returns `(right_id, promoted_score)`.
+@overflow(wrap)
+priv fn split_leaf(mut z: ZSet, id: u32, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) -> (u32, f64) {
+    let mid: u64 = HALF
+    let old_n: u64 = CAP
+    let dlen: u64 = z.nodes[id].data_len.to_u64()
+    let base: u64 = z.nodes[id].offs[mid].to_u64()
+    let prom_score: f64 = z.nodes[id].scores[mid]
+    let first_end: u64 = z.nodes[id].offs[mid + 1].to_u64()
+    key_buf.clear()
+    key_buf.push_bytes(z.nodes[id].data.view_of()[base..first_end])
+    data_buf.clear()
+    data_buf.push_bytes(z.nodes[id].data.view_of()[base..dlen])
+
+    let right: u32 = alloc_node(mut z, true)
+    let rn: u64 = old_n - mid
+    let j: u64 = 0
+    while j < rn {
+        z.nodes[right].scores[j] = z.nodes[id].scores[mid + j]
+        z.nodes[right].offs[j] = z.nodes[id].offs[mid + j] - base.to_u32()
+        j += 1
+    }
+    z.nodes[right].data.clear()
+    z.nodes[right].data.push_bytes(data_buf.view_of())
+    z.nodes[right].n = rn.to_u16()
+    z.nodes[right].data_len = data_buf.len().to_u32()
+    z.nodes[right].count = rn.to_u32()
+    z.nodes[right].parent = z.nodes[id].parent
+
+    // Trim the left half and give back the capacity it no longer needs.
+    z.nodes[id].n = mid.to_u16()
+    let left_data: Vec<u8> = Vec.with_capacity(base)
+    left_data.push_bytes(z.nodes[id].data.view_of()[0..base])
+    z.nodes[id].data = move left_data
+    z.nodes[id].data_len = base.to_u32()
+
+    // Leaf list links.
+    let old_next: u32 = z.nodes[id].next
+    z.nodes[right].prev = id
+    z.nodes[right].next = old_next
+    z.nodes[id].next = right
+    if old_next != NO_NODE {
+        z.nodes[old_next].prev = right
+    }
+    if z.nodes[id].leaf {
+        z.nodes[id].count = mid.to_u32()
+    }
+    (right, prom_score)
+}
+
+/// Splits a full internal node (CAP children, CAP-1 keys) in two, keeping the left half in `id`.
+/// The middle separator key is promoted to the parent through `key_buf`.
+@overflow(wrap)
+priv fn split_internal(mut z: ZSet, id: u32, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) -> (u32, f64) {
+    let m: u64 = HALF // left children
+    let total_children: u64 = CAP
+    let old_keys: u64 = CAP - 1
+    let prom_idx: u64 = m - 1
+    let prom_score: f64 = z.nodes[id].scores[prom_idx]
+    let prom_start: u64 = z.nodes[id].offs[prom_idx].to_u64()
+    let prom_end: u64 = z.nodes[id].offs[m].to_u64()
+    let dlen: u64 = z.nodes[id].data_len.to_u64()
+    let base: u64 = prom_end
+    key_buf.clear()
+    key_buf.push_bytes(z.nodes[id].data.view_of()[prom_start..prom_end])
+    data_buf.clear()
+    data_buf.push_bytes(z.nodes[id].data.view_of()[base..dlen])
+
+    let right: u32 = alloc_node(mut z, false)
+    let rkeys: u64 = old_keys - m
+    let j: u64 = 0
+    while j < rkeys {
+        z.nodes[right].scores[j] = z.nodes[id].scores[m + j]
+        z.nodes[right].offs[j] = z.nodes[id].offs[m + j] - base.to_u32()
+        j += 1
+    }
+    z.nodes[right].data.clear()
+    z.nodes[right].data.push_bytes(data_buf.view_of())
+    z.nodes[right].n = rkeys.to_u16()
+    z.nodes[right].data_len = data_buf.len().to_u32()
+    z.nodes[right].parent = z.nodes[id].parent
+
+    let rchildren: u64 = total_children - m
+    let sum_left: u64 = 0
+    let sum_right: u64 = 0
+    j = 0
+    while j < m {
+        let c: Child = z.nodes[id].children[j]
+        sum_left += c.count.to_u64()
+        j += 1
+    }
+    j = 0
+    while j < rchildren {
+        let c: Child = z.nodes[id].children[m + j]
+        let nb: u32 = c.before - sum_left.to_u32()
+        let nc = Child { id: c.id, count: c.count, before: nb }
+        z.nodes[c.id].parent = right
+        z.nodes[right].children.push(nc)
+        sum_right += c.count.to_u64()
+        j += 1
+    }
+    z.nodes[id].children.truncate(m)
+    z.nodes[id].n = (m - 1).to_u16()
+    z.nodes[id].data.truncate(prom_start)
+    z.nodes[id].data_len = prom_start.to_u32()
+    z.nodes[id].count = sum_left.to_u32()
+    z.nodes[right].count = sum_right.to_u32()
+    (right, prom_score)
+}
+
+priv fn split_root(mut z: ZSet, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) {
+    let old: u32 = z.root
+    let old_leaf: bool = z.nodes[old].leaf
+    let (right, prom_score) = if old_leaf {
+        split_leaf(mut z, old, mut key_buf, mut data_buf)
+    } else {
+        split_internal(mut z, old, mut key_buf, mut data_buf)
+    }
+    let left_count: u32 = z.nodes[old].count
+    let right_count: u32 = z.nodes[right].count
+    let nr: u32 = alloc_node(mut z, false)
+    node_insert_key(mut z, nr, 0, prom_score, key_buf.view_of())
+    z.nodes[nr].children.push(Child { id: old, count: left_count, before: 0u32 })
+    z.nodes[nr].children.push(Child { id: right, count: right_count, before: left_count })
+    z.nodes[nr].count = left_count + right_count
+    z.nodes[nr].parent = NO_NODE
+    z.nodes[old].parent = nr
+    z.nodes[right].parent = nr
+    z.root = nr
+}
+
+@overflow(wrap)
+priv fn tree_insert(mut z: ZSet, score: f64, member: [u8]) {
+    if z.root == NO_NODE {
+        let id: u32 = alloc_node(mut z, true)
+        z.root = id
+        node_insert_key(mut z, id, 0, score, member)
+        z.nodes[id].count = 1
+        return
+    }
+    let key_buf: Vec<u8> = []
+    let data_buf: Vec<u8> = []
+    // Make the root non-full before descending.
+    let root_leaf: bool = z.nodes[z.root].leaf
+    let root_full: bool = if root_leaf {
+        z.nodes[z.root].n.to_u64() == CAP
+    } else {
+        z.nodes[z.root].children.len() == CAP
+    }
+    if root_full {
+        split_root(mut z, mut key_buf, mut data_buf)
+    }
+
+    let pnodes: [u32; 32] = [0u32; 32]
+    let pidx: [u16; 32] = [0u16; 32]
+    let depth: u64 = 0
+    let cur: u32 = z.root
+    while true {
+        pnodes[depth] = cur
+        depth += 1
+        if z.nodes[cur].leaf { break }
+        let p: u64 = internal_pos(z, cur, score, member)
+        let child_id: u32 = z.nodes[cur].children[p].id
+        let child_full: bool = if z.nodes[child_id].leaf {
+            z.nodes[child_id].n.to_u64() == CAP
+        } else {
+            z.nodes[child_id].children.len() == CAP
+        }
+        if child_full {
+            let (right, prom_score) = if z.nodes[child_id].leaf {
+                split_leaf(mut z, child_id, mut key_buf, mut data_buf)
+            } else {
+                split_internal(mut z, child_id, mut key_buf, mut data_buf)
+            }
+            let go_right: bool = !(key_cmp(score, member, prom_score, key_buf.view_of()) is .Less)
+            node_insert_key(mut z, cur, p, prom_score, key_buf.view_of())
+            let lc: u32 = z.nodes[child_id].count
+            let rc: u32 = z.nodes[right].count
+            z.nodes[right].parent = cur
+            let pbefore: u32 = z.nodes[cur].children[p].before
+            z.nodes[cur].children[p].count = lc
+            try { z.nodes[cur].children.insert_copy(p + 1, Child { id: right, count: rc, before: pbefore + lc })? } catch { std.NotFound { .. } => return }
+            if go_right { p += 1 }
+        }
+        pidx[depth - 1] = p.to_u16()
+        cur = z.nodes[cur].children[p].id
+    }
+
+    let leaf: u32 = cur
+    let pos: u64 = node_leaf_lower(z, leaf, score, member)
+    node_insert_key(mut z, leaf, pos, score, member)
+    z.nodes[leaf].count += 1
+    let lvl: u64 = depth - 1
+    while lvl > 0 {
+        lvl -= 1
+        let parent: u32 = pnodes[lvl]
+        let ci: u64 = pidx[lvl].to_u64()
+        let cn: u64 = z.nodes[parent].children.len()
+        let kids: [Child] = z.nodes[parent].children.slice_mut(0, cn)
+        kids[ci].count += 1
+        let k: u64 = ci + 1
+        while k < cn {
+            kids[k].before += 1
+            k += 1
+        }
+        z.nodes[parent].count += 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small <-> tree conversion
+
+priv fn promote_small(mut z: ZSet) {
+    let n: u64 = z.small_scores.len()
+    let tmp: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let s: f64 = z.small_scores[i]
+        tmp.clear()
+        tmp.push_bytes(z.small_members[i].view_of())
+        tree_insert(mut z, s, tmp.view_of())
+        i += 1
+    }
+    z.small_scores = []
+    z.small_members = []
+}
+
+priv fn demote_tree(mut z: ZSet) {
+    if z.root != NO_NODE {
+        let id: u32 = z.root
+        while !z.nodes[id].leaf {
+            id = z.nodes[id].children[0].id
+        }
+        let cur: u32 = id
+        while cur != NO_NODE {
+            let n: u64 = z.nodes[cur].n.to_u64()
+            let i: u64 = 0
+            while i < n {
+                let s: f64 = z.nodes[cur].scores[i]
+                let m = copy_bytes(member_of(z, cur, i))
+                z.small_scores.push(s)
+                z.small_members.push(move m)
+                i += 1
+            }
+            cur = z.nodes[cur].next
+        }
+    }
+    drop_tree(mut z)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public modification
+
+pub fn ZSet.insert(mut z: ZSet, score: f64, member: [u8]) {
+    if z.root == NO_NODE {
+        if z.small_scores.len() < SMALL_MAX {
+            let pos: u64 = small_lower(z, score, member)
+            small_insert_at(mut z, pos, score, member)
+            return
+        }
+        promote_small(mut z)
+    }
+    tree_insert(mut z, score, member)
+}
+
+pub fn ZSet.len(z: ZSet) -> u64 {
+    if z.root == NO_NODE { z.small_scores.len() } else { z.nodes[z.root].count.to_u64() }
+}
+
+pub fn ZSet.is_empty(z: ZSet) -> bool {
+    ZSet.len(z) == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lookup and bounds
+
+@overflow(wrap)
+pub fn ZSet.rank(z: ZSet, score: f64, member: [u8]) -> Option<u64> {
+    if z.root == NO_NODE {
+        let pos: u64 = small_lower(z, score, member)
+        if pos < z.small_scores.len() && small_cmp(z, pos, score, member) is .Equal {
+            return .Some(pos)
+        }
+        return .None
+    }
+    let acc: u64 = 0
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        let p: u64 = internal_pos(z, id, score, member)
+        let kids: [Child] = z.nodes[id].children.view_of()
+        acc += kids[p].before.to_u64()
+        id = kids[p].id
+    }
+    let (pos, found) = leaf_find(z, id, score, member)
+    if found {
+        .Some(acc + pos)
+    } else {
+        .None
+    }
+}
+
+@overflow(wrap)
+pub fn ZSet.at(z: ZSet, rank: u64) -> Option<(f64, [u8])> from { z } {
+    if z.root == NO_NODE {
+        if rank >= z.small_scores.len() { return .None }
+        return .Some((z.small_scores[rank], z.small_members[rank].view_of()))
+    }
+    if rank >= z.nodes[z.root].count.to_u64() { return .None }
+    let rem: u64 = rank
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        let kids: [Child] = z.nodes[id].children.view_of()
+        let cn: u64 = kids.len()
+        let lo: u64 = 0
+        let hi: u64 = cn
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2
+            let c: Child = kids[mid]
+            let end: u64 = c.before.to_u64() + c.count.to_u64()
+            if rem < end { hi = mid } else { lo = mid + 1 }
+        }
+        if lo >= cn { return .None }
+        let chosen: Child = kids[lo]
+        rem -= chosen.before.to_u64()
+        id = chosen.id
+    }
+    if rem >= z.nodes[id].n.to_u64() { return .None }
+    .Some((z.nodes[id].scores[rem], member_of(z, id, rem)))
+}
+
+@overflow(wrap)
+pub fn ZSet.score_at(z: ZSet, rank: u64) -> Option<f64> {
+    if z.root == NO_NODE {
+        if rank >= z.small_scores.len() { return .None }
+        return .Some(z.small_scores[rank])
+    }
+    if rank >= z.nodes[z.root].count.to_u64() { return .None }
+    let rem: u64 = rank
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        let kids: [Child] = z.nodes[id].children.view_of()
+        let cn: u64 = kids.len()
+        let lo: u64 = 0
+        let hi: u64 = cn
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2
+            let c: Child = kids[mid]
+            let end: u64 = c.before.to_u64() + c.count.to_u64()
+            if rem < end { hi = mid } else { lo = mid + 1 }
+        }
+        if lo >= cn { return .None }
+        let chosen: Child = kids[lo]
+        rem -= chosen.before.to_u64()
+        id = chosen.id
+    }
+    if rem >= z.nodes[id].n.to_u64() { return .None }
+    .Some(z.nodes[id].scores[rem])
+}
+
+@overflow(wrap)
+pub fn ZSet.lower_bound_key(z: ZSet, score: f64, member: [u8]) -> u64 {
+    if z.root == NO_NODE { return small_lower(z, score, member) }
+    if z.root == NO_NODE { return 0 }
+    let acc: u64 = 0
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        let p: u64 = internal_pos(z, id, score, member)
+        let kids: [Child] = z.nodes[id].children.view_of()
+        acc += kids[p].before.to_u64()
+        id = kids[p].id
+    }
+    acc + node_leaf_lower(z, id, score, member)
+}
+
+@overflow(wrap)
+pub fn ZSet.upper_bound_key(z: ZSet, score: f64, member: [u8]) -> u64 {
+    if z.root == NO_NODE {
+        let pos: u64 = small_lower(z, score, member)
+        if pos < z.small_scores.len() && small_cmp(z, pos, score, member) is .Equal {
+            return pos + 1
+        }
+        return pos
+    }
+    // First key strictly greater than (score, member): lower bound of (score, member) plus one
+    // when that key exists, which is just the position after equal keys.
+    let r: u64 = ZSet.lower_bound_key(z, score, member)
+    if r < ZSet.len(z) {
+        if z.at(r) is .Some(v) {
+            if key_cmp(v.0, v.1, score, member) is .Equal { return r + 1 }
+        }
+    }
+    r
+}
+
+@overflow(wrap)
+pub fn ZSet.lower_bound_score(z: ZSet, score: f64) -> u64 {
+    if z.root == NO_NODE { return small_lower_score(z, score) }
+    let acc: u64 = 0
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        let p: u64 = internal_pos_lower_score(z, id, score)
+        let kids: [Child] = z.nodes[id].children.view_of()
+        acc += kids[p].before.to_u64()
+        id = kids[p].id
+    }
+    acc + node_leaf_lower_score(z, id, score)
+}
+
+@overflow(wrap)
+pub fn ZSet.upper_bound_score(z: ZSet, score: f64) -> u64 {
+    if z.root == NO_NODE { return small_upper_score(z, score) }
+    let acc: u64 = 0
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        let p: u64 = internal_pos_upper_score(z, id, score)
+        let kids: [Child] = z.nodes[id].children.view_of()
+        acc += kids[p].before.to_u64()
+        id = kids[p].id
+    }
+    acc + node_leaf_upper_score(z, id, score)
+}
+
+pub fn ZSet.lower_bound_member(z: ZSet, member: [u8]) -> u64 {
+    let n: u64 = ZSet.len(z)
+    if n == 0 { return 0 }
+    let s: f64 = ZSet.score_at(z, 0) ?? 0.0
+    lower_bound_key(z, s, member)
+}
+
+pub fn ZSet.upper_bound_member(z: ZSet, member: [u8]) -> u64 {
+    let n: u64 = ZSet.len(z)
+    if n == 0 { return 0 }
+    let s: f64 = ZSet.score_at(z, 0) ?? 0.0
+    upper_bound_key(z, s, member)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cursor
+
+pub fn ZSet.cursor_at(z: ZSet, rank: u64) -> Option<Cursor> {
+    if rank >= ZSet.len(z) { return .None }
+    if z.root == NO_NODE {
+        return .Some(Cursor { node: 0, idx: rank.to_u32(), small: true, valid: true })
+    }
+    let rem: u64 = rank
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        let kids: [Child] = z.nodes[id].children.view_of()
+        let cn: u64 = kids.len()
+        let lo: u64 = 0
+        let hi: u64 = cn
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2
+            let c: Child = kids[mid]
+            let end: u64 = c.before.to_u64() + c.count.to_u64()
+            if rem < end { hi = mid } else { lo = mid + 1 }
+        }
+        if lo >= cn { return .None }
+        let chosen: Child = kids[lo]
+        rem -= chosen.before.to_u64()
+        id = chosen.id
+    }
+    if rem >= z.nodes[id].n.to_u64() { return .None }
+    .Some(Cursor { node: id, idx: rem.to_u32(), small: false, valid: true })
+}
+
+pub fn Cursor.value(c: Cursor, z: ZSet) -> Option<(f64, [u8])> from { z } {
+    if !c.valid { return .None }
+    if c.small {
+        let i: u64 = c.idx.to_u64()
+        if i >= z.small_scores.len() { return .None }
+        return .Some((z.small_scores[i], z.small_members[i].view_of()))
+    }
+    let i: u64 = c.idx.to_u64()
+    if i >= z.nodes[c.node].n.to_u64() { return .None }
+    .Some((z.nodes[c.node].scores[i], member_of(z, c.node, i)))
+}
+
+pub fn Cursor.next(mut c: Cursor, z: ZSet) -> Option<(f64, [u8])> from { z } {
+    if !c.valid { return .None }
+    if c.small {
+        let i: u64 = c.idx.to_u64()
+        if i >= z.small_scores.len() { c.valid = false; return .None }
+        let sc: f64 = z.small_scores[i]
+        let m = z.small_members[i].view_of()
+        if i + 1 < z.small_scores.len() { c.idx = (i + 1).to_u32() } else { c.valid = false }
+        return .Some((sc, m))
+    }
+    let id: u32 = c.node
+    let i: u64 = c.idx.to_u64()
+    if i >= z.nodes[id].n.to_u64() { c.valid = false; return .None }
+    let sc: f64 = z.nodes[id].scores[i]
+    let m = member_of(z, id, i)
+    if i + 1 < z.nodes[id].n.to_u64() {
+        c.idx = (i + 1).to_u32()
+    } else {
+        let nx: u32 = z.nodes[id].next
+        if nx == NO_NODE { c.valid = false } else { c.node = nx; c.idx = 0 }
+    }
+    .Some((sc, m))
+}
+
+pub fn Cursor.prev(mut c: Cursor, z: ZSet) -> Option<(f64, [u8])> from { z } {
+    if !c.valid { return .None }
+    if c.small {
+        let i: u64 = c.idx.to_u64()
+        if i >= z.small_scores.len() { c.valid = false; return .None }
+        let sc: f64 = z.small_scores[i]
+        let m = z.small_members[i].view_of()
+        if i > 0 { c.idx = (i - 1).to_u32() } else { c.valid = false }
+        return .Some((sc, m))
+    }
+    let id: u32 = c.node
+    let i: u64 = c.idx.to_u64()
+    if i >= z.nodes[id].n.to_u64() { c.valid = false; return .None }
+    let sc: f64 = z.nodes[id].scores[i]
+    let m = member_of(z, id, i)
+    if i > 0 {
+        c.idx = (i - 1).to_u32()
+    } else {
+        let pv: u32 = z.nodes[id].prev
+        if pv == NO_NODE {
+            c.valid = false
+        } else {
+            let pn: u64 = z.nodes[pv].n.to_u64()
+            if pn == 0 {
+                c.valid = false
+            } else {
+                c.node = pv
+                c.idx = (pn - 1).to_u32()
+            }
+        }
+    }
+    .Some((sc, m))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Update
+
+@overflow(wrap)
+pub fn ZSet.update(mut z: ZSet, old: f64, new: f64, member: [u8]) -> bool {
+    if z.root == NO_NODE {
+        let pos: u64 = small_lower(z, old, member)
+        if pos >= z.small_scores.len() || !(small_cmp(z, pos, old, member) is .Equal) {
+            return false
+        }
+        let left_ok: bool = if pos == 0 {
+            true
+        } else {
+            small_cmp(z, pos - 1, new, member) is .Less
+        }
+        let right_ok: bool = if pos + 1 >= z.small_scores.len() {
+            true
+        } else {
+            small_cmp(z, pos + 1, new, member) is .Greater
+        }
+        if left_ok && right_ok {
+            z.small_scores[pos] = new
+            return true
+        }
+        let _ = small_remove_at(mut z, pos)
+        let np: u64 = small_lower(z, new, member)
+        small_insert_at(mut z, np, new, member)
+        return true
+    }
+    let pnodes: [u32; 32] = [0u32; 32]
+    let pidx: [u16; 32] = [0u16; 32]
+    let (depth, pos, found) = find_exact_path(z, old, member, mut pnodes, mut pidx)
+    if !found { return false }
+    let leaf: u32 = pnodes[depth - 1]
+    let left_ok: bool = if pos > 0 {
+        node_cmp(z, leaf, pos - 1, new, member) is .Less
+    } else {
+        let pv: u32 = z.nodes[leaf].prev
+        if pv == NO_NODE {
+            true
+        } else {
+            let pn: u64 = z.nodes[pv].n.to_u64()
+            node_cmp(z, pv, pn - 1, new, member) is .Less
+        }
+    }
+    let right_ok: bool = if pos + 1 < z.nodes[leaf].n.to_u64() {
+        node_cmp(z, leaf, pos + 1, new, member) is .Greater
+    } else {
+        let nx: u32 = z.nodes[leaf].next
+        if nx == NO_NODE {
+            true
+        } else {
+            node_cmp(z, nx, 0, new, member) is .Greater
+        }
+    }
+    if left_ok && right_ok {
+        node_set_score(mut z, leaf, pos, new)
+        if pos == 0 && !(score_cmp(old, new) is .Equal) {
+            let lvl: u64 = depth - 1
+            while lvl > 0 {
+                let ci: u64 = pidx[lvl - 1].to_u64()
+                if ci > 0 {
+                    node_set_score(mut z, pnodes[lvl - 1], ci - 1, new)
+                    break
+                }
+                lvl -= 1
+            }
+        }
+        return true
+    }
+    let _ = ZSet.remove(mut z, old, member)
+    ZSet.insert(mut z, new, member)
+    true
+}
+
+@overflow(wrap)
+priv fn find_exact_path(z: ZSet, score: f64, member: [u8], mut pnodes: [u32; 32], mut pidx: [u16; 32]) -> (u64, u64, bool) {
+    let depth: u64 = 0
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        let p: u64 = internal_pos(z, id, score, member)
+        pnodes[depth] = id
+        pidx[depth] = p.to_u16()
+        depth += 1
+        id = z.nodes[id].children[p].id
+    }
+    pnodes[depth] = id
+    depth += 1
+    let (pos, found) = leaf_find(z, id, score, member)
+    (depth, pos, found)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Removal: top-down B+ tree deletion with proactive borrow/merge
+
+priv fn is_min_node(z: ZSet, id: u32) -> bool {
+    if z.nodes[id].leaf {
+        z.nodes[id].n.to_u64() == HALF
+    } else {
+        z.nodes[id].children.len() == HALF
+    }
+}
+
+priv fn borrow_leaf_left(mut z: ZSet, parent: u32, ci: u64, mut key_buf: Vec<u8>) {
+    let child: u32 = z.nodes[parent].children[ci].id
+    let left: u32 = z.nodes[parent].children[ci - 1].id
+    let ln: u64 = z.nodes[left].n.to_u64()
+    let lscore: f64 = z.nodes[left].scores[ln - 1]
+    key_buf.clear()
+    key_buf.push_bytes(member_of(z, left, ln - 1))
+    node_remove_key(mut z, left, ln - 1)
+    z.nodes[left].count -= 1
+    node_insert_key(mut z, child, 0, lscore, key_buf.view_of())
+    z.nodes[child].count += 1
+    node_set_key(mut z, parent, ci - 1, lscore, key_buf.view_of())
+    let lc: u32 = z.nodes[left].count
+    let cc: u32 = z.nodes[child].count
+    z.nodes[parent].children[ci - 1].count = lc
+    z.nodes[parent].children[ci].count = cc
+    z.nodes[parent].children[ci].before = z.nodes[parent].children[ci - 1].before + lc
+}
+
+priv fn borrow_leaf_right(mut z: ZSet, parent: u32, ci: u64, mut key_buf: Vec<u8>) {
+    let child: u32 = z.nodes[parent].children[ci].id
+    let right: u32 = z.nodes[parent].children[ci + 1].id
+    let rscore: f64 = z.nodes[right].scores[0]
+    key_buf.clear()
+    key_buf.push_bytes(member_of(z, right, 0))
+    node_remove_key(mut z, right, 0)
+    z.nodes[right].count -= 1
+    let cn: u64 = z.nodes[child].n.to_u64()
+    node_insert_key(mut z, child, cn, rscore, key_buf.view_of())
+    z.nodes[child].count += 1
+    let new_s: f64 = z.nodes[right].scores[0]
+    key_buf.clear()
+    key_buf.push_bytes(member_of(z, right, 0))
+    node_set_key(mut z, parent, ci, new_s, key_buf.view_of())
+    let cc: u32 = z.nodes[child].count
+    let rc: u32 = z.nodes[right].count
+    z.nodes[parent].children[ci].count = cc
+    z.nodes[parent].children[ci + 1].count = rc
+    z.nodes[parent].children[ci + 1].before = z.nodes[parent].children[ci].before + cc
+}
+
+priv fn merge_leaves(mut z: ZSet, parent: u32, left_index: u64, mut data_buf: Vec<u8>) {
+    let left: u32 = z.nodes[parent].children[left_index].id
+    let right: u32 = z.nodes[parent].children[left_index + 1].id
+    let ln: u64 = z.nodes[left].n.to_u64()
+    let rn: u64 = z.nodes[right].n.to_u64()
+    let base: u64 = z.nodes[left].data_len.to_u64()
+    let rdl: u64 = z.nodes[right].data_len.to_u64()
+    data_buf.clear()
+    data_buf.push_bytes(z.nodes[right].data.view_of()[0..rdl])
+    let j: u64 = 0
+    while j < rn {
+        z.nodes[left].scores[ln + j] = z.nodes[right].scores[j]
+        z.nodes[left].offs[ln + j] = z.nodes[right].offs[j] + base.to_u32()
+        j += 1
+    }
+    z.nodes[left].data.push_bytes(data_buf.view_of())
+    z.nodes[left].n = (ln + rn).to_u16()
+    z.nodes[left].data_len = (base + rdl).to_u32()
+    let rc: u32 = z.nodes[right].count
+    z.nodes[left].count += rc
+    let nx: u32 = z.nodes[right].next
+    z.nodes[left].next = nx
+    if nx != NO_NODE { z.nodes[nx].prev = left }
+    node_remove_key(mut z, parent, left_index)
+    try { let _ = z.nodes[parent].children.remove_copy(left_index + 1)? } catch { std.NotFound { .. } => return }
+    let lc: u32 = z.nodes[left].count
+    z.nodes[parent].children[left_index].count = lc
+    free_node(mut z, right)
+}
+
+priv fn borrow_internal_left(mut z: ZSet, parent: u32, ci: u64, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) {
+    let child: u32 = z.nodes[parent].children[ci].id
+    let left: u32 = z.nodes[parent].children[ci - 1].id
+    let sep_i: u64 = ci - 1
+    let sep_score: f64 = z.nodes[parent].scores[sep_i]
+    key_buf.clear()
+    key_buf.push_bytes(member_of(z, parent, sep_i))
+    let lk: u64 = z.nodes[left].n.to_u64()
+    let lscore: f64 = z.nodes[left].scores[lk - 1]
+    data_buf.clear()
+    data_buf.push_bytes(member_of(z, left, lk - 1))
+    let lc_len: u64 = z.nodes[left].children.len()
+    let moved_old: Child = z.nodes[left].children[lc_len - 1]
+    let moved_m = moved_old.count
+    try { let _ = z.nodes[left].children.remove_copy(lc_len - 1)? } catch { std.NotFound { .. } => return }
+    z.nodes[moved_old.id].parent = child
+    node_remove_key(mut z, left, lk - 1)
+    z.nodes[left].count -= moved_m
+    node_insert_key(mut z, child, 0, sep_score, key_buf.view_of())
+    let ccn0: u64 = z.nodes[child].children.len()
+    let ci0: u64 = 0
+    while ci0 < ccn0 {
+        z.nodes[child].children[ci0].before += moved_m
+        ci0 += 1
+    }
+    let moved = Child { id: moved_old.id, count: moved_m, before: 0u32 }
+    try { z.nodes[child].children.insert_copy(0, moved)? } catch { std.NotFound { .. } => return }
+    z.nodes[child].count += moved_m
+    node_set_key(mut z, parent, sep_i, lscore, data_buf.view_of())
+    let lc: u32 = z.nodes[left].count
+    let cc: u32 = z.nodes[child].count
+    z.nodes[parent].children[ci - 1].count = lc
+    z.nodes[parent].children[ci].count = cc
+    z.nodes[parent].children[ci].before = z.nodes[parent].children[ci - 1].before + lc
+}
+
+priv fn borrow_internal_right(mut z: ZSet, parent: u32, ci: u64, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) {
+    let child: u32 = z.nodes[parent].children[ci].id
+    let right: u32 = z.nodes[parent].children[ci + 1].id
+    let sep_i: u64 = ci
+    let sep_score: f64 = z.nodes[parent].scores[sep_i]
+    key_buf.clear()
+    key_buf.push_bytes(member_of(z, parent, sep_i))
+    let rscore: f64 = z.nodes[right].scores[0]
+    data_buf.clear()
+    data_buf.push_bytes(member_of(z, right, 0))
+    let moved_old: Child = z.nodes[right].children[0]
+    let moved_m = moved_old.count
+    let child_count_before: u32 = z.nodes[child].count
+    try { let _ = z.nodes[right].children.remove_copy(0)? } catch { std.NotFound { .. } => return }
+    z.nodes[moved_old.id].parent = child
+    node_remove_key(mut z, right, 0)
+    z.nodes[right].count -= moved_m
+    let rcn: u64 = z.nodes[right].children.len()
+    let rj: u64 = 0
+    while rj < rcn {
+        z.nodes[right].children[rj].before -= moved_m
+        rj += 1
+    }
+    let cn: u64 = z.nodes[child].n.to_u64()
+    node_insert_key(mut z, child, cn, sep_score, key_buf.view_of())
+    let moved = Child { id: moved_old.id, count: moved_m, before: child_count_before }
+    z.nodes[child].children.push(moved)
+    z.nodes[child].count += moved_m
+    node_set_key(mut z, parent, sep_i, rscore, data_buf.view_of())
+    let cc: u32 = z.nodes[child].count
+    let rc: u32 = z.nodes[right].count
+    z.nodes[parent].children[ci].count = cc
+    z.nodes[parent].children[ci + 1].count = rc
+    z.nodes[parent].children[ci + 1].before = z.nodes[parent].children[ci].before + cc
+}
+
+priv fn merge_internal(mut z: ZSet, parent: u32, left_index: u64, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) {
+    let left: u32 = z.nodes[parent].children[left_index].id
+    let right: u32 = z.nodes[parent].children[left_index + 1].id
+    let sep_score: f64 = z.nodes[parent].scores[left_index]
+    key_buf.clear()
+    key_buf.push_bytes(member_of(z, parent, left_index))
+    let lnk: u64 = z.nodes[left].n.to_u64()
+    let rnk: u64 = z.nodes[right].n.to_u64()
+    let base: u64 = z.nodes[left].data_len.to_u64()
+    let rdl: u64 = z.nodes[right].data_len.to_u64()
+    let sep_len: u64 = key_buf.len()
+    data_buf.clear()
+    data_buf.push_bytes(key_buf.view_of())
+    data_buf.push_bytes(z.nodes[right].data.view_of()[0..rdl])
+    z.nodes[left].scores[lnk] = sep_score
+    z.nodes[left].offs[lnk] = base.to_u32()
+    let shift: u64 = base + sep_len
+    let j: u64 = 0
+    while j < rnk {
+        z.nodes[left].scores[lnk + 1 + j] = z.nodes[right].scores[j]
+        z.nodes[left].offs[lnk + 1 + j] = z.nodes[right].offs[j] + shift.to_u32()
+        j += 1
+    }
+    let rcn: u64 = z.nodes[right].children.len()
+    let left_old_count: u32 = z.nodes[left].count
+    j = 0
+    while j < rcn {
+        let c: Child = z.nodes[right].children[j]
+        let nc = Child { id: c.id, count: c.count, before: c.before + left_old_count }
+        z.nodes[c.id].parent = left
+        z.nodes[left].children.push(nc)
+        j += 1
+    }
+    z.nodes[left].data.push_bytes(data_buf.view_of())
+    z.nodes[left].n = (lnk + 1 + rnk).to_u16()
+    z.nodes[left].data_len = (base + sep_len + rdl).to_u32()
+    z.nodes[left].count += z.nodes[right].count
+    node_remove_key(mut z, parent, left_index)
+    try { let _ = z.nodes[parent].children.remove_copy(left_index + 1)? } catch { std.NotFound { .. } => return }
+    let lc: u32 = z.nodes[left].count
+    z.nodes[parent].children[left_index].count = lc
+    free_node(mut z, right)
+}
+
+priv fn borrow_left(mut z: ZSet, parent: u32, ci: u64, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) {
+    let child: u32 = z.nodes[parent].children[ci].id
+    if z.nodes[child].leaf {
+        borrow_leaf_left(mut z, parent, ci, mut key_buf)
+    } else {
+        borrow_internal_left(mut z, parent, ci, mut key_buf, mut data_buf)
+    }
+}
+
+priv fn borrow_right(mut z: ZSet, parent: u32, ci: u64, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) {
+    let child: u32 = z.nodes[parent].children[ci].id
+    if z.nodes[child].leaf {
+        borrow_leaf_right(mut z, parent, ci, mut key_buf)
+    } else {
+        borrow_internal_right(mut z, parent, ci, mut key_buf, mut data_buf)
+    }
+}
+
+priv fn merge_at(mut z: ZSet, parent: u32, left_index: u64, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) {
+    let left: u32 = z.nodes[parent].children[left_index].id
+    if z.nodes[left].leaf {
+        merge_leaves(mut z, parent, left_index, mut data_buf)
+    } else {
+        merge_internal(mut z, parent, left_index, mut key_buf, mut data_buf)
+    }
+}
+
+@overflow(wrap)
+priv fn tree_delete(mut z: ZSet, score: f64, member: [u8]) -> bool {
+    if z.root == NO_NODE { return false }
+    if z.nodes[z.root].leaf {
+        let leaf: u32 = z.root
+        let (pos, found) = leaf_find(z, leaf, score, member)
+        if !found {
+            return false
+        }
+        node_remove_key(mut z, leaf, pos)
+        z.nodes[leaf].count -= 1
+        if z.nodes[leaf].n.to_u64() == 0 {
+            drop_tree(mut z)
+        }
+        return true
+    }
+
+    let pnodes: [u32; 32] = [0u32; 32]
+    let pidx: [u16; 32] = [0u16; 32]
+    let depth: u64 = 0
+    let cur: u32 = z.root
+    let key_buf: Vec<u8> = []
+    let data_buf: Vec<u8> = []
+    while true {
+        if z.nodes[cur].leaf { break }
+        let p: u64 = internal_pos(z, cur, score, member)
+        let child_id: u32 = z.nodes[cur].children[p].id
+        if is_min_node(z, child_id) {
+            let chosen: u64 = p
+            let collapsed: bool = false
+            if p > 0 {
+                let left_id: u32 = z.nodes[cur].children[p - 1].id
+                if !is_min_node(z, left_id) {
+                    borrow_left(mut z, cur, p, mut key_buf, mut data_buf)
+                    chosen = p
+                } else {
+                    merge_at(mut z, cur, p - 1, mut key_buf, mut data_buf)
+                    chosen = p - 1
+                    if cur == z.root && z.nodes[cur].children.len() == 1 {
+                        let nr: u32 = z.nodes[cur].children[0].id
+                        free_node(mut z, cur)
+                        z.nodes[nr].parent = NO_NODE
+                        z.root = nr
+                        collapsed = true
+                    }
+                }
+            } else {
+                let right_id: u32 = z.nodes[cur].children[1].id
+                if !is_min_node(z, right_id) {
+                    borrow_right(mut z, cur, 0, mut key_buf, mut data_buf)
+                    chosen = 0
+                } else {
+                    merge_at(mut z, cur, 0, mut key_buf, mut data_buf)
+                    chosen = 0
+                    if cur == z.root && z.nodes[cur].children.len() == 1 {
+                        let nr: u32 = z.nodes[cur].children[0].id
+                        free_node(mut z, cur)
+                        z.nodes[nr].parent = NO_NODE
+                        z.root = nr
+                        collapsed = true
+                    }
+                }
+            }
+            if collapsed {
+                cur = z.root
+                depth = 0
+                continue
+            }
+            p = chosen
+        }
+        pnodes[depth] = cur
+        pidx[depth] = p.to_u16()
+        depth += 1
+        cur = z.nodes[cur].children[p].id
+    }
+
+    let leaf: u32 = cur
+    let (pos, found) = leaf_find(z, leaf, score, member)
+    if !found {
+        return false
+    }
+    node_remove_key(mut z, leaf, pos)
+    z.nodes[leaf].count -= 1
+    let leaf_n: u64 = z.nodes[leaf].n.to_u64()
+    if leaf_n == 0 {
+        if leaf == z.root { drop_tree(mut z) }
+        return true
+    }
+    let l: u64 = depth
+    while l > 0 {
+        l -= 1
+        let parent: u32 = pnodes[l]
+        let ci: u64 = pidx[l].to_u64()
+        let cn: u64 = z.nodes[parent].children.len()
+        let kids: [Child] = z.nodes[parent].children.slice_mut(0, cn)
+        kids[ci].count -= 1
+        let k: u64 = ci + 1
+        while k < cn {
+            kids[k].before -= 1
+            k += 1
+        }
+        z.nodes[parent].count -= 1
+    }
+    if pos == 0 {
+        let new_score: f64 = z.nodes[leaf].scores[0]
+        key_buf.clear()
+        key_buf.push_bytes(member_of(z, leaf, 0))
+        let lvl: u64 = depth
+        while lvl > 0 {
+            let ci: u64 = pidx[lvl - 1].to_u64()
+            if ci > 0 {
+                node_set_key(mut z, pnodes[lvl - 1], ci - 1, new_score, key_buf.view_of())
+                break
+            }
+            lvl -= 1
+        }
+    }
+    true
+}
+
+pub fn ZSet.remove(mut z: ZSet, score: f64, member: [u8]) -> bool {
+    if z.root == NO_NODE {
+        let pos: u64 = small_lower(z, score, member)
+        if pos >= z.small_scores.len() || !(small_cmp(z, pos, score, member) is .Equal) {
+            return false
+        }
+        let _ = small_remove_at(mut z, pos)
+        return true
+    }
+    let ok: bool = tree_delete(mut z, score, member)
+    if ok && ZSet.len(z) <= DEMOTE {
+        demote_tree(mut z)
+    } else if ok {
+        compact(mut z)
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------------------------
+// Removing ends and ranges
+
+priv fn at_owned(z: ZSet, rank: u64) -> Option<(f64, Vec<u8>)> {
+    if ZSet.at(z, rank) is .Some(pair) {
+        return .Some((pair.0, copy_bytes(pair.1)))
+    }
+    .None
+}
+
+pub fn ZSet.pop_min(mut z: ZSet) -> Option<(f64, Vec<u8>)> {
+    if ZSet.is_empty(z) { return .None }
+    let .Some(pair) = at_owned(z, 0) else { return .None }
+    let s: f64 = pair.0
+    let mv: Vec<u8> = pair.1
+    let ok: bool = ZSet.remove(mut z, s, mv.view_of())
+    if !ok { return .None }
+    .Some((s, mv))
+}
+
+@overflow(wrap)
+pub fn ZSet.pop_max(mut z: ZSet) -> Option<(f64, Vec<u8>)> {
+    let n: u64 = ZSet.len(z)
+    if n == 0 { return .None }
+    let .Some(pair) = at_owned(z, n - 1) else { return .None }
+    let s: f64 = pair.0
+    let mv: Vec<u8> = pair.1
+    let ok: bool = ZSet.remove(mut z, s, mv.view_of())
+    if !ok { return .None }
+    .Some((s, mv))
+}
+
+/// Removes ranks `[from, to)` and returns the removed pairs in order.
+pub fn ZSet.remove_range(mut z: ZSet, from: u64, to: u64) -> Vec<(f64, Vec<u8>)> {
+    let out: Vec<(f64, Vec<u8>)> = []
+    let n: u64 = ZSet.len(z)
+    let lo: u64 = if from < n { from } else { n }
+    let hi: u64 = if to < n { to } else { n }
+    if lo >= hi { return out }
+    if z.root == NO_NODE {
+        let count: u64 = hi - lo
+        let k: u64 = 0
+        while k < count {
+            let s: f64 = z.small_scores[lo]
+            let m = small_remove_at(mut z, lo)
+            out.push((s, m))
+            k += 1
+        }
+        return out
+    }
+    let left: u64 = hi - lo
+    let key_buf: Vec<u8> = []
+    let data_buf: Vec<u8> = []
+    let min_buf: Vec<u8> = []
+    while left > 0 {
+        let pnodes: [u32; 32] = [0u32; 32]
+        let pidx: [u16; 32] = [0u16; 32]
+        let (depth, leaf, idx) = find_leaf_by_rank(z, lo, mut pnodes, mut pidx)
+        let ln: u64 = z.nodes[leaf].n.to_u64()
+        let avail: u64 = ln - idx
+        let take: u64 = if left < avail { left } else { avail }
+        let whole: bool = idx == 0 && take == ln
+        if whole && depth > 0 {
+            let j: u64 = 0
+            while j < ln {
+                let s: f64 = z.nodes[leaf].scores[j]
+                let mv = copy_bytes(member_of(z, leaf, j))
+                out.push((s, mv))
+                j += 1
+            }
+            z.nodes[leaf].count = 0
+            let l: u64 = depth
+            while l > 0 {
+                l -= 1
+                let parent: u32 = pnodes[l]
+                let ci: u64 = pidx[l].to_u64()
+                z.nodes[parent].children[ci].count -= ln.to_u32()
+                let cn: u64 = z.nodes[parent].children.len()
+                let k: u64 = ci + 1
+                while k < cn {
+                    z.nodes[parent].children[k].before -= ln.to_u32()
+                    k += 1
+                }
+                z.nodes[parent].count -= ln.to_u32()
+            }
+            let parent: u32 = pnodes[depth - 1]
+            let ci: u64 = pidx[depth - 1].to_u64()
+            if ci == 0 && z.nodes[parent].parent != NO_NODE {
+                let ns: f64 = z.nodes[parent].scores[0]
+                min_buf.clear()
+                min_buf.push_bytes(member_of(z, parent, 0))
+                propagate_min_value(mut z, parent, ns, min_buf.view_of())
+            }
+            let pv: u32 = z.nodes[leaf].prev
+            let nx: u32 = z.nodes[leaf].next
+            if pv != NO_NODE { z.nodes[pv].next = nx }
+            if nx != NO_NODE { z.nodes[nx].prev = pv }
+            let key_del: u64 = if ci > 0 { ci - 1 } else { 0 }
+            node_remove_key(mut z, parent, key_del)
+            try { let _ = z.nodes[parent].children.remove_copy(ci)? } catch { std.NotFound { .. } => break }
+            free_node(mut z, leaf)
+            left -= ln
+            rebalance_up(mut z, mut parent, mut key_buf, mut data_buf)
+        } else {
+            let j: u64 = 0
+            while j < take {
+                let s: f64 = z.nodes[leaf].scores[idx]
+                let mv = copy_bytes(member_of(z, leaf, idx))
+                out.push((s, mv))
+                node_remove_key(mut z, leaf, idx)
+                j += 1
+            }
+            z.nodes[leaf].count -= take.to_u32()
+            let l: u64 = depth
+            while l > 0 {
+                l -= 1
+                let parent: u32 = pnodes[l]
+                let ci: u64 = pidx[l].to_u64()
+                z.nodes[parent].children[ci].count -= take.to_u32()
+                let cn: u64 = z.nodes[parent].children.len()
+                let k: u64 = ci + 1
+                while k < cn {
+                    z.nodes[parent].children[k].before -= take.to_u32()
+                    k += 1
+                }
+                z.nodes[parent].count -= take.to_u32()
+            }
+            left -= take
+            if idx == 0 && z.nodes[leaf].n.to_u64() > 0 {
+                let ns: f64 = z.nodes[leaf].scores[0]
+                min_buf.clear()
+                min_buf.push_bytes(member_of(z, leaf, 0))
+                propagate_min_value(mut z, leaf, ns, min_buf.view_of())
+            }
+            if depth == 0 {
+                if z.nodes[leaf].n.to_u64() == 0 {
+                    drop_tree(mut z)
+                    return out
+                }
+            } else if z.nodes[leaf].n.to_u64() < HALF {
+                let parent: u32 = pnodes[depth - 1]
+                let ci: u64 = pidx[depth - 1].to_u64()
+                let merged: bool = fix_child(mut z, parent, ci, mut key_buf, mut data_buf)
+                if merged { rebalance_up(mut z, mut parent, mut key_buf, mut data_buf) }
+            }
+        }
+        if left == 0 { break }
+    }
+    if z.root != NO_NODE {
+        if ZSet.len(z) <= DEMOTE { demote_tree(mut z) } else { compact(mut z) }
+    }
+    out
+}
+
+priv fn find_leaf_by_rank(z: ZSet, rank: u64, mut pnodes: [u32; 32], mut pidx: [u16; 32]) -> (u64, u32, u64) {
+    let depth: u64 = 0
+    let rem: u64 = rank
+    let id: u32 = z.root
+    while !z.nodes[id].leaf {
+        pnodes[depth] = id
+        let kids: [Child] = z.nodes[id].children.view_of()
+        let cn: u64 = kids.len()
+        let lo: u64 = 0
+        let hi: u64 = cn
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2
+            let c: Child = kids[mid]
+            let end: u64 = c.before.to_u64() + c.count.to_u64()
+            if rem < end { hi = mid } else { lo = mid + 1 }
+        }
+        let chosen: u64 = if lo < cn { lo } else { cn - 1 }
+        let cc: Child = kids[chosen]
+        rem -= cc.before.to_u64()
+        pidx[depth] = chosen.to_u16()
+        depth += 1
+        id = cc.id
+    }
+    (depth, id, rem)
+}
+
+priv fn index_of_child(z: ZSet, parent: u32, child: u32) -> Option<u64> {
+    let cn: u64 = z.nodes[parent].children.len()
+    let j: u64 = 0
+    while j < cn {
+        if z.nodes[parent].children[j].id == child { return .Some(j) }
+        j += 1
+    }
+    .None
+}
+
+priv fn propagate_min_value(mut z: ZSet, node: u32, score: f64, member: [u8]) {
+    let cur: u32 = node
+    while z.nodes[cur].parent != NO_NODE {
+        let parent: u32 = z.nodes[cur].parent
+        let ci: u64 = index_of_child(z, parent, cur) ?? 0
+        if ci > 0 {
+            node_set_key(mut z, parent, ci - 1, score, member)
+            break
+        }
+        cur = parent
+    }
+}
+
+/// Fixes a non-empty underfull child at index `ci` of `parent`. Returns true when the child
+/// was merged away (the parent lost one child), false when it was only redistributed.
+priv fn fix_child(mut z: ZSet, parent: u32, ci: u64, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) -> bool {
+    let child: u32 = z.nodes[parent].children[ci].id
+    let is_leaf: bool = z.nodes[child].leaf
+    let a: u64 = if is_leaf { z.nodes[child].n.to_u64() } else { z.nodes[child].children.len() }
+    if ci > 0 {
+        let left: u32 = z.nodes[parent].children[ci - 1].id
+        let b: u64 = if is_leaf { z.nodes[left].n.to_u64() } else { z.nodes[left].children.len() }
+        if a + b <= CAP {
+            merge_at(mut z, parent, ci - 1, mut key_buf, mut data_buf)
+            return true
+        }
+        let need: u64 = HALF - a
+        let t: u64 = 0
+        while t < need {
+            borrow_left(mut z, parent, ci, mut key_buf, mut data_buf)
+            t += 1
+        }
+        return false
+    }
+    let right: u32 = z.nodes[parent].children[1].id
+    let b: u64 = if is_leaf { z.nodes[right].n.to_u64() } else { z.nodes[right].children.len() }
+    if a + b <= CAP {
+        merge_at(mut z, parent, 0, mut key_buf, mut data_buf)
+        return true
+    }
+    let need: u64 = HALF - a
+    let t: u64 = 0
+    while t < need {
+        borrow_right(mut z, parent, 0, mut key_buf, mut data_buf)
+        t += 1
+    }
+    false
+}
+
+priv fn rebalance_up(mut z: ZSet, mut node: u32, mut key_buf: Vec<u8>, mut data_buf: Vec<u8>) {
+    while true {
+        let parent: u32 = z.nodes[node].parent
+        if parent == NO_NODE {
+            if !z.nodes[node].leaf && z.nodes[node].children.len() == 1 {
+                let nr: u32 = z.nodes[node].children[0].id
+                free_node(mut z, node)
+                z.nodes[nr].parent = NO_NODE
+                z.root = nr
+            }
+            break
+        }
+        let under: bool = if z.nodes[node].leaf {
+            z.nodes[node].n.to_u64() < HALF
+        } else {
+            z.nodes[node].children.len() < HALF
+        }
+        if !under { break }
+        let ci: u64 = index_of_child(z, parent, node) ?? 0
+        let merged: bool = fix_child(mut z, parent, ci, mut key_buf, mut data_buf)
+        if !merged { break }
+        node = parent
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Memory use and invariants
+
+pub fn ZSet.bytes_used(z: ZSet) -> u64 {
+    let total: u64 = 0
+    total += z.small_scores.cap() * std.mem.size_of<f64>()
+    total += z.small_members.cap() * std.mem.size_of<Vec<u8>>()
+    let sn: u64 = z.small_members.len()
+    let i: u64 = 0
+    while i < sn {
+        total += z.small_members[i].cap()
+        i += 1
+    }
+    total += z.nodes.cap() * std.mem.size_of<Node>()
+    total += z.free_nodes.cap() * std.mem.size_of<u32>()
+    let nn: u64 = z.nodes.len()
+    i = 0
+    while i < nn {
+        total += z.nodes[i].data.cap()
+        total += z.nodes[i].children.cap() * std.mem.size_of<Child>()
+        i += 1
+    }
+    total
+}
+
+/// Checks order, counts, fill, linked leaf chain, separator keys, parent pointers and the
+/// node free-list. Intended for tests and debugging; it is O(n log n).
+pub fn ZSet.check_invariants(z: ZSet) -> bool {
+    if z.root == NO_NODE {
+        if z.nodes.len() != 0 || z.free_nodes.len() != 0 { return false }
+        let n: u64 = z.small_scores.len()
+        if z.small_members.len() != n || n > SMALL_MAX { return false }
+        let i: u64 = 1
+        while i < n {
+            let ps: f64 = z.small_scores[i - 1]
+            let pm = z.small_members[i - 1].view_of()
+            let cs: f64 = z.small_scores[i]
+            let cm = z.small_members[i].view_of()
+            if !(key_cmp(ps, pm, cs, cm) is .Less) { return false }
+            i += 1
+        }
+        return true
+    }
+    if z.small_scores.len() != 0 || z.small_members.len() != 0 { return false }
+    let nn: u64 = z.nodes.len()
+    if nn == 0 || z.root.to_u64() >= nn { return false }
+    if z.nodes[z.root].parent != NO_NODE { return false }
+    let seen: Vec<u8> = Vec.filled(nn, 0u8)
+    let stack: Vec<(u32, u64)> = []
+    stack.push((z.root, 0u64))
+    let reachable: u64 = 0
+    let leaves: u64 = 0
+    while stack.len() > 0 {
+        let item = stack.pop() ?? (0u32, 0u64)
+        let id: u32 = item.0
+        let u: u64 = id.to_u64()
+        if u >= nn { return false }
+        if seen[u] != 0 { return false }
+        seen[u] = 1
+        reachable += 1
+        let n: u64 = z.nodes[id].n.to_u64()
+        let is_root: bool = id == z.root
+        let dlen: u64 = z.nodes[id].data_len.to_u64()
+        if z.nodes[id].data.len() < dlen { return false }
+        if n > 0 {
+            if z.nodes[id].offs[0] != 0 { return false }
+            let j: u64 = 1
+            while j < n {
+                if z.nodes[id].offs[j] < z.nodes[id].offs[j - 1] { return false }
+                j += 1
+            }
+            if z.nodes[id].offs[n - 1].to_u64() > dlen { return false }
+        }
+        if z.nodes[id].leaf {
+            leaves += 1
+            if n == 0 || n > CAP { return false }
+            if z.nodes[id].count.to_u64() != n { return false }
+            if !is_root && n < HALF { return false }
+            if z.nodes[id].children.len() != 0 { return false }
+        } else {
+            let cn: u64 = z.nodes[id].children.len()
+            if n + 1 != cn { return false }
+            if n > CAP - 1 || cn < 2 || cn > CAP { return false }
+            if !is_root && cn < HALF { return false }
+            let sum: u64 = 0
+            let j: u64 = 0
+            while j < cn {
+                let c: Child = z.nodes[id].children[j]
+                if c.count == 0 { return false }
+                if z.nodes[c.id].parent != id { return false }
+                if c.before.to_u64() != sum { return false }
+                sum += c.count.to_u64()
+                stack.push((c.id, 1u64))
+                j += 1
+            }
+            if sum != z.nodes[id].count.to_u64() { return false }
+        }
+    }
+    if reachable + z.free_nodes.len() != nn { return false }
+    let i: u64 = 0
+    while i < z.free_nodes.len() {
+        let u: u64 = z.free_nodes[i].to_u64()
+        if u >= nn || seen[u] != 0 { return false }
+        if z.nodes[u].parent != NO_NODE { return false }
+        seen[u] = 2
+        i += 1
+    }
+    // Leaf chain check, ordering, and total count.
+    let left: u32 = z.root
+    while !z.nodes[left].leaf {
+        left = z.nodes[left].children[0].id
+    }
+    let cur: u32 = left
+    let prev_leaf: u32 = NO_NODE
+    let chain_leaves: u64 = 0
+    let total: u64 = 0
+    let have_prev: bool = false
+    let prev_s: f64 = 0.0
+    let prev_m: Vec<u8> = []
+    while cur != NO_NODE {
+        if z.nodes[cur].prev != prev_leaf { return false }
+        if z.nodes[cur].leaf != true { return false }
+        chain_leaves += 1
+        let cn: u64 = z.nodes[cur].n.to_u64()
+        total += cn
+        let j: u64 = 0
+        while j < cn {
+            let cs: f64 = z.nodes[cur].scores[j]
+            let cm = member_of(z, cur, j)
+            if have_prev {
+                if !(key_cmp(prev_s, prev_m.view_of(), cs, cm) is .Less) { return false }
+            }
+            prev_s = cs
+            prev_m.clear()
+            prev_m.push_bytes(cm)
+            have_prev = true
+            j += 1
+        }
+        prev_leaf = cur
+        cur = z.nodes[cur].next
+    }
+    if chain_leaves != leaves { return false }
+    if total != z.nodes[z.root].count.to_u64() { return false }
+    if total != ZSet.len(z) { return false }
+    // Separator keys equal the minimum key of the right child subtree.
+    i = 0
+    while i < nn {
+        if seen[i] == 1 && !z.nodes[i.to_u32()].leaf {
+            let id: u32 = i.to_u32()
+            let n: u64 = z.nodes[id].n.to_u64()
+            let j: u64 = 0
+            while j < n {
+                let child: u32 = z.nodes[id].children[j + 1].id
+                let lf: u32 = child
+                while !z.nodes[lf].leaf { lf = z.nodes[lf].children[0].id }
+                let ss: f64 = z.nodes[id].scores[j]
+                let sm = member_of(z, id, j)
+                let ls: f64 = z.nodes[lf].scores[0]
+                let lm = member_of(z, lf, 0)
+                if !(key_cmp(ss, sm, ls, lm) is .Equal) { return false }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    true
+}
