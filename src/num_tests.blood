@@ -1,0 +1,99 @@
+namespace pulse.num
+
+priv fn eqf(got: str, want: str) needs { std.test.Asserts } {
+    assert got == want
+}
+
+test "strict int parse and format" {
+    assert parse_i64(b"0").is_some()
+    assert (parse_i64(b"0") ?? 1i64) == 0i64
+    assert parse_i64(b"-0").is_none()
+    assert parse_i64(b"+1").is_none()
+    assert parse_i64(b"01").is_none()
+    assert parse_i64(b" 1").is_none()
+    assert parse_i64(b"1 ").is_none()
+    assert parse_i64(b"1a").is_none()
+    assert parse_i64(b"").is_none()
+    assert (parse_i64(b"9223372036854775807") ?? 0i64) == 9223372036854775807i64
+    assert parse_i64(b"9223372036854775808").is_none()
+    assert (parse_i64(b"-9223372036854775808") ?? 0i64) == std.i64.MIN
+    assert parse_i64(b"-9223372036854775809").is_none()
+    assert format_i64(std.i64.MIN) == "-9223372036854775808"
+    assert format_i64(0i64) == "0"
+    assert (parse_u64(b"18446744073709551615") ?? 0u64) == 18446744073709551615u64
+    assert parse_u64(b"18446744073709551616").is_none()
+    assert parse_u64(b"00").is_none()
+    assert parse_u64(b"-1").is_none()
+    assert format_u64(18446744073709551615u64) == "18446744073709551615"
+}
+
+test "parse double reference rules" {
+    assert (parse_double(b"1e2") ?? 0.0f64) == 100.0f64
+    assert (parse_double(b"0x1.8p1") ?? 0.0f64) == 3.0f64
+    assert (parse_double(b"inf") ?? 0.0f64) > 1e308f64
+    assert parse_double(b"inf") is .Some(v) && v.to_bits() == 0x7ff0_0000_0000_0000u64
+    assert parse_double(b"nan").is_none()
+    assert parse_double(b" 1").is_none()
+    assert parse_double(b"1e400").is_none()
+    assert parse_double(b"1e-400").is_none()
+    assert parse_double(b"1e-324").is_some()
+    assert parse_double(b"2e308") is .Some(w) && w.to_bits() == 0x7ff0_0000_0000_0000u64
+}
+
+test "format double reference" {
+    eqf(format_double(0.1), "0.1")
+    eqf(format_double(-0.0), "0")
+    eqf(format_double(1e23), "99999999999999990000000")
+    eqf(format_double(1e18), "1000000000000000000")
+    eqf(format_double(1e19), "1e+19")
+    eqf(format_double(5e18), "5e+18")
+    eqf(format_double(1.2345678901234567e20), "123456789012345670000")
+    eqf(format_double(0.0001234), "1.234e-4")
+    eqf(format_double(0.00012), "0.00012")
+    eqf(format_double(1e-7), "1e-7")
+    eqf(format_double(2.0951218323850843e-171), "2.0951218323850843e-171")
+    eqf(format_double(1.7976931348623157e308), "1.7976931348623157e+308")
+    eqf(format_double(856321698651392512.0), "856321698651392512")
+}
+
+test "hex double parse" {
+    assert (parse_double(b"0x1.8p1") ?? 0.0f64) == 3.0f64
+    assert (parse_double(b"0x10") ?? 0.0f64) == 16.0f64
+    assert parse_double(b"0x1p").is_none()
+    assert parse_double(b"0x").is_none()
+    assert parse_double(b"0x.").is_none()
+    assert parse_double(b"0x1p1024").is_none()
+    assert parse_double(b"0x1p-1075").is_none()
+    assert (parse_double(b"0x1.fffffffffffffp1023") ?? 0.0f64) == std.f64.from_bits(0x7fef_ffff_ffff_ffffu64)
+    assert (parse_double(b"0x1p-1074") ?? 0.0f64) == std.f64.from_bits(1u64)
+    assert parse_double(b"0x0p9999") is .Some(z) && z.to_bits() == 0u64
+}
+
+priv fn ext_str(cur: str, inc: str) -> str {
+    let out: str = ""
+    let e = incr_float(cur, inc, mut out)
+    if e is .Ok { out } else { "ERR" }
+}
+
+test "extended precision incr" {
+    assert ext_str("0", "0.1") == "0.1"
+    assert ext_str("0.1", "0.2") == "0.3"
+    assert ext_str("0", "0.000000000000000005") == "0"
+    assert ext_str("0", "0.0000000000000000051") == "0.00000000000000001"
+    assert ext_str("0", "0.000000000000000015") == "0.00000000000000002"
+    assert ext_str("0", "0.000000000000000025") == "0.00000000000000002"
+    assert ext_str("1e19", "1") == "10000000000000000001"
+    assert ext_str("1e20", "1") == "100000000000000000000"
+    assert ext_str("1e18", "1") == "1000000000000000001"
+    assert ext_str("-0", "-0") == "0"
+    assert ext_str("0", "-5e-18") == "0"
+    assert parse_ext(b"1e4932").is_some()
+    assert parse_ext(b"2e4932").is_none()
+    assert parse_ext(b"1e-4951").is_none()
+    assert parse_ext(b"5e-4951").is_some()
+    assert parse_ext(b"0e99999") is .Some(z) && z.is_zero()
+    assert parse_ext(b"nan").is_none()
+    assert parse_ext(b"inf") is .Some(v) && !v.is_finite()
+    assert parse_ext(b"0x1p2").is_some()
+    assert parse_ext(b"0x1p16384").is_none()
+}
