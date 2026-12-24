@@ -364,6 +364,16 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
     true
 }
 
+/// Where the arguments of command `id` have its keys.
+pub fn keys_of(p: pulse.resp.Parser, buf: [u8], id: u64) -> Vec<u64> {
+    let keys: Vec<KeyRef> = []
+    let good = if pulse.table.FAMILY[id] == pulse.table.F_STREAM && pulse.table.COMMANDS[id].name.starts_with("xread") { read_keys(p, buf, 0, mut keys) }
+        else { extract_keys(p, buf, 0, id, mut keys, 0) }
+    let at: Vec<u64> = []
+    if good { for k in keys { if k.flags & pulse.table.KS_NOT_KEY == 0 { at.push(k.idx) } } }
+    at
+}
+
 /// The keys of XREAD and XREADGROUP, whose number follows from the arguments after STREAMS.
 fn read_keys(p: pulse.resp.Parser, buf: [u8], start: u64, mut keys: Vec<KeyRef>) -> bool {
     let i = start + 1
@@ -1080,7 +1090,7 @@ fn info_clients(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("connected_clients:"); b.push_u64(ctx.client_count()); b.push_str("\r\n")
     b.push_str("cluster_connections:0\r\nmaxclients:10000\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\n")
     b.push_str("blocked_clients:"); b.push_u64(ctx.blocked_count()); b.push_str("\r\n")
-    b.push_str("tracking_clients:0\r\npubsub_clients:"); b.push_u64(ctx.count_clients(true)); b.push_str("\r\nwatching_clients:"); b.push_u64(ctx.count_clients(false)); b.push_str("\r\n")
+    b.push_str("tracking_clients:"); b.push_u64(ctx.track.clients); b.push_str("\r\npubsub_clients:"); b.push_u64(ctx.count_clients(true)); b.push_str("\r\nwatching_clients:"); b.push_u64(ctx.count_clients(false)); b.push_str("\r\n")
     b.push_str("clients_in_timeout_table:0\r\nactive_clients:"); b.push_u64(ctx.client_count()); b.push_str("\r\n")
     b.push_str("total_watched_keys:0\r\ntotal_blocking_keys:0\r\ntotal_blocking_keys_on_nokey:0\r\n")
 }
@@ -1117,6 +1127,9 @@ fn info_stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("\r\npubsubshard_channels:"); b.push_u64(ctx.topic_names(pulse.ctx.SHARD).len())
     b.push_str("\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n")
     b.push_str("total_error_replies:"); b.push_u64(ctx.total_errors); b.push_str("\r\n")
+    b.push_str("tracking_total_keys:"); b.push_u64(ctx.track.keys())
+    b.push_str("\r\ntracking_total_items:"); b.push_u64(ctx.track.items)
+    b.push_str("\r\ntracking_total_prefixes:"); b.push_u64(ctx.track.prefixes()); b.push_str("\r\n")
     b.push_str("total_reads_processed:0\r\ntotal_writes_processed:0\r\nslowlog_commands_count:0\r\n")
 }
 

@@ -1,0 +1,358 @@
+/// CLIENT TRACKING: remembers who read which key, and tells them when it changes, so that clients can
+/// keep a cache of their own.
+namespace pulse.track
+
+/// What a client asked of CLIENT TRACKING.
+pub struct Tracking {
+    pub on: bool = false
+    /// It hears of every key with one of `prefixes`, whether it read it or not.
+    pub bcast: bool = false
+    /// Its reads count only after CLIENT CACHING YES, or unless after CLIENT CACHING NO.
+    pub optin: bool = false
+    pub optout: bool = false
+    /// It doesn't hear of what it changed itself.
+    pub noloop: bool = false
+    /// CLIENT CACHING came before the command that runs now or next.
+    pub caching: bool = false
+    /// Client `to` turned out to be gone.
+    pub broken: bool = false
+    /// The id and place of the client that gets the messages instead, 0 for none.
+    pub to: u64 = 0
+    pub to_slot: u64 = 0
+    /// In order, and none the start of another. The exception is the empty one, from a BCAST without PREFIX.
+    pub prefixes: Vec<Vec<u8>> = []
+}
+
+/// A client, which may be gone.
+@derive(Copy)
+struct Who {
+    sid: u64
+    slot: u64
+}
+
+/// Who wants to hear of keys with a prefix.
+struct Audience {
+    who: Vec<Who> = []
+    /// The keys that changed since the last `broadcast`, and the client that changed each last.
+    changed: std.SecureMap<Vec<u8>, u64>
+}
+
+/// Names of keys are the same in every database, as in Redis.
+pub struct Table {
+    /// How many clients have tracking on.
+    pub clients: u64 = 0
+    /// Who read each key since it changed last, by id. They may have stopped tracking since.
+    readers: std.SecureMap<Vec<u8>, Vec<Who>>
+    /// How many clients all of `readers` hold.
+    pub items: u64 = 0
+    /// `tracking-table-max-keys`, 0 for no limit.
+    pub max_keys: u64 = 1000000
+    audiences: std.SecureMap<Vec<u8>, Audience>
+    /// The lengths of the prefixes in `audiences`, and how many have each.
+    lengths: Vec<(u64, u64)> = []
+    /// Some audience has a key to hear of.
+    pub news: bool = false
+    /// Keys that a client tracked and changed itself, `.None` for all. See `tell_own`.
+    own: std.VecDeque<(Who, Option<Vec<u8>>)> = std.VecDeque.new()
+}
+
+/// A client that gets messages for one that tracks keys.
+@derive(Copy)
+pub struct Listener {
+    pub fd: i32
+    pub sid: u64
+    /// It gets them as a push of RESP3, and otherwise like a message of the channel `__redis__:invalidate`.
+    pub push: bool
+}
+
+/// A message to clients about keys.
+pub struct Notice {
+    pub to: Vec<Listener> = []
+    /// An array of names or a null, encoded.
+    pub what: std.bytes.Bytes
+}
+
+pub fn Table.new(key: std.crypto.SipKey) -> Table {
+    Table { readers: std.SecureMap.with_key<Vec<u8>, Vec<Who>>(key), audiences: std.SecureMap.with_key<Vec<u8>, Audience>(key) }
+}
+
+pub fn Table.keys(t: Table) -> u64 { t.readers.len() }
+pub fn Table.prefixes(t: Table) -> u64 { t.audiences.len() }
+
+/// Whether a change of some key matters to anyone.
+@inline(always)
+pub fn Table.active(t: Table) -> bool { t.readers.len() + t.audiences.len() > 0 }
+
+/// Where `sid` is in a list ordered by id, or belongs.
+priv fn place(who: Vec<Who>, sid: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = who.len()
+    // New clients have the highest ids.
+    if hi > 0 && who[hi - 1].sid < sid { return hi }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if who[mid].sid < sid { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Turns tracking on for `ses`, or changes how it works. `wish.prefixes` come on top of those it has.
+pub fn start(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move wish: Tracking) {
+    let old = std.mem.replace(mut ctx.clients[ses.slot].tracking, Tracking {})
+    if !old.on { ctx.track.clients += 1 }
+    let key = ctx.db.key
+    let who = Who { sid: ses.id, slot: ses.slot }
+    for p in wish.prefixes {
+        if ctx.track.audiences.index_of_slice_opt(p.view_of()) is .Some(t) {
+            let here = ctx.track.audiences.values_view_mut()
+            let at = place(here[t].who, ses.id)
+            if at < here[t].who.len() && here[t].who[at].sid == ses.id { continue }
+            here[t].who.insert(at, who) ?? ()
+        } else {
+            ctx.track.audiences.insert(p.clone(), Audience { who: [who], changed: std.SecureMap.with_key<Vec<u8>, u64>(key) })
+            count_length(mut ctx.track, p.len(), true)
+        }
+        old.prefixes.push(p.clone())
+    }
+    old.prefixes.sort_by(|a: Vec<u8>, b: Vec<u8>| -> std.Ordering { std.bytes.cmp(a.view_of(), b.view_of()) })
+    wish.on = true
+    wish.caching = old.caching
+    wish.prefixes = std.mem.take(mut old.prefixes)
+    ses.tracking = !wish.bcast
+    ctx.clients[ses.slot].tracking = move wish
+    ctx.db.hooked = true
+}
+
+/// Turns tracking off for the client in `slot`. What it read stays in the table until it changes.
+pub fn stop(mut ctx: pulse.ctx.Ctx, slot: u64) {
+    if !ctx.clients[slot].tracking.on { return }
+    let old = std.mem.replace(mut ctx.clients[slot].tracking, Tracking {})
+    let sid = ctx.clients[slot].id
+    ctx.track.clients -= 1
+    for p in old.prefixes {
+        let .Some(t) = ctx.track.audiences.index_of_slice_opt(p.view_of()) else { continue }
+        let here = ctx.track.audiences.values_view_mut()
+        let at = place(here[t].who, sid)
+        if at < here[t].who.len() && here[t].who[at].sid == sid { let _ = here[t].who.try_remove(at) }
+        if here[t].who.len() == 0 {
+            let _ = ctx.track.audiences.remove(p.clone())
+            count_length(mut ctx.track, p.len(), false)
+        }
+    }
+}
+
+priv fn count_length(mut t: Table, len: u64, more: bool) {
+    for i in 0..t.lengths.len() {
+        if t.lengths[i].0 != len { continue }
+        if more { t.lengths[i].1 += 1 } else { t.lengths[i].1 -= 1 }
+        if t.lengths[i].1 == 0 { let _ = t.lengths.try_remove(i) }
+        return
+    }
+    t.lengths.push((len, 1))
+}
+
+/// Remembers the keys that `ses`, which tracks what it reads, just read with command `id`.
+pub fn remember(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64) {
+    if pulse.table.FLAGS[id] & pulse.table.FLAG_READONLY == 0 { return }
+    let optin = ctx.clients[ses.slot].tracking.optin
+    let caching = ctx.clients[ses.slot].tracking.caching
+    if optin && !caching || ctx.clients[ses.slot].tracking.optout && caching { return }
+    // A key that expired just now did so before it was read.
+    ctx.drain_expired()
+    let who = Who { sid: ses.id, slot: ses.slot }
+    for k in pulse.cmd_server.keys_of(p, buf, id) {
+        let name = p.arg(buf, k)
+        let .Some(t) = ctx.track.readers.index_of_slice_opt(name) else {
+            ctx.track.readers.insert(name.to_vec(), [who])
+            ctx.track.items += 1
+            continue
+        }
+        let here = ctx.track.readers.values_view_mut()
+        let at = place(here[t], ses.id)
+        if at < here[t].len() && here[t][at].sid == ses.id { continue }
+        here[t].insert(at, who) ?? ()
+        ctx.track.items += 1
+    }
+    make_room(mut ctx)
+}
+
+/// Forgets random keys while there are more than `max_keys`. Their readers hear of it as of a change.
+pub fn make_room(mut ctx: pulse.ctx.Ctx) {
+    while ctx.track.max_keys != 0 && ctx.track.readers.len() > ctx.track.max_keys {
+        let i = ctx.rand() % ctx.track.readers.len()
+        let name = ctx.track.readers.keys_view()[i].clone()
+        forget(mut ctx, name.view_of(), 0)
+    }
+}
+
+/// Tells those who care that client `by` changed `key`, or that it expired while `by` ran a command.
+/// `by` is 0 when nobody did.
+pub fn changed(mut ctx: pulse.ctx.Ctx, key: [u8], by: u64, expired: bool) {
+    if ctx.track.readers.len() > 0 { forget(mut ctx, key, by) }
+    for i in 0..ctx.track.lengths.len() {
+        let n = ctx.track.lengths[i].0
+        if n > key.len() { continue }
+        let .Some(t) = ctx.track.audiences.index_of_slice_opt(key[0..n]) else { continue }
+        // Here NOLOOP is only about what a client changed on purpose.
+        let here = ctx.track.audiences.values_view_mut()
+        here[t].changed.insert(key.to_vec(), if expired { 0 } else { by })
+        ctx.track.news = true
+    }
+}
+
+priv fn forget(mut ctx: pulse.ctx.Ctx, key: [u8], by: u64) {
+    if ctx.track.readers.index_of_slice_opt(key) is .None { return }
+    let who = ctx.track.readers.remove(key.to_vec()) ?? []
+    ctx.track.items -= who.len()
+    let to: Vec<Listener> = []
+    for w in who {
+        if ctx.clients[w.slot].id != w.sid { continue }
+        let t = ctx.clients[w.slot].tracking
+        if !t.on || t.bcast || t.noloop && w.sid == by { continue }
+        if w.sid == ctx.actor {
+            ctx.track.own.push_back((w, .Some(key.to_vec())))
+            ctx.db.news = true
+        } else if reach(mut ctx, w.slot) is .Some(l) {
+            to.push(l)
+        }
+    }
+    if to.len() > 0 { send(mut ctx, move to, one_name(key)) }
+}
+
+priv fn one_name(key: [u8]) -> std.bytes.Bytes {
+    let what = std.bytes.Bytes.with_capacity(key.len() + 32)
+    pulse.resp.array(mut what, 1)
+    pulse.resp.bulk(mut what, key)
+    what
+}
+
+/// The null for all keys. It is that of the tracking client, whoever gets it.
+priv fn no_name(ctx: pulse.ctx.Ctx, slot: u64) -> std.bytes.Bytes {
+    let what = std.bytes.Bytes.new()
+    pulse.resp.null(mut what, ctx.clients[slot].resp)
+    what
+}
+
+priv fn send(mut ctx: pulse.ctx.Ctx, move to: Vec<Listener>, move what: std.bytes.Bytes) {
+    ctx.db.news = true
+    ctx.pushes.push_back(.Keys(Notice { to: move to, what: move what }))
+}
+
+/// Queues what the client that just ran something has to hear about keys it tracked itself: after all
+/// other messages, and by the settings it has by then. Returns false when there is nothing.
+pub fn tell_own(mut ctx: pulse.ctx.Ctx) -> bool {
+    let .Some((w, key)) = ctx.track.own.pop_front() else { return false }
+    if ctx.clients[w.slot].id != w.sid { return true }
+    let .Some(l) = reach(mut ctx, w.slot) else { return true }
+    let what = if key is .Some(k) { one_name(k.view_of()) } else { no_name(ctx, w.slot) }
+    send(mut ctx, [l], move what)
+    true
+}
+
+/// Who gets the messages for the tracking client in `slot`, if anyone can. When that client is gone,
+/// `slot` hears so.
+priv fn reach(mut ctx: pulse.ctx.Ctx, slot: u64) -> Option<Listener> {
+    let id = ctx.clients[slot].tracking.to
+    let at = if id == 0 { slot } else { ctx.clients[slot].tracking.to_slot }
+    if id == 0 || ctx.clients[at].id == id {
+        let push = ctx.clients[at].resp >= 3
+        // With RESP2 a client can't expect messages, unless it is there to get them.
+        if !push && (id == 0 || !ctx.is_subscriber(at)) { return .None }
+        return .Some(Listener { fd: ctx.clients[at].fd, sid: ctx.clients[at].id, push })
+    }
+    ctx.clients[slot].tracking.broken = true
+    if ctx.clients[slot].resp >= 3 {
+        ctx.db.news = true
+        ctx.pushes.push_back(.Lost(pulse.ctx.Receiver { sid: ctx.clients[slot].id, fd: ctx.clients[slot].fd }, id))
+    }
+    .None
+}
+
+/// Tells everyone who tracks keys that `ses` flushed a database.
+pub fn flushed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut out: std.bytes.Bytes) {
+    if ctx.track.readers.len() > 0 { ctx.track.readers.clear(); ctx.track.items = 0 }
+    if ctx.track.clients == 0 { return }
+    let slots: Vec<u64> = []
+    for i in 1..ctx.clients.len() { if i != ses.slot && ctx.clients[i].tracking.on { slots.push(i) } }
+    slots.sort_by(|a: u64, b: u64| -> std.Ordering { ctx.clients[a].id.cmp(ctx.clients[b].id) })
+    if ctx.clients[ses.slot].tracking.on { slots.push(ses.slot) }
+    for i in slots {
+        if i == ses.slot && ses.in_exec {
+            ctx.track.own.push_back((Who { sid: ses.id, slot: i }, .None))
+            ctx.db.news = true
+            continue
+        }
+        let queued = ctx.pushes.len()
+        let what = no_name(ctx, i)
+        let to = reach(mut ctx, i)
+        if to is .Some(l) && (l.sid != ses.id || ses.in_exec) { send(mut ctx, [l], move what); continue }
+        // What the client that flushes gets comes before its reply.
+        let early = std.bytes.Bytes.new()
+        if to is .Some(l) {
+            write(mut early, l.push, what.view_of())
+        } else if i == ses.slot && ctx.pushes.len() > queued {
+            let _ = ctx.pushes.pop_back()
+            write_lost(mut early, ctx.clients[i].tracking.to)
+        }
+        if ses.reply_mode == 1 || ses.skip_replies > 0 { ses.loud.push_bytes(early.view_of()) } else { out.push_bytes(early.view_of()) }
+    }
+}
+
+/// Sends out the keys that changed for the clients in BCAST mode. The server does this once in a turn.
+pub fn broadcast(mut ctx: pulse.ctx.Ctx) {
+    ctx.track.news = false
+    let due: Vec<Vec<u8>> = []
+    for t in 0..ctx.track.audiences.len() {
+        if ctx.track.audiences.values_view()[t].changed.len() > 0 { due.push(ctx.track.audiences.keys_view()[t].clone()) }
+    }
+    due.sort_by(|a: Vec<u8>, b: Vec<u8>| -> std.Ordering { std.bytes.cmp(a.view_of(), b.view_of()) })
+    let key = ctx.db.key
+    for name in due {
+        let .Some(t) = ctx.track.audiences.index_of_slice_opt(name.view_of()) else { continue }
+        let here = ctx.track.audiences.values_view_mut()
+        let changed = std.mem.replace(mut here[t].changed, std.SecureMap.with_key<Vec<u8>, u64>(key))
+        let who = ctx.track.audiences.values_view()[t].who.clone()
+        let keys = changed.keys_view()
+        let order: Vec<u64> = Vec.with_capacity(keys.len())
+        for i in 0..keys.len() { order.push(i) }
+        order.sort_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(keys[a].view_of(), keys[b].view_of()) })
+        let to: Vec<Listener> = []
+        for w in who {
+            let own: u64 = 0
+            if ctx.clients[w.slot].tracking.noloop { for by in changed.values_view() { if by == w.sid { own += 1 } } }
+            if own == keys.len() { continue }
+            let .Some(r) = reach(mut ctx, w.slot) else { continue }
+            if own == 0 { to.push(r); continue }
+            send(mut ctx, [r], names(keys, order, changed.values_view(), w.sid, keys.len() - own))
+        }
+        if to.len() > 0 { send(mut ctx, move to, names(keys, order, changed.values_view(), 0, keys.len())) }
+    }
+}
+
+/// The array of the `n` keys that a client other than `but` changed, all of them when that is 0.
+priv fn names(keys: [Vec<u8>], order: Vec<u64>, by: [u64], but: u64, n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, n)
+    for i in order { if but == 0 || by[i] != but { pulse.resp.bulk(mut b, keys[i].view_of()) } }
+    b
+}
+
+/// Writes a message about keys. See `Listener.push`.
+pub fn write(mut out: std.bytes.Bytes, push: bool, what: [u8]) {
+    if push {
+        pulse.resp.push(mut out, 3, 2)
+        pulse.resp.bulk(mut out, "invalidate")
+    } else {
+        pulse.resp.array(mut out, 3)
+        pulse.resp.bulk(mut out, "message")
+        pulse.resp.bulk(mut out, "__redis__:invalidate")
+    }
+    out.push_bytes(what)
+}
+
+/// Writes that client `id`, which got the messages for this one, is gone.
+pub fn write_lost(mut out: std.bytes.Bytes, id: u64) {
+    pulse.resp.push(mut out, 3, 2)
+    pulse.resp.bulk(mut out, "tracking-redir-broken")
+    pulse.resp.integer(mut out, id.to_i64())
+}

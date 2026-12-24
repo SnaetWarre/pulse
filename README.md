@@ -85,9 +85,9 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Keys and expiry, without `MIGRATE` | 32 | 280 of 282 |
 | Transactions | 5 | 32 of 32 |
 | Pub/sub, with shard channels | 9 | 138 of 138 |
-| Connections, without `CLIENT TRACKING` | 6 | 140 of 154 |
+| Connections, with client-side caching | 6 | 154 of 154 |
 
-A case is one request or a short series, in RESP2 and RESP3. The 16 that differ need `MIGRATE` or `CLIENT TRACKING`, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
+A case is one request or a short series, in RESP2 and RESP3. The 2 that differ need `MIGRATE`, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
 
 These work, but we have not compared them with Redis in the same depth yet:
 
@@ -202,6 +202,7 @@ This is a proof for small cases only: one client that sends four inline `INCR` c
 | [`src/aof.blood`](src/aof.blood) | Append-only file |
 | [`src/server.blood`](src/server.blood) | Clients and the epoll loop |
 | [`src/uring.blood`](src/uring.blood) | The `io_uring` loop |
+| [`src/track.blood`](src/track.blood) | `CLIENT TRACKING`: who read which key, and telling them when it changes |
 | [`tests/`](tests/) | Integration tests, the comparison with Redis 8 and the benchmark script |
 | [`docs/redis-8.md`](docs/redis-8.md) | Design for Redis 8 compatibility, and what differs |
 | [`NOTES.md`](NOTES.md) | What we learned about Blood: patterns that compile, limits and workarounds |

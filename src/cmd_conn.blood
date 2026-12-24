@@ -22,6 +22,10 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_CLIENT_NO_EVICT => client_no_evict(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_CLIENT_NO_TOUCH => client_no_touch(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_CLIENT_REPLY => client_reply(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_CLIENT_TRACKING => client_tracking(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_CLIENT_TRACKINGINFO => client_trackinginfo(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_CLIENT_GETREDIR => client_getredir(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_CLIENT_CACHING => client_caching(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_CLIENT_HELP => client_help(mut ctx, mut ses, p, buf, now, mut out),
         _ => return .None,
     })
@@ -161,6 +165,7 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     if ctx.password_set && !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
     if new_name is .Some(n) { ctx.clients[ses.slot].name = n.clone() }
     ses.resp = proto_i.to_u8()
+    ctx.clients[ses.slot].resp = ses.resp
     ctx.refresh_pubsub_mode(mut ses)
     reply_hello(mut ctx, mut ses, mut out)
     .Continue
@@ -182,6 +187,9 @@ fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64, spoiled: b
     if ctx.is_subscriber(slot) { b.push_byte('P') }
     if c.queued >= 0 { b.push_byte('x') }
     if c.blocked { b.push_byte('b') }
+    if c.tracking.on { b.push_byte('t') }
+    if c.tracking.broken { b.push_byte('R') }
+    if c.tracking.bcast { b.push_byte('B') }
     if spoiled { b.push_byte('d') }
     if c.no_evict { b.push_byte('e') }
     if c.no_touch { b.push_byte('T') }
@@ -200,7 +208,8 @@ fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64, spoiled: b
     b.push_str(" oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem="); b.push_u64(t.input_cap + t.output_cap)
     b.push_str(if t.output > 0 { " events=rw cmd=" } else { " events=r cmd=" })
     b.push_str(if c.last_cmd == pulse.ctx.NO_COMMAND { "NULL" } else { pulse.table.COMMANDS[c.last_cmd].name })
-    b.push_str(" user=default redir=-1 resp="); b.push_u64(c.resp.to_u64())
+    b.push_str(" user=default redir="); b.push_i64(redirected(c.tracking))
+    b.push_str(" resp="); b.push_u64(c.resp.to_u64())
     b.push_str(" lib-name="); pulse.cmd.push_cstr(mut b, c.lib_name.view_of())
     b.push_str(" lib-ver="); pulse.cmd.push_cstr(mut b, c.lib_version.view_of())
     b.push_str(" io-thread=0 tot-net-in="); b.push_u64(t.bytes_in)
@@ -470,6 +479,129 @@ fn client_reply(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     .Continue
 }
 
+/// The id of the client that gets the messages of a tracking client: 0 for none, -1 when it isn't tracking.
+fn redirected(t: pulse.track.Tracking) -> i64 { if t.on { t.to.to_i64() } else { -1 } }
+
+fn client_getredir(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.integer(mut out, redirected(ctx.clients[ses.slot].tracking))
+    .Continue
+}
+
+fn client_trackinginfo(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let t = ctx.clients[ses.slot].tracking
+    let flags: Vec<str> = [if t.on { "on" } else { "off" }]
+    if t.bcast { flags.push("bcast") }
+    if t.optin { flags.push("optin"); if t.caching { flags.push("caching-yes") } }
+    if t.optout { flags.push("optout"); if t.caching { flags.push("caching-no") } }
+    if t.noloop { flags.push("noloop") }
+    if t.broken { flags.push("broken_redirect") }
+    pulse.resp.map(mut out, ses.resp, 3)
+    pulse.resp.bulk(mut out, "flags")
+    pulse.resp.set(mut out, ses.resp, flags.len())
+    for f in flags { pulse.resp.bulk_str(mut out, f) }
+    pulse.resp.bulk(mut out, "redirect")
+    pulse.resp.integer(mut out, redirected(t))
+    pulse.resp.bulk(mut out, "prefixes")
+    pulse.resp.array(mut out, t.prefixes.len())
+    for x in t.prefixes { pulse.resp.bulk(mut out, x.view_of()) }
+    .Continue
+}
+
+fn client_caching(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let t = ctx.clients[ses.slot].tracking
+    if !t.on {
+        return pulse.cmd.fail_with(mut out, "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled")
+    }
+    if pulse.cmd.name_is(p.arg(buf, 2), "YES") {
+        if !t.optin { return pulse.cmd.fail_with(mut out, "ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.") }
+    } else if pulse.cmd.name_is(p.arg(buf, 2), "NO") {
+        if !t.optout { return pulse.cmd.fail_with(mut out, "ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.") }
+    } else {
+        return pulse.cmd.reply_syntax(mut out)
+    }
+    ctx.clients[ses.slot].tracking.caching = true
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+/// The first of `have` that starts with `x`, or that `x` starts with.
+fn overlapping(x: Vec<u8>, have: [Vec<u8>]) -> Option<u64> {
+    for i in 0..have.len() {
+        let n = pulse.cmd.least(x.len(), have[i].len())
+        if x.view_of()[0..n].eq(have[i].view_of()[0..n]) { return .Some(i) }
+    }
+    .None
+}
+
+fn reply_overlap(mut out: std.bytes.Bytes, x: Vec<u8>, whose: str, other: Vec<u8>) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR Prefix '")
+    pulse.cmd.push_cstr(mut b, x.view_of())
+    b.push_str("' overlaps with ")
+    b.push_str(whose)
+    b.push_str(" prefix '")
+    pulse.cmd.push_cstr(mut b, other.view_of())
+    b.push_str("'. Prefixes for a single client must not overlap.")
+    pulse.cmd.fail_with(mut out, b.view_of())
+}
+
+fn client_tracking(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let wish = pulse.track.Tracking {}
+    let i: u64 = 3
+    while i < p.argc() {
+        let opt = p.arg(buf, i)
+        let more = i + 1 < p.argc()
+        if more && pulse.cmd.name_is(opt, "REDIRECT") {
+            i += 1
+            if wish.to != 0 { return pulse.cmd.fail_with(mut out, "ERR A client can only redirect to a single other client") }
+            let .Some(id) = pulse.cmd.parse_int(p.arg(buf, i)) else { return pulse.cmd.reply_not_integer(mut out) }
+            let .Some(slot) = ctx.client_by_id(id) else { return pulse.cmd.fail_with(mut out, "ERR The client ID you want redirect to does not exist") }
+            wish.to = id.to_u64()
+            wish.to_slot = slot
+        } else if more && pulse.cmd.name_is(opt, "PREFIX") {
+            i += 1
+            wish.prefixes.push(p.arg(buf, i).to_vec())
+        } else if pulse.cmd.name_is(opt, "BCAST") {
+            wish.bcast = true
+        } else if pulse.cmd.name_is(opt, "OPTIN") {
+            wish.optin = true
+        } else if pulse.cmd.name_is(opt, "OPTOUT") {
+            wish.optout = true
+        } else if pulse.cmd.name_is(opt, "NOLOOP") {
+            wish.noloop = true
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+        i += 1
+    }
+    let on = parse_switch(p.arg(buf, 2)) ?? return pulse.cmd.reply_syntax(mut out)
+    if !on {
+        pulse.track.stop(mut ctx, ses.slot)
+        ses.tracking = false
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    let old = ctx.clients[ses.slot].tracking
+    if !wish.bcast && wish.prefixes.len() > 0 { return pulse.cmd.fail_with(mut out, "ERR PREFIX option requires BCAST mode to be enabled") }
+    if old.on && old.bcast != wish.bcast {
+        return pulse.cmd.fail_with(mut out, "ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode.")
+    }
+    if wish.bcast && (wish.optin || wish.optout) { return pulse.cmd.fail_with(mut out, "ERR OPTIN and OPTOUT are not compatible with BCAST") }
+    if wish.optin && wish.optout { return pulse.cmd.fail_with(mut out, "ERR You can't specify both OPTIN mode and OPTOUT mode") }
+    if wish.optin && old.optout || wish.optout && old.optin {
+        return pulse.cmd.fail_with(mut out, "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode.")
+    }
+    for i in 0..wish.prefixes.len() {
+        let x = wish.prefixes[i]
+        if overlapping(x, old.prefixes.view_of()) is .Some(j) { return reply_overlap(mut out, x, "an existing", old.prefixes[j]) }
+        if overlapping(x, wish.prefixes.view_of()[i + 1..wish.prefixes.len()]) is .Some(j) { return reply_overlap(mut out, x, "another provided", wish.prefixes[i + 1 + j]) }
+    }
+    if wish.bcast && wish.prefixes.len() == 0 { wish.prefixes.push([]) }
+    pulse.track.start(mut ctx, mut ses, move wish)
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
 fn client_help(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     pulse.cmd.reply_lines(mut out, CLIENT_HELP)
 }
@@ -540,6 +672,9 @@ fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     ctx.remove_watches(ses.id)
     ses.watching = 0
     ses.resp = 2
+    ctx.clients[ses.slot].resp = 2
+    pulse.track.stop(mut ctx, ses.slot)
+    ses.tracking = false
     ctx.clients[ses.slot].name = []
     ses.db = 0
     let _ = ctx.db.use_db(0)

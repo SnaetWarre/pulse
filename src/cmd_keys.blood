@@ -689,6 +689,7 @@ fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         ctx.prop_default = true
         ctx.dirty += 1
     }
+    pulse.track.flushed(mut ctx, mut ses, mut out)
     pulse.resp.simple(mut out, "OK")
     .Continue
 }

@@ -301,6 +301,7 @@ fn run_apart(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     if quiet { ctx.db.set_quiet(true) }
     let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
     if quiet { ctx.db.set_quiet(false) }
+    if ses.tracking { pulse.track.remember(mut ctx, ses, p, buf, id) }
     act
 }
 
@@ -426,6 +427,8 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     .Some(id)
 }
 
+fn about_client(id: u64) -> bool { id > pulse.table.C_CLIENT && id <= pulse.table.C_CLIENT_TRACKING }
+
 /// The path for everything but a plain command from a client in no special state.
 fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, top: Option<u64>) -> Action {
     let before = out.len()
@@ -461,6 +464,8 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         if ses.multi { ses.multi_error = true }
         reply_unknown(mut out, p, buf)
     }
+    // CLIENT CACHING lasts until a command that isn't about the client itself, or the end of a MULTI.
+    if ses.tracking && !ses.multi && !ses.blocked && !about_client(ses.last_cmd) { ctx.clients[ses.slot].tracking.caching = false }
     if silent {
         if !shown { out.truncate(before) }
         if ses.loud.len() > 0 {
@@ -474,9 +479,9 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 }
 
 /// Whether nothing about the client or the server changes how a command runs: no MULTI, password,
-/// subscriptions, CLIENT REPLY or NO-TOUCH setting, or pause.
+/// subscriptions, CLIENT REPLY, NO-TOUCH or TRACKING setting, or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
-    !ses.multi && !ses.no_touch && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
+    !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
         && !ctx.password_set && !ctx.loading && ctx.pause_until_ms == 0
 }
 
