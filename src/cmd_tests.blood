@@ -238,10 +238,11 @@ test "set option errors" {
     expect(mut db, rq(["SET", "k", "v", "PX", "0"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
     expect(mut db, rq(["SET", "k", "v", "PX", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
     expect(mut db, rq(["SET", "k", "v", "PX", "9223372036854775807"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
-    // Options outside the supported set are syntax errors, even though Redis has them.
-    expect(mut db, rq(["SET", "k", "v", "KEEPTTL"]), 1000, b"-ERR syntax error\r\n")
-    expect(mut db, rq(["SET", "k", "v", "GET"]), 1000, b"-ERR syntax error\r\n")
-    expect(mut db, rq(["SET", "k", "v", "EXAT", "123"]), 1000, b"-ERR syntax error\r\n")
+    // KEEPTTL, GET and absolute expiry are supported.
+    expect(mut db, rq(["SET", "k", "v", "KEEPTTL"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "k", "v", "GET"]), 1000, b"$1\r\nv\r\n")
+    expect(mut db, rq(["SET", "k", "v", "EXAT", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["EXISTS", "k"]), 1000, b":0\r\n")
     expect(mut db, rq(["SET", "k", "v", "PXAT"]), 1000, b"-ERR syntax error\r\n")
     expect(mut db, rq(["SET", "k", "v", "PXAT", "2000", "PX", "5"]), 1000, b"-ERR syntax error\r\n")
     expect(mut db, rq(["SET", "k", "v", "PXAT", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
@@ -597,7 +598,7 @@ test "journal bytes for each writing command" {
     expect(mut db, rq(["SET", "fresh", "x", "NX"]), 1000, b"$-1\r\n")
     expect(mut db, rq(["SET", "nope", "x", "XX"]), 1000, b"$-1\r\n")
     expect(mut db, rq(["SET", "fresh", "x", "EX", "-1"]), 1000, b"-ERR invalid expire time in 'set' command\r\n")
-    expect(mut db, rq(["SET", "fresh", "x", "KEEPTTL"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SET", "fresh", "x", "KEEPTTL", "EX", "1"]), 1000, b"-ERR syntax error\r\n")
     assert db.journal.len() == 0
     // Raw command forms.
     expect(mut db, rq(["incr", "n"]), 1000, b":1\r\n")
