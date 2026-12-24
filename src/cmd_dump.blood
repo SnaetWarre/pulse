@@ -1,0 +1,328 @@
+/// DUMP and RESTORE: a value as bytes that Redis and Pulse can both read.
+namespace pulse.cmd_dump
+
+priv const MSG_SUM: str = "ERR DUMP payload version or checksum are wrong"
+priv const MSG_FORMAT: str = "ERR Bad data format"
+
+pub fn cmd_dump(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let k = p.arg(buf, 1)
+    let bytes: Vec<u8> = Vec.with_capacity(64)
+    if !write_key(mut ctx, k, now, mut bytes) {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
+    pulse.rdb.seal(mut bytes)
+    pulse.resp.bulk(mut out, bytes)
+    .Continue
+}
+
+/// Writes the type of the value at `k` and its bytes. Returns false when there is no such key.
+pub fn write_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64, mut out: Vec<u8>) -> bool {
+    let (kind, id) = ctx.db.look_any(k, now) ?? return false
+    match kind {
+        .Str => {
+            let v = try { ctx.db.get(k, now)? } catch { pulse.db.WrongType { .. } => return false }
+            out.push_byte(0)
+            pulse.rdb.write_string(mut out, v ?? [])
+        },
+        .List => {
+            out.push_byte(18)
+            let w = pulse.rdb.ListWriter.new()
+            let items = ctx.db.lists.at[id].items
+            for i in 0..items.len() { if items.get(i) is .Some(x) { w.push(x.view_of()) } }
+            w.finish(mut out)
+        },
+        .Hash | .Set => {
+            let h = ctx.db.hashes.at[id]
+            let n = h.map.len()
+            let values = kind == .Hash
+            if h.ints {
+                let xs: Vec<i64> = Vec.with_capacity(n)
+                for i in 0..n { xs.push(pulse.cmd.parse_int(h.map.at(i).0) ?? return false) }
+                xs.sort()
+                out.push_byte(11)
+                pulse.rdb.write_intset(mut out, xs)
+            } else if h.timed && !(values && h.big && !h.map.has_expiries()) {
+                let xs: Vec<pulse.rdb.HashField> = Vec.with_capacity(n)
+                for i in 0..n {
+                    let (field, value) = h.map.at(i)
+                    xs.push(pulse.rdb.HashField { field: field.to_vec(), value: value.to_vec(), expire_ms: h.map.expiry_at(i) })
+                }
+                out.push_byte(if h.big { if values { 24 } else { 35 } } else if values { 25 } else { 34 })
+                if h.big { pulse.rdb.write_timed(mut out, xs, values) } else { pulse.rdb.write_compact_timed(mut out, xs, values) }
+            } else if h.big {
+                out.push_byte(if values { 4 } else { 2 })
+                pulse.rdb.push_len(mut out, n)
+                for i in 0..n {
+                    let (field, value) = h.map.at(i)
+                    pulse.rdb.write_string(mut out, field)
+                    if values { pulse.rdb.write_string(mut out, value) }
+                }
+            } else {
+                let lp = pulse.rdb.lp_new()
+                for i in 0..n {
+                    let (field, value) = h.map.at(i)
+                    pulse.rdb.lp_push_bytes(mut lp, field)
+                    if values { pulse.rdb.lp_push_bytes(mut lp, value) }
+                }
+                out.push_byte(if values { 16 } else { 20 })
+                pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp))
+            }
+        },
+        .ZSet => {
+            let z = ctx.db.zsets.at[id]
+            let n = z.order.len()
+            // Redis writes a large one from the highest score down, which is the quickest to load.
+            let c = z.order.cursor_at(if z.big { n - 1 } else { 0 }) ?? return false
+            if z.big {
+                out.push_byte(5)
+                pulse.rdb.push_len(mut out, n)
+                for _ in 0..n {
+                    let (score, member) = c.prev(z.order) ?? break
+                    pulse.rdb.write_string(mut out, member)
+                    pulse.rdb.push_u64_le(mut out, score.to_bits())
+                }
+            } else {
+                let lp = pulse.rdb.lp_new()
+                let text: str = ""
+                for _ in 0..n {
+                    let (score, member) = c.next(z.order) ?? break
+                    pulse.rdb.lp_push_bytes(mut lp, member)
+                    text.clear()
+                    pulse.num.push_double(mut text, score)
+                    pulse.rdb.lp_push_bytes(mut lp, std.bytes.of_str(text))
+                }
+                out.push_byte(17)
+                pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp))
+            }
+        },
+        .Stream => pulse.rdb.write_value(mut out, .Stream(ctx.db.streams.at[id].export())),
+        .Array | .Json => return false,
+    }
+    true
+}
+
+pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let k = p.arg(buf, 1)
+    let (replace, absolute) = (false, false)
+    let idle: Option<i64> = .None
+    let freq: Option<i64> = .None
+    let i: u64 = 4
+    while i < p.argc() {
+        let o = p.arg(buf, i)
+        let more = i + 1 < p.argc()
+        if pulse.cmd.name_is(o, "REPLACE") { replace = true }
+        else if pulse.cmd.name_is(o, "ABSTTL") { absolute = true }
+        else if pulse.cmd.name_is(o, "IDLETIME") && more && freq is .None {
+            i += 1
+            let v = pulse.cmd.parse_int(p.arg(buf, i)) ?? return pulse.cmd.reply_not_integer(mut out)
+            if v < 0 { return pulse.cmd.fail_with(mut out, "ERR Invalid IDLETIME value, must be >= 0") }
+            idle = .Some(v)
+        } else if pulse.cmd.name_is(o, "FREQ") && more && idle is .None {
+            i += 1
+            let v = pulse.cmd.parse_int(p.arg(buf, i)) ?? return pulse.cmd.reply_not_integer(mut out)
+            if v < 0 || v > 255 { return pulse.cmd.fail_with(mut out, "ERR Invalid FREQ value, must be >= 0 and <= 255") }
+            freq = .Some(v)
+        } else { return pulse.cmd.reply_syntax(mut out) }
+        i += 1
+    }
+    let exists = ctx.db.look_any(k, now) is .Some(_)
+    if exists && !replace { return pulse.cmd.fail_with(mut out, "BUSYKEY Target key name already exists.") }
+    let at = pulse.cmd.parse_int(p.arg(buf, 2)) ?? return pulse.cmd.reply_not_integer(mut out)
+    if at < 0 { return pulse.cmd.fail_with(mut out, "ERR Invalid TTL value, must be >= 0") }
+    let payload = p.arg(buf, 3)
+    if !pulse.rdb.sealed(payload) { return pulse.cmd.fail_with(mut out, MSG_SUM) }
+    if at != 0 && !absolute { at = at.checked_add(now) ?? return pulse.cmd.fail_with(mut out, "ERR invalid expire time in 'restore' command") }
+    let v = try { read(ctx, payload)? } catch { pulse.rdb.Bad { .. } => return pulse.cmd.fail_with(mut out, MSG_FORMAT) }
+    // Loading the log happens at time 0, when nothing has expired.
+    if at != 0 && at <= now {
+        // It has expired already, so all that can happen is that the old key goes.
+        if ctx.db.remove(k, now) {
+            ctx.changed(k)
+            ctx.prop_start()
+            ctx.prop_array(2)
+            ctx.prop_bulk(b"DEL")
+            ctx.prop_bulk(k)
+            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
+        }
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    put(mut ctx, k, move v)
+    if at != 0 { let _ = ctx.db.set_expiry(k, at, now) }
+    ctx.db.set_access(k, idle, freq, now)
+    ctx.changed(k)
+    ctx.prop_start()
+    ctx.prop_array(if absolute || at == 0 { 5 } else { 6 })
+    ctx.prop_bulk(b"RESTORE")
+    ctx.prop_bulk(k)
+    ctx.prop_i64(at)
+    ctx.prop_bulk(payload)
+    ctx.prop_bulk(b"REPLACE")
+    if !(absolute || at == 0) { ctx.prop_bulk(b"ABSTTL") }
+    ctx.event(pulse.ctx.EV_GENERIC, "restore", k)
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+/// A value that is ready to be stored.
+enum Ready {
+    Str(Vec<u8>)
+    List(pulse.db.List)
+    Hash(ReadyHash)
+    ZSet(pulse.db.ZSet)
+    Stream(pulse.stream.Stream)
+}
+
+/// A hash, or a set.
+struct ReadyHash {
+    map: pulse.dict.Dict
+    set: bool
+    timed: bool = false
+    ints: bool = false
+    /// The length of the longest field or value.
+    longest: u64 = 0
+}
+
+fn ReadyHash.add(mut h: ReadyHash, field: [u8], value: [u8], expire_ms: i64) fails { pulse.rdb.Bad } {
+    if !h.map.set(field, value) { fail pulse.rdb.Bad {} }
+    if expire_ms != 0 { let _ = h.map.set_expiry(field, expire_ms) }
+    if field.len() > h.longest { h.longest = field.len() }
+    if value.len() > h.longest { h.longest = value.len() }
+    if h.ints && pulse.cmd.parse_int(field) is .None { h.ints = false }
+}
+
+fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
+    let kind = payload[0]
+    let key = ctx.db.dict_key()
+    let v = if kind == 16 || kind == 17 || kind == 18 || kind == 20 {
+        read_packed(ctx, payload[0..payload.len() - 10])?
+    } else { match pulse.rdb.decode_sealed(payload)? {
+        .Str(s) => Ready.Str(s),
+        .List(items) => {
+            let l = pulse.db.List {}
+            for x in items { pulse.cmd_list.push_item(mut l, x.clone(), false, ctx.list_lp_size) }
+            Ready.List(move l)
+        },
+        .Set(items) => {
+            let h = ReadyHash { map: pulse.dict.Dict.new(key), set: true, ints: items.len() <= ctx.set_max_ints }
+            for x in items { h.add(x, b"", 0)? }
+            Ready.Hash(move h)
+        },
+        .TimedSet(xs) => {
+            let h = ReadyHash { map: pulse.dict.Dict.new(key), set: true, timed: true }
+            for x in xs { h.add(x.field, b"", x.expire_ms)? }
+            Ready.Hash(move h)
+        },
+        .Hash(xs) => {
+            let h = ReadyHash { map: pulse.dict.Dict.new(key), set: false, timed: kind == 24 || kind == 25 }
+            for x in xs { h.add(x.field, x.value, x.expire_ms)? }
+            Ready.Hash(move h)
+        },
+        .ZSet(xs) => {
+            let z = pulse.db.empty_zset(key)
+            // Only the compact form drops the sign of a zero, so decide on the form first.
+            z.big = xs.len() > ctx.zset_max_entries
+            for x in xs { if x.member.len() > ctx.zset_max_value { z.big = true } }
+            for x in xs { add_scored(mut z, x.member, x.score)? }
+            Ready.ZSet(move z)
+        },
+        .Stream(sv) => {
+            let s = try { pulse.stream.Stream.import(key, sv)? } catch { pulse.stream.Broken { .. } => fail pulse.rdb.Bad {} }
+            return Ready.Stream(move s)
+        },
+    } }
+    // Only a stream may be empty.
+    let empty = match v {
+        .Str(_) | .Stream(_) => false,
+        .List(l) => l.items.len() == 0,
+        .Hash(h) => h.map.len() == 0,
+        .ZSet(z) => z.scores.len() == 0,
+    }
+    if empty { fail pulse.rdb.Bad {} }
+    v
+}
+
+fn add_scored(mut z: pulse.db.ZSet, member: [u8], score: f64) fails { pulse.rdb.Bad } {
+    if score != score || z.scores.contains(member) { fail pulse.rdb.Bad {} }
+    pulse.cmd_zset.zs_new(mut z, member, score, std.u64.MAX, std.u64.MAX)
+}
+
+/// Reads the forms that small values have, item by item.
+fn read_packed(ctx: pulse.ctx.Ctx, body: [u8]) -> Ready fails { pulse.rdb.Bad } {
+    let kind = body[0]
+    let r = pulse.rdb.Rd { d: body, i: 1 }
+    let (one, two): (Vec<u8>, Vec<u8>) = ([], [])
+    if kind == 18 {
+        let l = pulse.db.List {}
+        for _ in 0..pulse.rdb.rd_len(mut r)? {
+            let form = pulse.rdb.rd_len(mut r)?
+            let raw = pulse.rdb.rd_string(mut r)?
+            if form == 1 { pulse.cmd_list.push_item(mut l, move raw, false, ctx.list_lp_size); continue }
+            if form != 2 { fail pulse.rdb.Bad {} }
+            let w = pulse.rdb.Walk.open(raw)?
+            for _ in 0..w.n { pulse.cmd_list.push_item(mut l, w.next(mut one)?.bytes(raw, one).to_vec(), false, ctx.list_lp_size) }
+        }
+        if r.i != body.len() { fail pulse.rdb.Bad {} }
+        return .List(move l)
+    }
+    let raw = pulse.rdb.rd_string(mut r)?
+    if r.i != body.len() { fail pulse.rdb.Bad {} }
+    let w = pulse.rdb.Walk.open(raw)?
+    if kind != 20 && w.n % 2 != 0 { fail pulse.rdb.Bad {} }
+    let key = ctx.db.dict_key()
+    if kind == 17 {
+        let n = w.n / 2
+        let z = pulse.db.empty_zset(key)
+        z.big = n > ctx.zset_max_entries
+        let long = false
+        for _ in 0..n {
+            let (m, sc) = (w.next(mut one)?, w.next(mut two)?)
+            let member = m.bytes(raw, one)
+            let score = pulse.num.parse_double(sc.bytes(raw, two)) ?? fail pulse.rdb.Bad {}
+            if member.len() > ctx.zset_max_value { long = true }
+            add_scored(mut z, member, score)?
+        }
+        if long { z.big = true }
+        return .ZSet(move z)
+    }
+    let h = ReadyHash { map: pulse.dict.Dict.new(key), set: kind == 20 }
+    h.map.reserve(if kind == 20 { w.n } else { w.n / 2 })
+    if kind == 20 {
+        for _ in 0..w.n { h.add(w.next(mut one)?.bytes(raw, one), b"", 0)? }
+    } else {
+        for _ in 0..w.n / 2 {
+            let (field, value) = (w.next(mut one)?, w.next(mut two)?)
+            h.add(field.bytes(raw, one), value.bytes(raw, two), 0)?
+        }
+    }
+    .Hash(move h)
+}
+
+/// Gives the key `k` the value `v`, whatever it held.
+fn put(mut ctx: pulse.ctx.Ctx, k: [u8], move v: Ready) {
+    match move v {
+        .Str(s) => ctx.db.set(k, s, 0),
+        .List(l) => {
+            let id = ctx.db.replace(k, .List).id
+            ctx.db.lists.at[id] = move l
+        },
+        .Hash(h) => {
+            let n = h.map.len()
+            let (most, longest) = if h.set { (ctx.set_max_entries, ctx.set_max_value) } else { (ctx.hash_lp_entries, ctx.hash_lp_value) }
+            let id = ctx.db.replace(k, if h.set { .Set } else { .Hash }).id
+            ctx.db.hashes.at[id].ints = h.ints
+            ctx.db.hashes.at[id].timed = h.timed
+            ctx.db.hashes.at[id].big = !h.ints && (n > most || h.longest > longest)
+            ctx.db.hash_fill(id, move h.map)
+        },
+        .ZSet(z) => {
+            let id = ctx.db.replace(k, .ZSet).id
+            ctx.db.zsets.at[id] = move z
+        },
+        .Stream(s) => {
+            let id = ctx.db.replace(k, .Stream).id
+            ctx.db.streams.at[id] = move s
+        },
+    }
+}

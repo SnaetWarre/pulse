@@ -465,6 +465,8 @@ def diff_num(tool, r, results):
         b = struct.unpack("<Q", struct.pack("<d", x))[0]
         fcands.append((b, x))
     lines, refs = [], []
+    # A small sorted set would drop the sign of a zero.
+    r.cmd("CONFIG", "SET", "zset-max-listpack-entries", "0")
     for b, x in fcands:
         r.cmd("DEL", key)
         try:
@@ -492,6 +494,7 @@ def diff_num(tool, r, results):
                 examples.append(f"fmt {x!r}: ref {ref!r} got {gb!r}")
     for e in examples:
         print("  num mismatch:", e)
+    r.cmd("CONFIG", "SET", "zset-max-listpack-entries", "128")
     results.record("num", "format_double", len(fcands), mism)
 
     # INCRBYFLOAT-style binary80 formatting

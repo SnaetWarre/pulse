@@ -6,6 +6,8 @@ namespace pulse.rdb
 pub const RDB_VERSION: u32 = 17u32
 const MAX_BLOB: u64 = 536_870_912u64
 const MAX_LZF_RATIO: u64 = 300u64
+/// The last moment a field can expire.
+const MAX_EXPIRE: u64 = 0xffff_ffff_ffffu64
 
 /// Any malformed, truncated or unsupported RDB/DUMP input.
 @derive(Copy)
@@ -26,6 +28,8 @@ pub struct StreamEntry {
     pub id: StreamId
     pub fields: Vec<StreamField>
     pub deleted: bool = false
+    /// Whether a new node starts here.
+    pub starts: bool = false
 }
 
 @derive(Copy)
@@ -48,7 +52,8 @@ pub struct StreamGroup {
     pub entries_read: i64 = -1i64
     pub pel: Vec<StreamPel> = []
     pub consumers: Vec<StreamConsumer> = []
-    pub extra: u64 = 0u64
+    /// Pending entries that no consumer owns, in the order XNACK released them.
+    pub nacked: Vec<StreamId> = []
 }
 
 pub struct StreamIid {
@@ -91,6 +96,8 @@ pub enum Value {
     Str(Vec<u8>)
     List(Vec<Vec<u8>>)
     Set(Vec<Vec<u8>>)
+    /// A set of which members have expired or can expire. Its members are the fields.
+    TimedSet(Vec<HashField>)
     Hash(Vec<HashField>)
     ZSet(Vec<ZEntry>)
     Stream(StreamVal)
@@ -104,10 +111,11 @@ pub struct RdbEntry {
     pub expire_ms: i64 = 0i64
 }
 
+/// Reads a payload from the front.
 @derive(Copy)
-priv struct Rd {
-    d: [u8]
-    i: u64
+pub struct Rd {
+    pub d: [u8]
+    pub i: u64
 }
 
 priv struct LpItem {
@@ -118,14 +126,14 @@ priv struct LpItem {
 
 priv fn rd_remaining(r: Rd) -> u64 { r.d.len() - r.i }
 
-priv fn Rd.u8(mut r: Rd) -> u8 fails { Bad } {
+pub fn Rd.u8(mut r: Rd) -> u8 fails { Bad } {
     if r.i >= r.d.len() { fail Bad {} }
     let v = r.d[r.i]
     r.i += 1u64
     v
 }
 
-priv fn Rd.take(mut r: Rd, n: u64) -> [u8] fails { Bad } {
+pub fn Rd.take(mut r: Rd, n: u64) -> [u8] fails { Bad } {
     if n > rd_remaining(r) { fail Bad {} }
     let s = r.d[r.i..r.i + n]
     r.i += n
@@ -182,6 +190,11 @@ pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
     }
 }
 
+/// The low `n` bytes of `v`.
+priv fn push_le(mut out: Vec<u8>, v: i64, n: u64) {
+    for i in 0u64..n { out.push_byte((v.to_u64() >> (i * 8u64) & 255u64).to_u8()) }
+}
+
 @overflow(wrap)
 pub fn push_u32_le(mut out: Vec<u8>, v: u64) {
     out.push_byte((v & 255u64).to_u8())
@@ -208,7 +221,7 @@ pub fn push_u64_be(mut out: Vec<u8>, v: u64) {
     }
 }
 
-priv fn rd_len(mut r: Rd) -> u64 fails { Bad } {
+pub fn rd_len(mut r: Rd) -> u64 fails { Bad } {
     let b = r.u8()?
     let t = b >> 6u8
     if t == 0u8 { return (b & 0x3fu8).to_u64() }
@@ -228,7 +241,7 @@ priv fn rd_len(mut r: Rd) -> u64 fails { Bad } {
 }
 
 @overflow(wrap)
-fn push_len(mut out: Vec<u8>, v: u64) {
+pub fn push_len(mut out: Vec<u8>, v: u64) {
     if v < 64u64 {
         out.push_byte(v.to_u8())
     } else if v < 16384u64 {
@@ -248,7 +261,7 @@ priv fn int_bytes(v: i64) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
-priv fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
+pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
     if rd_remaining(r) == 0u64 { fail Bad {} }
     let b = r.d[r.i]
     if (b >> 6u8) == 3u8 {
@@ -403,6 +416,104 @@ priv fn lp_parse(data: [u8]) -> Vec<LpItem> fails { Bad } {
     out
 }
 
+/// Goes through the items of a listpack without copying them.
+@derive(Copy)
+pub struct Walk {
+    d: [u8]
+    at: u64
+    /// How many items there are.
+    pub n: u64
+}
+
+/// Checks the frame of a listpack. `Walk.next` checks each item, and that `n` is right.
+pub fn Walk.open(d: [u8]) -> Walk fails { Bad } {
+    let len = d.len()
+    if len < 7u64 || load_u32_le(d, 0u64).to_u64() != len || d[len - 1u64] != 0xffu8 { fail Bad {} }
+    let n = load_u16_le(d, 4u64).to_u64()
+    // The count is left out when it doesn't fit.
+    if n == 65535u64 {
+        n = 0u64
+        let digits: Vec<u8> = []
+        let w = Walk { d, at: 6u64, n: std.u64.MAX }
+        while w.at < len - 1u64 { let _ = w.next(mut digits)?; n += 1u64 }
+    }
+    if n > len { fail Bad {} }
+    Walk { d, at: 6u64, n }
+}
+
+/// Where an item is: in the listpack, or in `digits` when it is a number.
+@derive(Copy)
+pub struct Item {
+    number: bool
+    from: u64
+    to: u64
+}
+
+@inline(always)
+pub fn Item.bytes(it: Item, listpack: [u8], digits: [u8]) -> [u8] from { listpack, digits } {
+    if it.number { digits } else { listpack[it.from..it.to] }
+}
+
+/// The next item. Writes a number to `digits`.
+pub fn Walk.next(mut w: Walk, mut digits: Vec<u8>) -> Item fails { Bad } {
+    let limit = w.d.len() - 1u64
+    let i = w.at
+    // The longest header is that of an 8-byte number.
+    if i >= limit || w.n == 0u64 { fail Bad {} }
+    let b = w.d[i]
+    let head: u64 = 1u64
+    let body: u64 = 0u64
+    let (number, v) = (false, 0i64)
+    if b < 0x80u8 {
+        number = true
+        v = b.to_i64()
+    } else if b < 0xc0u8 {
+        body = (b & 0x3fu8).to_u64()
+    } else if b < 0xf0u8 {
+        head = 2u64
+        if i + 2u64 > limit { fail Bad {} }
+        if b < 0xe0u8 {
+            number = true
+            v = ((b & 0x1fu8).to_i64() << 8i64 | w.d[i + 1u64].to_i64()) << 51i64 >> 51i64
+        } else {
+            body = (b & 0x0fu8).to_u64() << 8u64 | w.d[i + 1u64].to_u64()
+        }
+    } else if b == 0xf0u8 {
+        head = 5u64
+        if i + 5u64 > limit { fail Bad {} }
+        body = load_u32_le(w.d, i + 1u64).to_u64()
+    } else if b <= 0xf4u8 {
+        let size: u64 = if b == 0xf4u8 { 8u64 } else { (b - 0xefu8).to_u64() }
+        head = 1u64 + size
+        if i + head > limit { fail Bad {} }
+        number = true
+        let bits: u64 = 0u64
+        for k in 0u64..size { bits = bits | w.d[i + 1u64 + k].to_u64() << (k * 8u64) }
+        let unused = 64u64 - size * 8u64
+        v = (bits << unused).to_i64() >> unused.to_i64()
+    } else {
+        fail Bad {}
+    }
+    let end = i + head + body
+    if end >= limit { fail Bad {} }
+    // Each item is followed by its size, for reading backwards.
+    let size = head + body
+    let back = lp_backlen_size(size)
+    if end + back > limit { fail Bad {} }
+    for k in 0u64..back {
+        let want = (size >> ((back - 1u64 - k) * 7u64) & 127u64).to_u8() | (if k > 0u64 { 0x80u8 } else { 0u8 })
+        if w.d[end + k] != want { fail Bad {} }
+    }
+    w.at = end + back
+    w.n -= 1u64
+    if w.n == 0u64 && w.at != limit { fail Bad {} }
+    if number {
+        digits.clear()
+        digits.push_i64(v)
+    }
+    Item { number, from: i + head, to: end }
+}
+
 priv fn lp_bytes(it: LpItem) -> Vec<u8> {
     if it.is_int { int_bytes(it.ival) } else { it.sval.clone() }
 }
@@ -420,12 +531,13 @@ priv fn lp_f64(it: LpItem) -> f64 fails { Bad } {
     v
 }
 
-priv struct LpBuilder {
+/// A listpack that is being written.
+pub struct LpBuilder {
     b: Vec<u8> = []
     items: u64 = 0u64
 }
 
-priv fn lp_new() -> LpBuilder {
+pub fn lp_new() -> LpBuilder {
     let b: Vec<u8> = Vec.with_capacity(64u64)
     let i: u64 = 0u64
     while i < 6u64 {
@@ -449,7 +561,7 @@ priv fn lp_append_backlen(mut lb: LpBuilder, n: u64) {
 }
 
 @overflow(wrap)
-priv fn lp_push_int(mut lb: LpBuilder, v: i64) {
+pub fn lp_push_int(mut lb: LpBuilder, v: i64) {
     let start = lb.b.len()
     if v >= 0i64 && v <= 127i64 {
         lb.b.push_byte(v.to_u8())
@@ -486,7 +598,11 @@ priv fn lp_push_int(mut lb: LpBuilder, v: i64) {
 }
 
 @overflow(wrap)
-priv fn lp_push_bytes(mut lb: LpBuilder, s: [u8]) {
+pub fn lp_push_bytes(mut lb: LpBuilder, s: [u8]) {
+    if s.len() <= 20u64 && pulse.num.parse_i64(s) is .Some(v) {
+        lp_push_int(mut lb, v)
+        return
+    }
     let start = lb.b.len()
     let n = s.len()
     if n <= 63u64 {
@@ -505,7 +621,7 @@ priv fn lp_push_bytes(mut lb: LpBuilder, s: [u8]) {
     lb.items += 1u64
 }
 
-priv fn lp_finish(mut lb: LpBuilder) -> Vec<u8> {
+pub fn lp_finish(mut lb: LpBuilder) -> Vec<u8> {
     lb.b.push_byte(0xffu8)
     let total = lb.b.len().to_u32()
     lb.b[0] = (total & 255u32).to_u8()
@@ -526,7 +642,7 @@ priv fn read_intset(raw: [u8]) -> Vec<Vec<u8>> fails { Bad } {
     let enc = load_u32_le(raw, 0u64).to_u64()
     let len = load_u32_le(raw, 4u64).to_u64()
     if enc != 2u64 && enc != 4u64 && enc != 8u64 { fail Bad {} }
-    if len > (raw.len() - 8u64) / enc { fail Bad {} }
+    if len == 0u64 || (raw.len() - 8u64) % enc != 0u64 || len != (raw.len() - 8u64) / enc { fail Bad {} }
     let out: Vec<Vec<u8>> = Vec.with_capacity(if len < 1024u64 { len } else { 1024u64 })
     let i: u64 = 0u64
     let p: u64 = 8u64
@@ -690,6 +806,8 @@ priv fn add_signed(a: u64, b: i64) -> Option<u64> {
 
 priv fn rd_stream(mut r: Rd) -> StreamVal fails { Bad } {
     let sv = StreamVal {}
+    // Entries of a node share their field names, and each gets a copy here.
+    let copied: u64 = 0u64
     let nlp = rd_len(mut r)?
     if nlp > rd_remaining(r) + 1u64 { fail Bad {} }
     let ni: u64 = 0u64
@@ -708,8 +826,10 @@ priv fn rd_stream(mut r: Rd) -> StreamVal fails { Bad } {
         if 3u64 + nf >= items.len() { fail Bad {} }
         let master_fields: Vec<Vec<u8>> = Vec.with_capacity(nf)
         let fi: u64 = 0u64
+        let names: u64 = 0u64
         while fi < nf {
             master_fields.push(lp_bytes(items[3u64 + fi]))
+            names += master_fields[fi].len()
             fi += 1u64
         }
         let term = lp_i64(items[3u64 + nf])?
@@ -726,8 +846,11 @@ priv fn rd_stream(mut r: Rd) -> StreamVal fails { Bad } {
             let is_del = (flags & 1i64) != 0i64
             let same = (flags & 2i64) != 0i64
             let idx = pi + 3u64
+            let starts = pi == pos
             let fields: Vec<StreamField> = Vec.with_capacity(if same { nf } else { 1u64 })
             if same {
+                copied += names
+                if copied > MAX_BLOB { fail Bad {} }
                 let k: u64 = 0u64
                 while k < nf {
                     if idx >= items.len() { fail Bad {} }
@@ -764,6 +887,7 @@ priv fn rd_stream(mut r: Rd) -> StreamVal fails { Bad } {
                 id: StreamId { ms: ems, seq: eseq },
                 fields,
                 deleted: is_del,
+                starts,
             })
             if is_del { parsed_del += 1i64 } else { parsed_live += 1i64 }
             pi = idx
@@ -823,14 +947,17 @@ priv fn rd_stream(mut r: Rd) -> StreamVal fails { Bad } {
             cs.push(StreamConsumer { name: cname, seen_time: seen, active_time: active, pel: cpel })
             ci += 1u64
         }
-        let extra = rd_len(mut r)?
+        let nn = rd_len(mut r)?
+        if nn > rd_remaining(r) / 16u64 { fail Bad {} }
+        let nacked: Vec<StreamId> = []
+        for _ in 0u64..nn { nacked.push(rd_id16(mut r)?) }
         sv.groups.push(StreamGroup {
             name,
             last_id: StreamId { ms: lms, seq: lseq },
             entries_read: eread,
             pel,
             consumers: cs,
-            extra,
+            nacked,
         })
         gi += 1u64
     }
@@ -1034,46 +1161,41 @@ priv fn read_value(mut r: Rd, typ: u8) -> Value fails { Bad } {
         while i < items.len() { v.push(lp_bytes(items[i].clone())); i += 1u64 }
         return Value.Set(v)
     }
-    if typ == 24u8 {
-        let me = r.take(8u64)?
-        let min_exp = load_u64_le(me, 0u64).to_i64()
+    if typ == 24u8 || typ == 35u8 {
+        let values = typ == 24u8
+        let first = load_u64_le(r.take(8u64)?, 0u64)
         let n = rd_len(mut r)?
-        if n > rd_remaining(r) / 3u64 + 1u64 { fail Bad {} }
+        if n > rd_remaining(r) { fail Bad {} }
         let v: Vec<HashField> = Vec.with_capacity(if n < 1024u64 { n } else { 1024u64 })
-        let i: u64 = 0u64
-        while i < n {
+        for _ in 0u64..n {
             let delta = rd_len(mut r)?
-            let f = rd_string(mut r)?
-            let val = rd_string(mut r)?
-            let expire: i64 = if delta == 0u64 { 0i64 } else {
-                if min_exp < 0i64 { fail Bad {} }
-                let add = delta - 1u64
-                let base = min_exp.to_u64()
-                if add > 0x7fff_ffff_ffff_ffffu64 - base { fail Bad {} }
-                (base + add).to_i64()
+            let field = rd_string(mut r)?
+            let value: Vec<u8> = if values { rd_string(mut r)? } else { [] }
+            let expire: u64 = 0u64
+            if delta != 0u64 {
+                expire = first.checked_add(delta - 1u64) ?? fail Bad {}
+                if expire > MAX_EXPIRE { fail Bad {} }
             }
-            v.push(HashField { field: f, value: val, expire_ms: expire })
-            i += 1u64
+            v.push(HashField { field, value, expire_ms: expire.to_i64() })
         }
-        return Value.Hash(v)
+        return if values { Value.Hash(v) } else { Value.TimedSet(v) }
     }
-    if typ == 25u8 {
-        let me = r.take(8u64)?
-        let min_exp = load_u64_le(me, 0u64).to_i64()
+    if typ == 25u8 || typ == 34u8 {
+        let values = typ == 25u8
+        let step: u64 = if values { 3u64 } else { 2u64 }
+        let _ = r.take(8u64)?
         let raw = rd_string(mut r)?
         let items = lp_parse(raw)?
-        if items.len() % 3u64 != 0u64 { fail Bad {} }
-        let v: Vec<HashField> = Vec.with_capacity(items.len() / 3u64)
+        if items.len() % step != 0u64 { fail Bad {} }
+        let v: Vec<HashField> = Vec.with_capacity(items.len() / step)
         let i: u64 = 0u64
         while i < items.len() {
-            let f = lp_bytes(items[i].clone())
-            let val = lp_bytes(items[i + 1u64].clone())
-            let ex = lp_i64(items[i + 2u64].clone())?
-            v.push(HashField { field: f, value: val, expire_ms: ex })
-            i += 3u64
+            let expire = lp_i64(items[i + step - 1u64])?
+            if expire < 0i64 || expire.to_u64() > MAX_EXPIRE { fail Bad {} }
+            v.push(HashField { field: lp_bytes(items[i]), value: if values { lp_bytes(items[i + 1u64]) } else { [] }, expire_ms: expire })
+            i += step
         }
-        let _ = min_exp
-        return Value.Hash(v)
+        return if values { Value.Hash(v) } else { Value.TimedSet(v) }
     }
     if typ == 27u8 {
         return Value.Stream(rd_stream(mut r)?)
@@ -1084,7 +1206,35 @@ priv fn read_value(mut r: Rd, typ: u8) -> Value fails { Bad } {
 // ---------------------------------------------------------------------------
 // Writers
 
-priv fn write_string(mut out: Vec<u8>, s: [u8]) {
+/// Writes a string: as a number when it reads as a small one, or compressed when that saves enough.
+pub fn write_string(mut out: Vec<u8>, s: [u8]) {
+    if s.len() <= 11u64 && pulse.num.parse_i64(s) is .Some(v) {
+        if v >= -128i64 && v <= 127i64 {
+            out.push_byte(0xc0u8)
+            push_le(mut out, v, 1u64)
+            return
+        }
+        if v >= -32768i64 && v <= 32767i64 {
+            out.push_byte(0xc1u8)
+            push_le(mut out, v, 2u64)
+            return
+        }
+        if v >= -2_147_483_648i64 && v <= 2_147_483_647i64 {
+            out.push_byte(0xc2u8)
+            push_le(mut out, v, 4u64)
+            return
+        }
+    }
+    if s.len() > 20u64 {
+        let small = pulse.lzf.compress(s)
+        if small.len() + 4u64 <= s.len() {
+            out.push_byte(0xc3u8)
+            push_len(mut out, small.len())
+            push_len(mut out, s.len())
+            out.push_bytes(small)
+            return
+        }
+    }
     push_len(mut out, s.len())
     out.push_bytes(s)
 }
@@ -1094,19 +1244,48 @@ priv fn write_id16(mut out: Vec<u8>, id: StreamId) {
     push_u64_be(mut out, id.seq)
 }
 
-@overflow(wrap)
-priv fn write_quicklist2_list(mut out: Vec<u8>, items: Vec<Vec<u8>>) {
-    // One packed node containing a listpack of all elements.
-    let lb = lp_new()
-    let i: u64 = 0u64
-    while i < items.len() {
-        lp_push_bytes(mut lb, items[i])
-        i += 1u64
+/// The bytes of a list node before a new one starts.
+const NODE_MAX: u64 = 8192u64
+
+/// Starts the nodes of a list. Items follow with `ListWriter.push`, and `finish` writes them.
+pub struct ListWriter {
+    nodes: u64 = 0u64
+    done: Vec<u8> = []
+    lp: LpBuilder
+}
+
+pub fn ListWriter.new() -> ListWriter { ListWriter { lp: lp_new() } }
+
+priv fn ListWriter.close(mut w: ListWriter) {
+    if w.lp.items == 0u64 { return }
+    push_len(mut w.done, 2u64)
+    write_string(mut w.done, lp_finish(mut w.lp))
+    w.nodes += 1u64
+    w.lp = lp_new()
+}
+
+pub fn ListWriter.push(mut w: ListWriter, item: [u8]) {
+    if item.len() > NODE_MAX {
+        w.close()
+        push_len(mut w.done, 1u64)
+        write_string(mut w.done, item)
+        w.nodes += 1u64
+        return
     }
-    let lp = lp_finish(mut lb)
-    push_len(mut out, 1u64)
-    push_len(mut out, 2u64)
-    write_string(mut out, lp)
+    if w.lp.items > 0u64 && w.lp.b.len() + item.len() + 8u64 > NODE_MAX { w.close() }
+    lp_push_bytes(mut w.lp, item)
+}
+
+pub fn ListWriter.finish(mut w: ListWriter, mut out: Vec<u8>) {
+    w.close()
+    push_len(mut out, w.nodes)
+    out.push_bytes(w.done)
+}
+
+priv fn write_quicklist2_list(mut out: Vec<u8>, items: Vec<Vec<u8>>) {
+    let w = ListWriter.new()
+    for x in items { w.push(x) }
+    w.finish(mut out)
 }
 
 priv fn push_lp_str(mut lb: LpBuilder, s: [u8]) {
@@ -1122,6 +1301,7 @@ priv fn safe_chunk_end(entries: Vec<StreamEntry>, base: u64, ne: u64, mid: Strea
     let limit = base + max_len
     while end < ne && end < limit {
         let e = entries[end]
+        if e.starts { break }
         if e.id.ms < mid.ms { break }
         if e.id.ms - mid.ms > 0x7fff_ffff_ffff_ffffu64 { break }
         let seq_ok = if e.id.seq >= mid.seq {
@@ -1276,7 +1456,8 @@ priv fn encode_stream(mut out: Vec<u8>, sv: StreamVal) {
             }
             ci += 1u64
         }
-        push_len(mut out, g.extra)
+        push_len(mut out, g.nacked.len())
+        for id in g.nacked { write_id16(mut out, id) }
         gi += 1u64
     }
     push_len(mut out, sv.idmp_duration)
@@ -1301,41 +1482,75 @@ priv fn encode_stream(mut out: Vec<u8>, sv: StreamVal) {
     push_len(mut out, sv.idmp_extra2)
 }
 
-@overflow(wrap)
-priv fn write_hash(mut out: Vec<u8>, hs: Vec<HashField>) {
-    let has_exp = false
-    let min_exp: u64 = 0xffff_ffff_ffff_ffffu64
-    let i: u64 = 0u64
-    while i < hs.len() {
-        let ex = hs[i].expire_ms
-        if ex > 0i64 {
-            has_exp = true
-            let eu = ex.to_u64()
-            if eu < min_exp { min_exp = eu }
-        }
-        i += 1u64
+/// The first expiry of `hs`, which the others are written as a distance from.
+priv fn first_expiry(hs: Vec<HashField>) -> i64 {
+    let first: i64 = 0i64
+    for h in hs { if h.expire_ms > 0i64 && (first == 0i64 || h.expire_ms < first) { first = h.expire_ms } }
+    first
+}
+
+pub fn write_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool) {
+    let first = first_expiry(hs)
+    push_u64_le(mut out, first.to_u64())
+    push_len(mut out, hs.len())
+    for h in hs {
+        push_len(mut out, if h.expire_ms > 0i64 { (h.expire_ms - first + 1i64).to_u64() } else { 0u64 })
+        write_string(mut out, h.field)
+        if values { write_string(mut out, h.value) }
     }
-    if !has_exp {
-        push_len(mut out, hs.len())
-        let j: u64 = 0u64
-        while j < hs.len() {
-            write_string(mut out, hs[j].field)
-            write_string(mut out, hs[j].value)
-            j += 1u64
-        }
+}
+
+priv fn write_hash(mut out: Vec<u8>, hs: Vec<HashField>) {
+    if first_expiry(hs) != 0i64 {
+        write_timed(mut out, hs, true)
         return
     }
-    push_u64_le(mut out, min_exp)
     push_len(mut out, hs.len())
-    let j: u64 = 0u64
-    while j < hs.len() {
-        let ex = hs[j].expire_ms
-        let delta: u64 = if ex > 0i64 { ex.to_u64() - min_exp + 1u64 } else { 0u64 }
-        push_len(mut out, delta)
-        write_string(mut out, hs[j].field)
-        write_string(mut out, hs[j].value)
-        j += 1u64
+    for h in hs {
+        write_string(mut out, h.field)
+        write_string(mut out, h.value)
     }
+}
+
+/// Fields with an expiry in one listpack, the first to expire in front.
+pub fn write_compact_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool) {
+    push_u64_le(mut out, first_expiry(hs).to_u64())
+    let order: Vec<(i64, u64)> = []
+    for i in 0u64..hs.len() {
+        let at = hs[i].expire_ms
+        order.push((if at > 0i64 { at } else { std.i64.MAX }, i))
+    }
+    order.sort()
+    let lb = lp_new()
+    for o in order {
+        let h = hs[o.1]
+        lp_push_bytes(mut lb, h.field)
+        if values { lp_push_bytes(mut lb, h.value) }
+        lp_push_int(mut lb, h.expire_ms)
+    }
+    write_string(mut out, lp_finish(mut lb))
+}
+
+/// A set of integers, which must be in order.
+pub fn write_intset(mut out: Vec<u8>, xs: Vec<i64>) {
+    let size: u64 = 2u64
+    for x in xs {
+        if x < -2_147_483_648i64 || x > 2_147_483_647i64 { size = 8u64 }
+        else if size < 4u64 && (x < -32768i64 || x > 32767i64) { size = 4u64 }
+    }
+    let b: Vec<u8> = Vec.with_capacity(8u64 + size * xs.len())
+    push_le(mut b, size.to_i64(), 4u64)
+    push_le(mut b, xs.len().to_i64(), 4u64)
+    for x in xs { push_le(mut b, x, size) }
+    write_string(mut out, b)
+}
+
+/// Ends a DUMP payload with the version and the checksum.
+pub fn seal(mut out: Vec<u8>) {
+    out.push_byte((RDB_VERSION & 255u32).to_u8())
+    out.push_byte((RDB_VERSION >> 8u32).to_u8())
+    let crc = pulse.crc.crc64(out)
+    push_u64_le(mut out, crc)
 }
 
 pub fn value_type(v: Value) -> u8 {
@@ -1343,6 +1558,7 @@ pub fn value_type(v: Value) -> u8 {
         .Str(_) => 0u8,
         .List(_) => 18u8,
         .Set(_) => 2u8,
+        .TimedSet(_) => 35u8,
         .Hash(hs) => {
             let i: u64 = 0u64
             while i < hs.len() {
@@ -1369,6 +1585,7 @@ pub fn write_value_body(mut out: Vec<u8>, v: Value) {
                 i += 1u64
             }
         },
+        .TimedSet(fields) => write_timed(mut out, fields, false),
         .Hash(fields) => write_hash(mut out, fields),
         .ZSet(entries) => {
             push_len(mut out, entries.len())
@@ -1393,22 +1610,30 @@ pub fn write_value(mut out: Vec<u8>, v: Value) {
 pub fn encode_dump(v: Value) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(64u64)
     write_value(mut out, v)
-    out.push_byte((RDB_VERSION & 255u32).to_u8())
-    out.push_byte(((RDB_VERSION >> 8u32) & 255u32).to_u8())
-    let crc = pulse.crc.crc64(out)
-    push_u64_le(mut out, crc)
+    seal(mut out)
     out
 }
 
-pub fn decode_dump(data: [u8]) -> Value fails { Bad } {
+/// Whether a DUMP payload has a version that can be read and the right checksum.
+pub fn sealed(data: [u8]) -> bool {
     let n = data.len()
-    if n < 11u64 { fail Bad {} }
-    let end = n - 8u64
-    let expected = load_u64_le(data, end)
-    let actual = pulse.crc.crc64(data[0..end])
-    if expected != actual { fail Bad {} }
-    let ver = data[end - 2u64].to_u32() | (data[end - 1u64].to_u32() << 8u32)
-    if ver > RDB_VERSION { fail Bad {} }
+    if n < 10u64 { return false }
+    let version = data[n - 10u64].to_u32() | data[n - 9u64].to_u32() << 8u32
+    if version > RDB_VERSION { return false }
+    // Redis writes no checksum when it is told not to.
+    let sum = load_u64_le(data, n - 8u64)
+    sum == 0u64 || sum == pulse.crc.crc64(data[0u64..n - 8u64])
+}
+
+pub fn decode_dump(data: [u8]) -> Value fails { Bad } {
+    if !sealed(data) { fail Bad {} }
+    decode_sealed(data)?
+}
+
+/// Reads a DUMP payload that `sealed` accepts.
+pub fn decode_sealed(data: [u8]) -> Value fails { Bad } {
+    let end = data.len() - 8u64
+    if end < 3u64 { fail Bad {} }
     let r = Rd { d: data[0..end - 2u64], i: 0u64 }
     let typ = r.u8()?
     let v = read_value(mut r, typ)?

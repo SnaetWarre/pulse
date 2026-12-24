@@ -123,7 +123,10 @@ Messages, expired-key events and waiting clients are served between two commands
 
 Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog and key commands.
 
-- `DUMP`, `RESTORE`, `RESTORE-ASKING` and `MIGRATE` are missing.
+- `MIGRATE` is missing.
+- `DUMP` gives the same value, but not always the same bytes. Compression can pick other matches, and large hashes, sets and streams can be cut or ordered differently. Redis can `RESTORE` what Pulse dumps, and the other way round.
+- `RESTORE` refuses more damaged payloads than Redis, such as one with bytes left over. Redis 8.12.2 can crash on those.
+- `RESTORE` of a small hash, set or sorted set takes 3 to 6 times as long as in Redis, about 9 to 24 microseconds for 100 items. Redis stores the packed bytes as they are, and Pulse builds its own tables.
 - `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
 - Set commands may return members in another order, which Redis leaves open. `SMEMBERS` on a small set of integers sorts them, as Redis does.
 - `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.

@@ -163,7 +163,7 @@ test "rdb streams roundtrip with groups and idempotency metadata" {
         last_id: StreamId { ms: 3u64, seq: 4u64 },
         entries_read: 2i64,
     }
-    g.extra = 1u64
+    g.nacked.push(StreamId { ms: 1u64, seq: 100u64 })
     g.pel.push(StreamPel {
         id: StreamId { ms: 1u64, seq: 1u64 },
         delivery_time: 1798078000123u64,
@@ -198,7 +198,7 @@ test "rdb streams roundtrip with groups and idempotency metadata" {
         assert out.groups.len() == 1u64
         assert out.groups[0].name.eq(b"grp")
         assert out.groups[0].entries_read == 2i64
-        assert out.groups[0].extra == 1u64
+        assert out.groups[0].nacked.len() == 1u64 && out.groups[0].nacked[0].seq == 100u64
         assert out.groups[0].pel.len() == 1u64
         assert out.groups[0].pel[0].delivery_time == 1798078000123u64
         assert out.groups[0].pel[0].delivery_count == 3u64
@@ -360,6 +360,31 @@ test "rdb legacy encodings" {
     let oldl: Vec<u8> = b"\x01\x02\x01a\x02hi"
     if decode_dump(wrap_dump(oldl))? is .List(xs) {
         assert xs.len() == 2u64 && xs[0].eq(b"a") && xs[1].eq(b"hi")
+    } else {
+        assert false
+    }
+}
+
+test "rdb reads what Redis 8.12.2 wrote for expiring members and released entries" {
+    // SADDEX sx PXAT 4102444800000 MEMBERS 1 m, then SADD sx plain.
+    let packed: Vec<u8> = b"\x22\x00\xd8\xc3\x2c\xbb\x03\x00\x00\x1d\x1d\x00\x00\x00\x04\x00\x81\x6d\x02\xf4\x00\xd8\xc3\x2c\xbb\x03\x00\x00\x09\x85plain\x06\x00\x01\xff"
+    if decode_dump(wrap_dump(packed))? is .TimedSet(xs) {
+        assert xs.len() == 2u64
+        assert xs[0].field.eq(b"m") && xs[0].expire_ms == 4_102_444_800_000i64
+        assert xs[1].field.eq(b"plain") && xs[1].expire_ms == 0i64
+        let out: Vec<u8> = [34u8]
+        write_compact_timed(mut out, xs, false)
+        assert out.view_of().eq(packed)
+    } else {
+        assert false
+    }
+    // One entry that was read and then released with XNACK.
+    let released: Vec<u8> = b"\x1b\x01\x10\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x1d\x1d\x00\x00\x00\x0a\x00\x01\x01\x00\x01\x01\x01\x81\x66\x02\x00\x01\x02\x01\x00\x01\x00\x01\x81\x76\x02\x04\x01\xff\x01\x01\x01\x01\x01\x00\x00\x01\x01\x01\x67\x01\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x01\x63\xa1\x9a\x7c\xa7\xa2\x01\x00\x00\xa1\x9a\x7c\xa7\xa2\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x40\x64\x40\x64\x00\x00\x00"
+    if decode_dump(wrap_dump(released))? is .Stream(sv) {
+        assert sv.groups[0].nacked.len() == 1u64 && sv.groups[0].nacked[0].seq == 1u64
+        let out: Vec<u8> = []
+        write_value(mut out, .Stream(sv))
+        assert out.view_of().eq(released)
     } else {
         assert false
     }

@@ -1,0 +1,156 @@
+/// Streams to and from the form that DUMP and RDB files have.
+namespace pulse.stream
+
+/// The contents of a stream don't fit together.
+@derive(Copy)
+pub struct Broken {}
+
+priv fn out_id(id: Id) -> pulse.rdb.StreamId { pulse.rdb.StreamId { ms: id.ms, seq: id.seq } }
+priv fn in_id(id: pulse.rdb.StreamId) -> Id { Id { ms: id.ms, seq: id.seq } }
+
+/// Everything in the stream, with groups, consumers and producers in the order of their names.
+pub fn Stream.export(s: Stream) -> pulse.rdb.StreamVal {
+    let v = pulse.rdb.StreamVal {
+        last_id: out_id(s.last),
+        first_id: out_id(s.first_id() ?? Id.min()),
+        max_deleted_entry_id: out_id(s.max_deleted),
+        entries_added: s.added,
+        idmp_duration: s.idmp_duration,
+        idmp_maxsize: s.idmp_maxsize,
+        idmp_extra1: s.iids_added,
+        idmp_extra2: s.iids_duplicates,
+    }
+    for bi in s.block_head..s.blocks.len() {
+        for slot in 0..s.blocks[bi].ids.len() {
+            let fields: Vec<pulse.rdb.StreamField> = []
+            Block.view_at(s.blocks[bi], slot).for_each_field(|name, value| {
+                fields.push(pulse.rdb.StreamField { field: name.to_vec(), value: value.to_vec() })
+            })
+            v.entries.push(pulse.rdb.StreamEntry { id: out_id(s.blocks[bi].ids[slot]), fields, deleted: !Block.is_alive(s.blocks[bi], slot), starts: slot == 0 })
+        }
+    }
+    for g in s.groups {
+        if !g.alive { continue }
+        let to = pulse.rdb.StreamGroup { name: g.name.clone(), last_id: out_id(g.last_delivered), entries_read: g.entries_read }
+        let free: Vec<(u64, Id)> = []
+        let _ = walk_range(g.pel, std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, p: Pending| -> () {
+            to.pel.push(pulse.rdb.StreamPel { id: out_id(id), delivery_time: p.delivery_time.to_u64(), delivery_count: p.count.to_u64() })
+            if p.owner == NO_CONSUMER { free.push((p.seq, id)) }
+        })
+        free.sort()
+        for f in free { to.nacked.push(out_id(f.1)) }
+        for c in g.consumers {
+            if !c.alive { continue }
+            let c2 = pulse.rdb.StreamConsumer { name: c.name.clone(), seen_time: c.seen.to_u64(), active_time: if c.active == 0 { std.u64.MAX } else { c.active.to_u64() } }
+            let _ = walk_range(c.pending, std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, _v: u8| -> () { c2.pel.push(out_id(id)) })
+            to.consumers.push(move c2)
+        }
+        to.consumers.sort_by(|a, b| a.name.cmp(b.name))
+        v.groups.push(move to)
+    }
+    v.groups.sort_by(|a, b| a.name.cmp(b.name))
+    for i in 0..s.producers.len() {
+        let p = s.producers.values_view()[i]
+        let to = pulse.rdb.StreamPid { pid: s.producers.keys_view()[i].clone() }
+        for j in 0..p.records.len() { if p.records.get(j) is .Some(r) { to.iids.push(pulse.rdb.StreamIid { iid: r.iid.clone(), id: out_id(r.stream_id) }) } }
+        if to.iids.len() > 0 { v.pids.push(move to) }
+    }
+    v.pids.sort_by(|a, b| a.pid.cmp(b.pid))
+    v
+}
+
+/// A time or a count. Redis writes them as signed numbers.
+priv fn signed(v: u64) -> i64 fails { Broken } {
+    if v > std.i64.MAX.to_u64() { fail Broken {} }
+    v.to_i64()
+}
+
+/// Drops the last block when all its entries are deleted.
+priv fn drop_empty_tail(mut s: Stream) {
+    if s.blocks.len() > 0 && s.blocks[s.blocks.len() - 1].alive == 0 { let _ = s.blocks.try_pop() }
+}
+
+pub fn Stream.import(key: std.crypto.SipKey, v: pulse.rdb.StreamVal) -> Stream fails { Broken } {
+    let s = Stream.new(key)
+    let newest = Id.min()
+    let args: Vec<FieldArg> = []
+    for e in v.entries {
+        let id = in_id(e.id)
+        if id <= newest { fail Broken {} }
+        newest = id
+        if e.starts || s.blocks.len() == 0 {
+            drop_empty_tail(mut s)
+            s.blocks.push(Block {})
+        }
+        let bi = s.blocks.len() - 1
+        args.clear()
+        for f in e.fields { args.push(FieldArg { name: f.field, value: f.value }) }
+        let same = Block.same_names(s.blocks[bi], args)
+        Block.append(mut s.blocks[bi], id, args, same)
+        if e.deleted { let slot = s.blocks[bi].ids.len() - 1; Block.mark_dead(mut s.blocks[bi], slot) } else { s.count += 1 }
+    }
+    drop_empty_tail(mut s)
+    s.last = in_id(v.last_id)
+    if s.count > 0 && newest > s.last { fail Broken {} }
+    s.max_deleted = in_id(v.max_deleted_entry_id)
+    let _ = signed(v.entries_added)?
+    s.added = v.entries_added
+    for g in v.groups {
+        if group_slot(s, g.name) is .Some(_) { fail Broken {} }
+        let to = new_group(key, g.name, in_id(g.last_id), g.entries_read)
+        let owner: std.BTreeMap<Id, u64> = std.BTreeMap.new<Id, u64>()
+        for c in g.consumers {
+            if consumer_slot(to, c.name) is .Some(_) { fail Broken {} }
+            let slot = ensure_consumer(mut to, c.name, signed(c.seen_time)?)
+            to.consumers[slot].active = if c.active_time == std.u64.MAX { 0 } else { signed(c.active_time)? }
+            for id in c.pel {
+                if owner.contains(in_id(id)) { fail Broken {} }
+                owner.insert(in_id(id), slot)
+            }
+        }
+        for id in g.nacked {
+            if owner.contains(in_id(id)) { fail Broken {} }
+            owner.insert(in_id(id), NO_CONSUMER)
+        }
+        if owner.len() != g.pel.len() { fail Broken {} }
+        // Oldest delivery first, then what was released in its own order.
+        let order: Vec<(i64, u64)> = []
+        let free: std.BTreeMap<Id, i64> = std.BTreeMap.new<Id, i64>()
+        for p in g.pel {
+            let at = signed(p.delivery_time)?
+            let id = in_id(p.id)
+            let slot = owner.get_cloned(id) ?? fail Broken {}
+            if slot == NO_CONSUMER { free.insert(id, signed(p.delivery_count)?) } else { order.push((at, order.len())) }
+        }
+        order.sort()
+        let owned: Vec<(Id, Pending)> = []
+        for p in g.pel {
+            let id = in_id(p.id)
+            let slot = owner.get_cloned(id) ?? fail Broken {}
+            if slot != NO_CONSUMER { owned.push((id, Pending { owner: slot, delivery_time: signed(p.delivery_time)?, count: signed(p.delivery_count)? })) }
+        }
+        for o in order {
+            let (id, p) = owned[o.1]
+            if to.pel.contains(id) { fail Broken {} }
+            pel_insert(mut to, id, p)
+        }
+        for id in g.nacked {
+            let count = free.get_cloned(in_id(id)) ?? fail Broken {}
+            pel_insert(mut to, in_id(id), Pending { owner: NO_CONSUMER, delivery_time: 0, count })
+        }
+        s.group_index.insert(g.name.clone(), s.groups.len())
+        s.groups.push(move to)
+    }
+    if v.idmp_duration == 0 || v.idmp_maxsize == 0 { fail Broken {} }
+    s.idmp_duration = v.idmp_duration
+    s.idmp_maxsize = v.idmp_maxsize
+    for p in v.pids {
+        for r in p.iids {
+            if idmp_lookup(s, p.pid, r.iid) is .Some(_) { fail Broken {} }
+            idmp_put(mut s, p.pid, r.iid.clone(), in_id(r.id), time_of(in_id(r.id)))
+        }
+    }
+    s.iids_added = v.idmp_extra1
+    s.iids_duplicates = v.idmp_extra2
+    s
+}

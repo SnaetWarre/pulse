@@ -3411,6 +3411,88 @@ def aof_hyperloglog_restart(ctx):
         ctx.check("same_bytes", after == before, f"differs: {[k for k, a, b in zip(keys, after, before) if a != b]}")
 
 
+@test(
+    "dump_restore_all_types",
+    checks=("restored", "expiry", "bad_payload_keeps_key", "restart"),
+    pulse_only=True,
+    timeout=40,
+)
+def dump_restore_all_types(ctx):
+    path = os.path.join(ctx.tmpdir, "restore.aof")
+    srv = ctx.start_pulse(aof=path)
+    far = "4102444800000"
+    look = {
+        "str": ("GET",), "num": ("GET",), "list": ("LRANGE", "0", "-1"), "long": ("LRANGE", "0", "-1"),
+        "ints": ("SMEMBERS",), "set": ("SMEMBERS",), "timed": ("SPEXPIRETIME", "MEMBERS", "2", "m", "p"),
+        "hash": ("HGETALL",), "big": ("HGETALL",), "hx": ("HPEXPIRETIME", "FIELDS", "2", "f", "g"),
+        "z": ("ZRANGE", "0", "-1", "WITHSCORES"), "zbig": ("ZRANGE", "0", "-1", "WITHSCORES"),
+        "x": ("XRANGE", "-", "+"),
+    }
+
+    def state(c, prefix):
+        out = {}
+        for k, (cmd, *rest) in look.items():
+            v = c.command(cmd, prefix + k, *rest)[0]
+            out[k] = (v, c.command("OBJECT", "ENCODING", prefix + k)[0])
+        out["groups"] = c.command("XPENDING", prefix + "x", "g", "-", "+", "10", "nobody")[0]
+        out["pending"] = re.sub(rb":\d{2,}", b":n", c.command("XPENDING", prefix + "x", "g", "-", "+", "10")[0])
+        return out
+
+    with ctx.conn(srv) as c:
+        c.command("SET", "str", "ab" * 500)
+        c.command("SET", "num", "-70000")
+        c.command("RPUSH", "list", "a", "-1", "4095", "-4097", "40000", "9000000", "3000000000", "-9223372036854775808", "")
+        c.command("RPUSH", "long", "z" * 9000, *(f"item{i}" for i in range(3000)))
+        c.command("SADD", "ints", "3", "70000", "-1")
+        c.command("SADD", "set", "a", "b", "1")
+        c.command("SADDEX", "timed", "PXAT", far, "MEMBERS", "1", "m")
+        c.command("SADD", "timed", "p")
+        c.command("HSET", "hash", "f", "v", "n", "12")
+        c.command("HSET", "big", "f", "v" * 100, "g", "1")
+        c.command("HSET", "hx", "f", "v", "g", "w")
+        c.command("HPEXPIREAT", "hx", far, "FIELDS", "1", "f")
+        c.command("ZADD", "z", "1", "a", "2.5", "b", "inf", "c", "-0", "d")
+        c.command("ZADD", "zbig", *(x for i in range(200) for x in (str(i / 3), f"m{i}")))
+        for i in ("1-1", "1-2", "5-0"):
+            c.command("XADD", "x", i, "f", i, "g", "7")
+        c.command("XADD", "x", "6-0", "other", "v")
+        c.command("XGROUP", "CREATE", "x", "g", "0")
+        c.command("XREADGROUP", "GROUP", "g", "c", "COUNT", "2", "STREAMS", "x", ">")
+        c.command("XNACK", "x", "g", "FAIL", "IDS", "1", "1-2")
+        c.command("XDEL", "x", "5-0")
+        for k in look:
+            payload = c.command("DUMP", k)[1][1]
+            expect_raw(c, ("RESTORE", "r:" + k, "0", payload), b"+OK\r\n")
+        want = state(c, "")
+        got = state(c, "r:")
+        ctx.check("restored", got == want, f"differ: {[(k, want[k], got[k]) for k in want if want[k] != got[k]]!r}"[:600])
+        payload = c.command("DUMP", "str")[1][1]
+        expect_raw(c, ("RESTORE", "r:str", "100000", payload, "REPLACE"), b"+OK\r\n")
+        ttl = _c_ttl(c, "r:str")
+        ctx.check("expiry", 95 <= ttl <= 100, f"ttl={ttl}")
+        # The checksum is right, but the set has the same member twice.
+        twice = b"\x02\x02\x01a\x01a\x11\x00"
+        twice += crc64_jones(twice).to_bytes(8, "little")
+        raw = c.command("RESTORE", "r:list", "0", twice, "REPLACE")[0]
+        kept = c.command("LLEN", "r:list")[0]
+        ctx.check("bad_payload_keeps_key", raw == b"-ERR Bad data format\r\n" and kept == b":9\r\n", f"{raw!r} {kept!r}")
+        before = state(c, "r:")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        after = state(c, "r:")
+        ctx.check("restart", after == before and 90 <= _c_ttl(c, "r:str") <= 100, f"differ: {[k for k in after if after[k] != before[k]]}")
+
+
+def crc64_jones(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x95AC9329AC4BC9B5 if crc & 1 else 0)
+    return crc
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pulse integration tests")
     group = ap.add_mutually_exclusive_group(required=True)
