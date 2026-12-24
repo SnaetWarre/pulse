@@ -1,0 +1,627 @@
+/// Small line-oriented driver for tests/codec_diff.py. Each input line is tab-separated:
+/// `module<TAB>op<TAB>hex-arg...`; each output line is `ok ...` or `err`.
+namespace pulse.tools
+
+priv fn hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8).to_i32() + 10i32 }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8).to_i32() + 10i32 }
+    -1i32
+}
+
+priv fn unhex(s: [u8]) -> Option<Vec<u8>> {
+    if s.len() % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let a = hex_val(s[i])
+        let b = hex_val(s[i + 1u64])
+        if a < 0i32 || b < 0i32 { return .None }
+        out.push((a * 16i32 + b).to_u8())
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn push_hex(mut out: Vec<u8>, d: [u8]) {
+    let digits = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < d.len() {
+        let b = d[i]
+        out.push(digits.byte(((b >> 4u8) & 15u8).to_u64()))
+        out.push(digits.byte((b & 15u8).to_u64()))
+        i += 1u64
+    }
+}
+
+priv fn push_hex_u64(mut out: Vec<u8>, v: u64, width: u64) {
+    let digits = "0123456789abcdef"
+    let i: u64 = width
+    while i > 0u64 {
+        i -= 1u64
+        out.push(digits.byte(((v >> (i * 4u64)) & 15u64)))
+    }
+}
+
+priv fn eq(a: [u8], b: str) -> bool {
+    if a.len() != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_byte(d: [u8], b: u8, from: u64) -> u64 {
+    let i = from
+    while i < d.len() {
+        if d[i] == b { return i }
+        i += 1u64
+    }
+    d.len()
+}
+
+priv fn u64_from_le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64()
+        | (d[at + 1u64].to_u64() << 8u64)
+        | (d[at + 2u64].to_u64() << 16u64)
+        | (d[at + 3u64].to_u64() << 24u64)
+        | (d[at + 4u64].to_u64() << 32u64)
+        | (d[at + 5u64].to_u64() << 40u64)
+        | (d[at + 6u64].to_u64() << 48u64)
+        | (d[at + 7u64].to_u64() << 56u64)
+}
+
+priv fn f64_from_le(d: [u8], at: u64) -> f64 {
+    std.f64.from_bits(u64_from_le(d, at))
+}
+
+priv fn parse_unit_arg(f: [u8]) -> pulse.geo.Unit {
+    if f.len() > 0u64 && (f[0] == 107u8 || f[0] == 75u8) { return .Kilometers }
+    if f.len() > 0u64 && (f[0] == 109u8 || f[0] == 77u8) && f.len() > 1u64 && (f[1] == 105u8 || f[1] == 73u8) { return .Miles }
+    if f.len() > 0u64 && (f[0] == 102u8 || f[0] == 70u8) { return .Feet }
+    .Meters
+}
+
+priv fn print_value(mut out: Vec<u8>, v: pulse.rdb.Value) {
+    match v {
+        .Str(s) => { out.push_str("str:"); push_hex(mut out, s) },
+        .List(xs) => {
+            out.push_str("list")
+            let i: u64 = 0u64
+            while i < xs.len() { out.push_byte(58u8); push_hex(mut out, xs[i]); i += 1u64 }
+        },
+        .Set(xs) => {
+            out.push_str("set")
+            let i: u64 = 0u64
+            while i < xs.len() { out.push_byte(58u8); push_hex(mut out, xs[i]); i += 1u64 }
+        },
+        .Hash(fs) => {
+            out.push_str("hash")
+            let i: u64 = 0u64
+            while i < fs.len() {
+                out.push_byte(58u8); push_hex(mut out, fs[i].field)
+                out.push_byte(61u8); push_hex(mut out, fs[i].value)
+                out.push_byte(64u8); out.push_i64(fs[i].expire_ms)
+                i += 1u64
+            }
+        },
+        .ZSet(zs) => {
+            out.push_str("zset")
+            let i: u64 = 0u64
+            while i < zs.len() {
+                out.push_byte(58u8); push_hex(mut out, zs[i].member)
+                out.push_byte(61u8); out.push_u64(zs[i].score.to_bits())
+                i += 1u64
+            }
+        },
+        .Stream(sv) => {
+            out.push_str("stream:")
+            out.push_u64(sv.entries.len())
+            out.push_byte(58u8); out.push_u64(sv.last_id.ms); out.push_byte(45u8); out.push_u64(sv.last_id.seq)
+        },
+    }
+}
+
+priv fn run_line(line: [u8], mut out: Vec<u8>, mut hlls: Map<Vec<u8>, Vec<u8>>) {
+    let n = line.len()
+    let a0: u64 = 0u64
+    let e0: u64 = 0u64
+    while e0 < n && line[e0] != 9u8 { e0 += 1u64 }
+    let f0 = line[a0..e0]
+    let a1: u64 = if e0 < n { e0 + 1u64 } else { n }
+    let e1: u64 = a1
+    while e1 < n && line[e1] != 9u8 { e1 += 1u64 }
+    let f1 = line[a1..e1]
+    let a2: u64 = if e1 < n { e1 + 1u64 } else { n }
+    let e2: u64 = a2
+    while e2 < n && line[e2] != 9u8 { e2 += 1u64 }
+    let f2 = line[a2..e2]
+    let a3: u64 = if e2 < n { e2 + 1u64 } else { n }
+    let e3: u64 = a3
+    while e3 < n && line[e3] != 9u8 { e3 += 1u64 }
+    let f3 = line[a3..e3]
+    let a4: u64 = if e3 < n { e3 + 1u64 } else { n }
+    let e4: u64 = a4
+    while e4 < n && line[e4] != 9u8 { e4 += 1u64 }
+    let f4 = line[a4..e4]
+
+    if eq(f0, "num") && eq(f1, "parse_i64") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if pulse.num.parse_i64(d) is .Some(v) {
+            out.push_str("ok ")
+            out.push_i64(v)
+            out.push_byte(10u8)
+        } else { out.push_str("err\n") }
+    } else if eq(f0, "num") && eq(f1, "parse_u64") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if pulse.num.parse_u64(d) is .Some(v) {
+            out.push_str("ok ")
+            out.push_u64(v)
+            out.push_byte(10u8)
+        } else { out.push_str("err\n") }
+    } else if eq(f0, "num") && eq(f1, "parse_double") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if pulse.num.parse_double(d) is .Some(v) {
+            out.push_str("ok ")
+            push_hex_u64(mut out, v.to_bits(), 16u64)
+            out.push_byte(10u8)
+        } else { out.push_str("err\n") }
+    } else if eq(f0, "num") && eq(f1, "format_double") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if d.len() != 8u64 { out.push_str("err\n"); return }
+        let bits: u64 = d[0].to_u64() | (d[1].to_u64() << 8u64) | (d[2].to_u64() << 16u64) | (d[3].to_u64() << 24u64) | (d[4].to_u64() << 32u64) | (d[5].to_u64() << 40u64) | (d[6].to_u64() << 48u64) | (d[7].to_u64() << 56u64)
+        let s = pulse.num.format_double(std.f64.from_bits(bits))
+        out.push_str("ok ")
+        push_hex(mut out, s)
+        out.push_byte(10u8)
+    } else if eq(f0, "num") && eq(f1, "incr_float") {
+        let .Some(a) = unhex(f2) else { out.push_str("err\n"); return }
+        let .Some(b) = unhex(f3) else { out.push_str("err\n"); return }
+        let s: str = ""
+        match pulse.num.incr_float(a, b, mut s) {
+            .Ok => {
+                out.push_str("ok ")
+                push_hex(mut out, s)
+                out.push_byte(10u8)
+            },
+            .BadFloat => out.push_str("bad\n"),
+            .NotFinite => out.push_str("notfinite\n"),
+        }
+    } else if eq(f0, "num") && eq(f1, "format_ext") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if pulse.num.parse_ext(d) is .Some(v) {
+            let s: str = ""
+            pulse.num.push_ext_decimal(mut s, v)
+            out.push_str("ok ")
+            push_hex(mut out, s)
+            out.push_byte(10u8)
+        } else { out.push_str("err\n") }
+    } else if eq(f0, "rdb") && eq(f1, "roundtrip_dump") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        let v = try {
+            pulse.rdb.decode_dump(d)?
+        } catch { pulse.rdb.Bad { .. } => { out.push_str("bad\n"); return } }
+        let enc = pulse.rdb.encode_dump(v)
+        out.push_str("ok ")
+        push_hex(mut out, enc)
+        out.push_byte(10u8)
+    } else if eq(f0, "rdb") && eq(f1, "roundtrip_rdb") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        let entries = try {
+            pulse.rdb.read_rdb(d)?
+        } catch { pulse.rdb.Bad { .. } => { out.push_str("bad\n"); return } }
+        let enc = pulse.rdb.encode_rdb(entries)
+        out.push_str("ok ")
+        push_hex(mut out, enc)
+        out.push_byte(10u8)
+    } else if eq(f0, "rdb") && eq(f1, "decode_dump_info") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        let v = try {
+            pulse.rdb.decode_dump(d)?
+        } catch { pulse.rdb.Bad { .. } => { out.push_str("bad\n"); return } }
+        out.push_str("ok ")
+        print_value(mut out, v)
+        out.push_byte(10u8)
+    } else if eq(f0, "lzf") && eq(f1, "compress") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        let z = pulse.lzf.compress(d)
+        out.push_str("ok ")
+        push_hex(mut out, z)
+        out.push_byte(10u8)
+    } else if eq(f0, "lzf") && eq(f1, "decompress") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        let ln = pulse.num.parse_u64(f3) ?? { out.push_str("err\n"); return }
+        if ln > 67_108_864u64 { out.push_str("err\n"); return }
+        let o: Vec<u8> = Vec.with_capacity(ln)
+        o.resize_u8(ln, 0u8)
+        if pulse.lzf.decompress(d, mut o) is .Some(n) {
+            out.push_str("ok ")
+            push_hex(mut out, o[0..n])
+            out.push_byte(10u8)
+        } else { out.push_str("nil\n") }
+    } else if eq(f0, "bits") && eq(f1, "popcount") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        out.push_str("ok ")
+        out.push_u64(pulse.bits.popcount(d))
+        out.push_byte(10u8)
+    } else if eq(f0, "bits") && eq(f1, "bitcount") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        // f3 = start,end,bitmode
+        let c1 = find_byte(f3, 44u8, 0u64)
+        if c1 >= f3.len() { out.push_str("err\n"); return }
+        let c2 = find_byte(f3, 44u8, c1 + 1u64)
+        if c2 >= f3.len() { out.push_str("err\n"); return }
+        let st = pulse.num.parse_i64(f3[0..c1]) ?? { out.push_str("err\n"); return }
+        let en = pulse.num.parse_i64(f3[c1 + 1u64..c2]) ?? { out.push_str("err\n"); return }
+        let bm = (pulse.num.parse_u64(f3[c2 + 1u64..]) ?? 99u64) == 1u64
+        out.push_str("ok ")
+        out.push_u64(pulse.bits.bitcount_range(d, st, en, bm))
+        out.push_byte(10u8)
+    } else if eq(f0, "bits") && eq(f1, "bitpos") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        // f3 = bit,start,end,end_given,bitmode
+        let c1 = find_byte(f3, 44u8, 0u64)
+        if c1 >= f3.len() { out.push_str("err\n"); return }
+        let c2 = find_byte(f3, 44u8, c1 + 1u64)
+        if c2 >= f3.len() { out.push_str("err\n"); return }
+        let c3 = find_byte(f3, 44u8, c2 + 1u64)
+        if c3 >= f3.len() { out.push_str("err\n"); return }
+        let c4 = find_byte(f3, 44u8, c3 + 1u64)
+        if c4 >= f3.len() { out.push_str("err\n"); return }
+        let bit = pulse.num.parse_i64(f3[0..c1]) ?? { out.push_str("err\n"); return }
+        let st = pulse.num.parse_i64(f3[c1 + 1u64..c2]) ?? { out.push_str("err\n"); return }
+        let en = pulse.num.parse_i64(f3[c2 + 1u64..c3]) ?? { out.push_str("err\n"); return }
+        let eg = (pulse.num.parse_u64(f3[c3 + 1u64..c4]) ?? 0u64) != 0u64
+        let bm = (pulse.num.parse_u64(f3[c4 + 1u64..]) ?? 0u64) != 0u64
+        let unit_kind: pulse.bits.BitUnit = if bm { .Bit } else { .Byte }
+        out.push_str("ok ")
+        out.push_i64(pulse.bits.bitpos(d, bit.to_u8(), st, en, eg, unit_kind))
+        out.push_byte(10u8)
+    } else if eq(f0, "bits") && eq(f1, "bitop") {
+        // f2 op name, f3 comma-separated source hex values
+        let op: pulse.bits.BitOp = if eq(f2, "and") { .And }
+            else if eq(f2, "or") { .Or }
+            else if eq(f2, "xor") { .Xor }
+            else if eq(f2, "not") { .Not }
+            else if eq(f2, "diff") { .Diff }
+            else if eq(f2, "diff1") { .Diff1 }
+            else if eq(f2, "andor") { .Andor }
+            else if eq(f2, "one") { .One }
+            else { out.push_str("err\n"); return }
+        let srcs: Vec<Vec<u8>> = Vec.with_capacity(8u64)
+        let p: u64 = 0u64
+        let n = f3.len()
+        while p <= n {
+            let q = if p < n { find_byte(f3, 44u8, p) } else { n }
+            if q > p {
+                if eq(f3[p..q], "-") {
+                    let e: Vec<u8> = []
+                    srcs.push(move e)
+                } else {
+                    let .Some(d) = unhex(f3[p..q]) else { out.push_str("err\n"); return }
+                    srcs.push(move d)
+                }
+            }
+            if q >= n { break }
+            p = q + 1u64
+        }
+        let views: Vec<[u8]> = Vec.with_capacity(srcs.len())
+        let si: u64 = 0u64
+        while si < srcs.len() {
+            views.push(srcs[si].view_of())
+            si += 1u64
+        }
+        let res = pulse.bits.bitop(op, views)
+        out.push_str("ok ")
+        push_hex(mut out, res)
+        out.push_byte(10u8)
+    } else if eq(f0, "bits") && eq(f1, "bf_get") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        // f3 = offset,width,signed
+        let c1 = find_byte(f3, 44u8, 0u64)
+        let c2 = if c1 < f3.len() { find_byte(f3, 44u8, c1 + 1u64) } else { f3.len() }
+        if c1 >= f3.len() || c2 >= f3.len() { out.push_str("err\n"); return }
+        let off = pulse.num.parse_u64(f3[0..c1]) ?? { out.push_str("err\n"); return }
+        let width = pulse.num.parse_u64(f3[c1 + 1u64..c2]) ?? { out.push_str("err\n"); return }
+        let sgn = (pulse.num.parse_u64(f3[c2 + 1u64..]) ?? 0u64) != 0u64
+        if pulse.bits.bitfield_get(d, off, width.to_u8(), sgn) is .Some(v) {
+            out.push_str("ok ")
+            out.push_i64(v)
+            out.push_byte(10u8)
+        } else { out.push_str("nil\n") }
+    } else if (eq(f0, "bits") && eq(f1, "bf_set")) || (eq(f0, "bits") && eq(f1, "bf_incr")) {
+        let is_incr = eq(f1, "bf_incr")
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        // f3 = offset,width,signed,value,overflow
+        let c1 = find_byte(f3, 44u8, 0u64)
+        if c1 >= f3.len() { out.push_str("err\n"); return }
+        let c2 = find_byte(f3, 44u8, c1 + 1u64)
+        if c2 >= f3.len() { out.push_str("err\n"); return }
+        let c3 = find_byte(f3, 44u8, c2 + 1u64)
+        if c3 >= f3.len() { out.push_str("err\n"); return }
+        let c4 = find_byte(f3, 44u8, c3 + 1u64)
+        if c4 >= f3.len() { out.push_str("err\n"); return }
+        let off = pulse.num.parse_u64(f3[0..c1]) ?? { out.push_str("err\n"); return }
+        let width = pulse.num.parse_u64(f3[c1 + 1u64..c2]) ?? { out.push_str("err\n"); return }
+        let sgn = (pulse.num.parse_u64(f3[c2 + 1u64..c3]) ?? 0u64) != 0u64
+        let val = pulse.num.parse_i64(f3[c3 + 1u64..c4]) ?? { out.push_str("err\n"); return }
+        let ovs = f3[c4 + 1u64..]
+        let ov: pulse.bits.Overflow = if eq(ovs, "wrap") || eq(ovs, "WRAP") { .Wrap }
+            else if eq(ovs, "sat") || eq(ovs, "SAT") { .Sat }
+            else if eq(ovs, "fail") || eq(ovs, "FAIL") { .Fail }
+            else { out.push_str("err\n"); return }
+        let data = d
+        let res: Option<i64> = if is_incr {
+            pulse.bits.bitfield_incr(mut data, off, width.to_u8(), sgn, val, ov)
+        } else {
+            pulse.bits.bitfield_set(mut data, off, width.to_u8(), sgn, val, ov)
+        }
+        out.push_str("ok ")
+        if res is .Some(v) { out.push_i64(v) } else { out.push_str("nil") }
+        out.push_byte(32u8)
+        push_hex(mut out, data)
+        out.push_byte(10u8)
+    } else if eq(f0, "geo") && eq(f1, "encode") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if d.len() != 16u64 { out.push_str("err\n"); return }
+        let lon = f64_from_le(d, 0u64)
+        let lat = f64_from_le(d, 8u64)
+        out.push_str("ok ")
+        push_hex_u64(mut out, pulse.geo.encode(lon, lat), 16u64)
+        out.push_byte(10u8)
+    } else if eq(f0, "geo") && eq(f1, "decode") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if d.len() != 8u64 { out.push_str("err\n"); return }
+        let bits = u64_from_le(d, 0u64)
+        let p = pulse.geo.decode(bits)
+        let slon: str = ""
+        let slat: str = ""
+        pulse.geo.push_coord(mut slon, p.lon)
+        pulse.geo.push_coord(mut slat, p.lat)
+        out.push_str("ok ")
+        push_hex(mut out, slon)
+        out.push_byte(32u8)
+        push_hex(mut out, slat)
+        out.push_byte(10u8)
+    } else if eq(f0, "geo") && eq(f1, "decode_score") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if d.len() != 8u64 { out.push_str("err\n"); return }
+        let p = pulse.geo.decode_score(f64_from_le(d, 0u64))
+        let slon: str = ""
+        let slat: str = ""
+        pulse.geo.push_coord(mut slon, p.lon)
+        pulse.geo.push_coord(mut slat, p.lat)
+        out.push_str("ok ")
+        push_hex(mut out, slon)
+        out.push_byte(32u8)
+        push_hex(mut out, slat)
+        out.push_byte(10u8)
+    } else if eq(f0, "geo") && eq(f1, "geohash") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if d.len() != 8u64 { out.push_str("err\n"); return }
+        let gh = pulse.geo.geohash_score(f64_from_le(d, 0u64))
+        out.push_str("ok ")
+        out.push_str(gh)
+        out.push_byte(10u8)
+    } else if eq(f0, "geo") && eq(f1, "dist") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        if d.len() != 32u64 { out.push_str("err\n"); return }
+        let a = pulse.geo.Point { lon: f64_from_le(d, 0u64), lat: f64_from_le(d, 8u64) }
+        let b = pulse.geo.Point { lon: f64_from_le(d, 16u64), lat: f64_from_le(d, 24u64) }
+        let unit = parse_unit_arg(f3)
+        let s: str = ""
+        pulse.geo.push_distance(mut s, pulse.geo.distance(a, b), unit)
+        out.push_str("ok ")
+        out.push_str(s)
+        out.push_byte(10u8)
+    } else if eq(f0, "geo") && eq(f1, "search") {
+        if f2.len() < 2u64 { out.push_str("err\n"); return }
+        let shape = f2[0]
+        let .Some(d) = unhex(f2[1u64..]) else { out.push_str("err\n"); return }
+        let unit = parse_unit_arg(f3)
+        let center = pulse.geo.Point { lon: f64_from_le(d, 0u64), lat: f64_from_le(d, 8u64) }
+        let is_box = shape == 98u8
+        let r0: pulse.geo.Rect = if is_box {
+            let w = f64_from_le(d, 16u64)
+            let h = f64_from_le(d, 24u64)
+            pulse.geo.box_rect(center, w, h, unit)
+        } else {
+            let rad = f64_from_le(d, 16u64)
+            pulse.geo.radius_rect(center, rad, unit)
+        }
+        let rs = pulse.geo.ranges(r0)
+        let w = if is_box { f64_from_le(d, 16u64) } else { 0.0f64 }
+        let h = if is_box { f64_from_le(d, 24u64) } else { 0.0f64 }
+        let rad = if is_box { 0.0f64 } else { f64_from_le(d, 16u64) }
+        // f4 is comma-separated 16-hex-char score bit patterns; output matched indexes.
+        let tok: u64 = 0u64
+        let idx: u64 = 0u64
+        let start = tok
+        let n = f4.len()
+        let first: bool = true
+        out.push_str("ok")
+        while tok <= n {
+            if tok == n || f4[tok] == 44u8 {
+                if tok > start {
+                    let hx = f4[start..tok]
+                    // parse 16 ascii hex chars
+                    let bits: u64 = 0u64
+                    if hx.len() == 16u64 {
+                        let k: u64 = 0u64
+                        let okhex = true
+                        while k < 16u64 {
+                            let hv = hex_val(hx[k])
+                            if hv < 0i32 { okhex = false; break }
+                            bits = (bits << 4u64) | hv.to_u64()
+                            k += 1u64
+                        }
+                        bits = bits.swap_bytes()
+                        if okhex {
+                            let scf = std.f64.from_bits(bits)
+                            let pt = pulse.geo.decode_score(scf)
+                            let cand = false
+                            let ri: u64 = 0u64
+                            while ri < rs.len() {
+                                let rr = rs[ri]
+                                if scf >= rr.lo.to_f64() && scf <= rr.hi.to_f64() { cand = true; break }
+                                ri += 1u64
+                            }
+                            if cand {
+                                let ok = if is_box {
+                                    pulse.geo.in_box(pt, center, w, h, unit)
+                                } else {
+                                    pulse.geo.in_radius(pt, center, rad, unit)
+                                }
+                                if ok {
+                                    out.push_byte(32u8)
+                                    out.push_u64(idx)
+                                }
+                            }
+                        }
+                    }
+                }
+                if tok == n { break }
+                idx += 1u64
+                tok += 1u64
+                start = tok
+            } else {
+                tok += 1u64
+            }
+        }
+        let _ = first
+        out.push_byte(10u8)
+    } else if eq(f0, "hll") && eq(f1, "set") {
+        let .Some(k) = unhex(f2) else { out.push_str("err\n"); return }
+        let .Some(v) = unhex(f3) else { out.push_str("err\n"); return }
+        hlls.insert(move k, move v)
+        out.push_str("ok\n")
+    } else if eq(f0, "hll") && eq(f1, "del") {
+        let .Some(k) = unhex(f2) else { out.push_str("err\n"); return }
+        let _ = hlls.remove(k)
+        out.push_str("ok\n")
+    } else if eq(f0, "hll") && eq(f1, "get") {
+        let .Some(k) = unhex(f2) else { out.push_str("err\n"); return }
+        if hlls.get_view(k) is .Some(v) {
+            out.push_str("ok ")
+            push_hex(mut out, v.view_of())
+            out.push_byte(10u8)
+        } else {
+            out.push_str("none\n")
+        }
+    } else if eq(f0, "hll") && eq(f1, "create") {
+        let .Some(k) = unhex(f2) else { out.push_str("err\n"); return }
+        let v = pulse.hll.create()
+        hlls.insert(move k, move v)
+        out.push_str("ok\n")
+    } else if eq(f0, "hll") && eq(f1, "add") {
+        let .Some(k) = unhex(f2) else { out.push_str("err\n"); return }
+        let .Some(e) = unhex(f3) else { out.push_str("err\n"); return }
+        let mutcur: Vec<u8> = pulse.hll.create()
+        if hlls.get_view(k) is .Some(v) { mutcur = v.view_of().to_vec() }
+        let existing = hlls.contains(k)
+        if !existing { out.push_str("created ") }
+        if pulse.hll.add(mut mutcur, e) is .Some(ch) {
+            hlls.insert(move k, move mutcur)
+            if ch { out.push_str("ok 1\n") } else { out.push_str("ok 0\n") }
+        } else {
+            out.push_str("bad\n")
+        }
+    } else if eq(f0, "hll") && eq(f1, "count") {
+        let .Some(k) = unhex(f2) else { out.push_str("err\n"); return }
+        if hlls.get_view(k) is .Some(v) {
+            let cur = v.view_of().to_vec()
+            if pulse.hll.count_cached(mut cur) is .Some(c) {
+                hlls.insert(move k, move cur)
+                out.push_str("ok ")
+                out.push_u64(c)
+                out.push_byte(10u8)
+            } else { out.push_str("bad\n") }
+        } else { out.push_str("ok 0\n") }
+    } else if eq(f0, "hll") && eq(f1, "count_raw") {
+        let .Some(k) = unhex(f2) else { out.push_str("err\n"); return }
+        if hlls.get_view(k) is .Some(v) {
+            let cur = v.view_of().to_vec()
+            if pulse.hll.count(cur) is .Some(c) {
+                out.push_str("ok ")
+                out.push_u64(c)
+                out.push_byte(10u8)
+            } else { out.push_str("bad\n") }
+        } else { out.push_str("none\n") }
+    } else if eq(f0, "hll") && eq(f1, "merge") {
+        let .Some(dk) = unhex(f2) else { out.push_str("err\n"); return }
+        let .Some(sk) = unhex(f3) else { out.push_str("err\n"); return }
+        let mutdst: Vec<u8> = pulse.hll.create()
+        if hlls.get_view(dk) is .Some(v) { mutdst = v.view_of().to_vec() }
+        if hlls.get_view(sk) is .Some(sv) {
+            let src = sv.view_of().to_vec()
+            if pulse.hll.merge_into(mut mutdst, src) is .Some(ch) {
+                hlls.insert(move dk, move mutdst)
+                if ch { out.push_str("ok 1\n") } else { out.push_str("ok 0\n") }
+            } else { out.push_str("bad\n") }
+        } else {
+            if hlls.contains(dk) {
+                // no source: still invalidate cache
+                pulse.hll.invalidate_cache(mut mutdst)
+                hlls.insert(move dk, move mutdst)
+            } else {
+                hlls.insert(move dk, move mutdst)
+            }
+            out.push_str("ok 0\n")
+        }
+    } else if eq(f0, "crc") && eq(f1, "crc16") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        out.push_str("ok ")
+        out.push_u64(pulse.crc.crc16(d).to_u64())
+        out.push_byte(10u8)
+    } else if eq(f0, "crc") && eq(f1, "crc64") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        out.push_str("ok ")
+        push_hex_u64(mut out, pulse.crc.crc64(d), 16u64)
+        out.push_byte(10u8)
+    } else if eq(f0, "crc") && eq(f1, "slot") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        out.push_str("ok ")
+        out.push_u64(pulse.crc.key_slot(d).to_u64())
+        out.push_byte(10u8)
+    } else if eq(f0, "sha1") && eq(f1, "hex") {
+        let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
+        let h = pulse.sha1.hex(d)
+        out.push_str("ok ")
+        out.push_str(h)
+        out.push_byte(10u8)
+    } else if eq(f0, "glob") && eq(f1, "matches") {
+        let .Some(pat) = unhex(f2) else { out.push_str("err\n"); return }
+        let .Some(txt) = unhex(f3) else { out.push_str("err\n"); return }
+        let nocase = f4.len() > 0u64 && f4[0] == 49u8
+        if pulse.glob.matches(pat, txt, nocase) {
+            out.push_str("ok 1\n")
+        } else {
+            out.push_str("ok 0\n")
+        }
+    } else {
+        out.push_str("err\n")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let input = try {
+        std.sys.Stdio.read_all_bytes(134_217_728u64)?
+    } catch { std.sys.IoError { .. } => return 1 }
+    let data = input.view_of()
+    let out: Vec<u8> = Vec.with_capacity(4096)
+    let hlls: Map<Vec<u8>, Vec<u8>> = Map.new<Vec<u8>, Vec<u8>>()
+    let at: u64 = 0u64
+    while at < data.len() {
+        let start = at
+        while at < data.len() && data[at] != 10u8 { at += 1u64 }
+        let end = at
+        if at < data.len() { at += 1u64 }
+        run_line(data[start..end], mut out, mut hlls)
+    }
+    try {
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}
