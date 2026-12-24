@@ -1929,3 +1929,417 @@ pub fn ZSet.check_invariants(z: ZSet) -> bool {
     }
     true
 }
+
+// ---------------------------------------------------------------------------------------------
+// Score parsing and formatting
+//
+// A sorted set score is a finite double or +/-infinity; NaN is never stored. Input follows the
+// reference's string2d: decimal syntax with inf/infinity, optional sign, exponents and hexadecimal
+// floats. Output is the shortest decimal that round-trips, laid out as the reference's d2string.
+
+@inline(always)
+priv fn hex_digit(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_i32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_i32() + 10 }
+    -1
+}
+
+/// Rounds `m / 2^drop` to nearest even, with `sticky` true when omitted lower bits were nonzero.
+/// Requires `drop >= 1` and `drop < 64`.
+priv fn round_right(m: u64, drop: u64, sticky: bool) -> u64 {
+    let q: u64 = m >> drop
+    let guard: u64 = (m >> (drop - 1u64)) & 1u64
+    let low_mask: u64 = if drop > 1u64 { (1u64 << (drop - 1u64)) - 1u64 } else { 0u64 }
+    let low: bool = (m & low_mask) != 0u64 || sticky
+    if guard != 0u64 && (low || (q & 1u64) != 0u64) { q + 1u64 } else { q }
+}
+
+/// Parses a hexadecimal float after the `0x` prefix; consumes the whole slice.
+priv fn parse_hex_score(s: [u8], start: u64, neg: bool) -> Option<f64> {
+    let n = s.len()
+    let i = start
+    let seen_dot = false
+    let any = false
+    let started = false
+    let sig: u64 = 0
+    let sig_count: u64 = 0
+    let sig_total: u64 = 0
+    let sticky = false
+    let frac_count: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+            i += 1
+            continue
+        }
+        let d = hex_digit(c)
+        if d < 0 { break }
+        any = true
+        if seen_dot {
+            frac_count += 1
+            if frac_count > 100_000_000u64 { return .None }
+        }
+        if started || d != 0 {
+            started = true
+            sig_total += 1
+            if sig_count < 15u64 {
+                sig = (sig << 4u64) | d.to_u64()
+                sig_count += 1
+            } else if d != 0 {
+                sticky = true
+            }
+        }
+        i += 1
+    }
+    if !any { return .None }
+    let p_exp: i64 = 0
+    if i < n {
+        let c = s[i]
+        if c != 'p' && c != 'P' { return .None }
+        i += 1
+        let eneg = false
+        if i < n && (s[i] == '+' || s[i] == '-') {
+            eneg = s[i] == '-'
+            i += 1
+        }
+        let ev: i64 = 0
+        let ed: u64 = 0
+        while i < n && s[i] >= '0' && s[i] <= '9' {
+            let d = (s[i] - '0').to_i64()
+            if ev < 1_000_000i64 {
+                ev = ev * 10i64 + d
+                if ev > 1_000_000i64 { ev = 1_000_000i64 }
+            }
+            ed += 1
+            i += 1
+        }
+        if ed == 0u64 || i < n { return .None }
+        if eneg { p_exp = -ev } else { p_exp = ev }
+    }
+    if !started { return .Some(0.0) }
+    let extra: u64 = sig_total - sig_count
+    let e2: i64 = p_exp + (extra.to_i64() - frac_count.to_i64()) * 4i64
+    let bits: u64 = 64u64 - sig.leading_zeros()
+    let unbiased: i64 = e2 + bits.to_i64() - 1i64
+    if unbiased > 1023i64 { return .None }
+    let sign_bit: u64 = if neg { 1u64 << 63u64 } else { 0u64 }
+    if unbiased >= -1022i64 {
+        let q: u64 = 0
+        let exp_out: i64 = 0
+        if bits > 53u64 {
+            let shift = bits - 53u64
+            q = round_right(sig, shift, sticky)
+            exp_out = e2 + shift.to_i64()
+            if q == (1u64 << 53u64) {
+                q >>= 1u64
+                exp_out += 1i64
+            }
+        } else {
+            let lsh = 53u64 - bits
+            q = sig << lsh
+            exp_out = e2 - lsh.to_i64()
+        }
+        let biased: i64 = exp_out + 1075i64
+        if biased >= 2047i64 { return .None }
+        if biased < 1i64 { return .None }
+        let frac: u64 = q & ((1u64 << 52u64) - 1u64)
+        return .Some(std.f64.from_bits(sign_bit | (biased.to_u64() << 52u64) | frac))
+    }
+    // Subnormal range: round value / 2^-1074 to an integer.
+    let s_shift: i64 = e2 + 1074i64
+    let frac: u64 = 0u64
+    let q: u64 = 0
+    if s_shift >= 0i64 {
+        if sticky { return .None }
+        let sh = s_shift.to_u64()
+        if sh > 52u64 { return .None }
+        q = sig << sh
+    } else {
+        let drop = (0i64 - s_shift).to_u64()
+        if drop > 63u64 { return .None }
+        let guard: u64 = if drop <= bits { (sig >> (drop - 1u64)) & 1u64 } else { 0u64 }
+        let low_mask: u64 = if drop > 1u64 { (1u64 << (drop - 1u64)) - 1u64 } else { 0u64 }
+        let low: bool = (sig & low_mask) != 0u64 || sticky
+        q = sig >> drop
+        if guard != 0u64 && (low || (q & 1u64) != 0u64) { q += 1u64 }
+    }
+    if q == 0u64 { return .None }
+    if q >= (1u64 << 52u64) {
+        return .Some(std.f64.from_bits(sign_bit | (1u64 << 52u64) | (q - (1u64 << 52u64))))
+    }
+    .Some(std.f64.from_bits(sign_bit | q))
+}
+
+/// Parses a sorted-set score the way the reference does, or `.None` when it is not a valid float.
+pub fn parse_score(s: [u8]) -> Option<f64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let neg = s[0] == '-'
+    let i: u64 = if neg || s[0] == '+' { 1u64 } else { 0u64 }
+    if i >= n { return .None }
+    let rem = n - i
+    if rem == 3u64 || rem == 8u64 {
+        let want: str = if rem == 3u64 { "inf" } else { "infinity" }
+        let same = true
+        let k: u64 = 0
+        while k < rem {
+            let c = s[i + k]
+            let cl: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            if cl != want.byte(k) {
+                same = false
+                break
+            }
+            k += 1
+        }
+        if same {
+            if neg {
+                return .Some(-1.0 / 0.0)
+            }
+            return .Some(1.0 / 0.0)
+        }
+    }
+    if i + 1u64 < n && s[i] == '0' && (s[i + 1u64] == 'x' || s[i + 1u64] == 'X') {
+        return parse_hex_score(s, i + 2u64, neg)
+    }
+    let j = i
+    let digits: u64 = 0
+    let all_zero = true
+    let frac: i64 = 0
+    let in_frac = false
+    while j < n {
+        let c = s[j]
+        if c >= '0' && c <= '9' {
+            digits += 1
+            if c != '0' { all_zero = false }
+            if in_frac && frac < 100_000_000i64 { frac += 1 }
+            j += 1
+        } else if c == '.' && !in_frac {
+            in_frac = true
+            j += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { return .None }
+    let exp_val: i64 = 0
+    if j < n {
+        let c = s[j]
+        if c != 'e' && c != 'E' { return .None }
+        j += 1
+        let eneg = false
+        if j < n && (s[j] == '+' || s[j] == '-') {
+            eneg = s[j] == '-'
+            j += 1
+        }
+        let ed: u64 = 0
+        while j < n && s[j] >= '0' && s[j] <= '9' {
+            let d = (s[j] - '0').to_i64()
+            if exp_val < 100_000_000i64 {
+                exp_val = exp_val * 10i64 + d
+                if exp_val > 100_000_000i64 { exp_val = 100_000_000i64 }
+            }
+            ed += 1
+            j += 1
+        }
+        if ed == 0u64 || j < n { return .None }
+        if eneg { exp_val = -exp_val }
+    }
+    if !all_zero {
+        let adjusted: i64 = exp_val - frac
+        if adjusted < -342i64 || adjusted > 308i64 { return .None }
+    }
+    let v: f64 = try {
+        std.num.parse_f64_bytes(s)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if v != v { return .None }
+    if v == 0.0 { return .Some(0.0) }
+    .Some(v)
+}
+
+/// Writes the reference's shortest round-tripping textual score into `buf`, returning its length.
+pub fn format_score(mut buf: [u8; 64], x: f64) -> u64 {
+    let bits: u64 = x.to_bits()
+    let neg: bool = (bits >> 63u64) != 0u64
+    let ieee_exp: u64 = (bits >> 52u64) & 0x7ffu64
+    let ieee_mant: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    if ieee_exp == 0x7ffu64 {
+        if ieee_mant != 0u64 {
+            if neg { buf[0] = '-'; buf[1] = 'n'; buf[2] = 'a'; buf[3] = 'n'; return 4u64 }
+            buf[0] = 'n'; buf[1] = 'a'; buf[2] = 'n'; return 3u64
+        }
+        if neg {
+            buf[0] = '-'; buf[1] = 'i'; buf[2] = 'n'; buf[3] = 'f'; return 4u64
+        }
+        buf[0] = 'i'; buf[1] = 'n'; buf[2] = 'f'; return 3u64
+    }
+    if ieee_exp == 0u64 && ieee_mant == 0u64 {
+        buf[0] = '0'
+        return 1u64
+    }
+    let tmp: str = ""
+    std.text.push_f64_shortest_compact(mut tmp, x)
+    let m = tmp.len
+    let tstart: u64 = if m > 0u64 && tmp.byte(0) == '-' { 1u64 } else { 0u64 }
+    let all: [u8; 64] = [0u8; 64]
+    let nall: u64 = 0
+    let frac_digits: i64 = 0
+    let seen_dot = false
+    let exp_add: i64 = 0
+    let i = tstart
+    while i < m {
+        let c = tmp.byte(i)
+        if c >= '0' && c <= '9' {
+            if nall < 63u64 {
+                all[nall] = c
+                nall += 1
+            }
+            if seen_dot { frac_digits += 1i64 }
+            i += 1
+        } else if c == '.' {
+            seen_dot = true
+            i += 1
+        } else if c == 'e' || c == 'E' {
+            i += 1
+            let esign: i64 = 1i64
+            if i < m && (tmp.byte(i) == '+' || tmp.byte(i) == '-') {
+                if tmp.byte(i) == '-' { esign = -1i64 }
+                i += 1
+            }
+            let ev: i64 = 0
+            while i < m && tmp.byte(i) >= '0' && tmp.byte(i) <= '9' {
+                ev = ev * 10i64 + (tmp.byte(i) - '0').to_i64()
+                i += 1
+            }
+            exp_add = esign * ev
+            break
+        } else {
+            break
+        }
+    }
+    if nall == 0u64 {
+        buf[0] = '0'
+        return 1u64
+    }
+    let p0: u64 = 0
+    while p0 < nall && all[p0] == '0' { p0 += 1 }
+    if p0 >= nall {
+        buf[0] = '0'
+        return 1u64
+    }
+    let end: u64 = nall
+    while end > p0 + 1u64 && all[end - 1u64] == '0' { end -= 1u64 }
+    let nd: u64 = end - p0
+    let e_val: i64 = (nall.to_i64() - 1i64 - p0.to_i64()) - frac_digits + exp_add
+    let nd_i: i64 = nd.to_i64()
+    let k_val: i64 = e_val - nd_i + 1i64
+    let abs_e: i64 = if e_val < 0i64 { 0i64 - e_val } else { e_val }
+    let fixed: bool = if k_val < 0i64 {
+        k_val > -7i64 || abs_e < 4i64
+    } else {
+        k_val <= 7i64 || e_val <= 18i64
+    }
+    let pos: u64 = 0
+    if neg {
+        buf[pos] = '-'
+        pos += 1
+    }
+    if fixed {
+        if e_val >= 0i64 {
+            let point = (e_val + 1i64).to_u64()
+            if point >= nd {
+                let k: u64 = 0
+                while k < nd {
+                    buf[pos] = all[p0 + k]
+                    pos += 1
+                    k += 1
+                }
+                let z: u64 = point - nd
+                let k2: u64 = 0
+                while k2 < z {
+                    buf[pos] = '0'
+                    pos += 1
+                    k2 += 1
+                }
+            } else {
+                let k: u64 = 0
+                while k < point {
+                    buf[pos] = all[p0 + k]
+                    pos += 1
+                    k += 1
+                }
+                buf[pos] = '.'
+                pos += 1
+                while k < nd {
+                    buf[pos] = all[p0 + k]
+                    pos += 1
+                    k += 1
+                }
+            }
+        } else {
+            buf[pos] = '0'
+            pos += 1
+            buf[pos] = '.'
+            pos += 1
+            let z: u64 = (0i64 - (e_val + 1i64)).to_u64()
+            let k: u64 = 0
+            while k < z {
+                buf[pos] = '0'
+                pos += 1
+                k += 1
+            }
+            let k2: u64 = 0
+            while k2 < nd {
+                buf[pos] = all[p0 + k2]
+                pos += 1
+                k2 += 1
+            }
+        }
+    } else {
+        buf[pos] = all[p0]
+        pos += 1
+        if nd > 1u64 {
+            buf[pos] = '.'
+            pos += 1
+            let k: u64 = 1
+            while k < nd {
+                buf[pos] = all[p0 + k]
+                pos += 1
+                k += 1
+            }
+        }
+        buf[pos] = 'e'
+        pos += 1
+        if e_val < 0i64 {
+            buf[pos] = '-'
+            pos += 1
+        } else {
+            buf[pos] = '+'
+            pos += 1
+        }
+        let ea: u64 = abs_e.to_u64()
+        if ea == 0u64 {
+            buf[pos] = '0'
+            pos += 1
+        } else {
+            let ds: [u8; 8] = [0u8; 8]
+            let dn: u64 = 0
+            let v: u64 = ea
+            while v > 0u64 {
+                ds[dn] = '0' + (v % 10u64).to_u8()
+                v /= 10u64
+                dn += 1
+            }
+            while dn > 0u64 {
+                dn -= 1
+                buf[pos] = ds[dn]
+                pos += 1
+            }
+        }
+    }
+    pos
+}
