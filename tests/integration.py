@@ -1538,19 +1538,25 @@ def run_client_script(srv, lines, wait):
 def several_clients(ctx):
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "clients.txt")) as f:
         blocks = [[l for l in b.splitlines() if l and not l.startswith("#")] for b in f.read().split("\n\n")]
-    servers = (ctx.start_target(), ctx.start_redis())
+    # Most of the time goes to waiting, so four pairs of servers each run a quarter of the scripts.
+    pairs = [(ctx.start_target(), ctx.start_redis()) for _ in range(4)]
 
-    def both(lines, wait):
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            return list(pool.map(lambda srv: run_client_script(srv, lines, wait), servers))
+    def run(pair, scripts):
+        def both(lines, wait):
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                return list(pool.map(lambda srv: run_client_script(srv, lines, wait), pair))
 
-    for lines in filter(None, blocks):
-        ours, theirs = both(lines, 0.03)
-        # A busy machine can delay a reply past its step, so a difference has to show again.
-        if ours != theirs:
-            ours, theirs = both(lines, 0.15)
-        for a, b in zip(ours, theirs):
-            ctx.check("same", a == b, f"script {lines[0]!r}: pulse {a!r} redis {b!r}")
+        for lines in scripts:
+            ours, theirs = both(lines, 0.03)
+            # A busy machine can delay a reply past its step, so a difference has to show again.
+            if ours != theirs:
+                ours, theirs = both(lines, 0.15)
+            for a, b in zip(ours, theirs):
+                ctx.check("same", a == b, f"script {lines[0]!r}: pulse {a!r} redis {b!r}")
+
+    scripts = list(filter(None, blocks))
+    with concurrent.futures.ThreadPoolExecutor(len(pairs)) as pool:
+        list(pool.map(run, pairs, (scripts[i::len(pairs)] for i in range(len(pairs)))))
 
 
 def client_fields(conn, *args):
@@ -4526,7 +4532,11 @@ def main():
     group.add_argument("--pulse", metavar="BINARY", help="run against this Pulse binary")
     ap.add_argument("--network", choices=("io_uring", "epoll"), help="fail unless Pulse uses this")
     ap.add_argument("--only", metavar="TEXT", help="run only tests whose name contains this")
+    ap.add_argument("--shard", metavar="I/N", default="1/1", help="run only part I of N, counted from 1")
     ns = ap.parse_args()
+    shard, shards = map(int, ns.shard.split("/"))
+    if not 1 <= shard <= shards:
+        ap.error("--shard needs 1 <= I <= N")
 
     global NETWORK
     NETWORK = ns.network
@@ -4543,7 +4553,7 @@ def main():
 
     passed = failed = skipped = 0
     try:
-        for t in TESTS:
+        for t in TESTS[shard - 1::shards]:
             if ns.only and ns.only not in t.name:
                 continue
             if t.pulse_only and PULSE_BIN is None:
