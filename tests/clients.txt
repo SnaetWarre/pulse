@@ -653,6 +653,73 @@ f< MULTI;SET x 1;INCR x;EXEC
 a PING
 sleep 900
 
+# A client that waits for a key gets it after the pause, even when its time is up by then.
+b BLPOP q 0
+c BLPOP z 0.3
+d XREAD BLOCK 0 STREAMS s $
+a< MULTI;RPUSH q 1;RPUSH z 1;XADD s 1-1 f v;CLIENT PAUSE 60000 WRITE;EXEC
+a< LLEN q;LLEN z
+sleep 500
+a CLIENT UNPAUSE
+a< LLEN q;LLEN z
+
+# After a pause each client runs all it has sent, in the order they were held back.
+a CLIENT PAUSE 60000 WRITE
+c< INCR k;INCR k;GET k
+b< INCR k;INCR k;GET k
+d< INCR k;CLIENT PAUSE 60000 WRITE;PING;INCR k
+e< INCR k;GET k
+a< CLIENT UNPAUSE;GET k
+a< CLIENT UNPAUSE;CLIENT PAUSE 60000 WRITE
+a GET k
+a CLIENT UNPAUSE
+
+# The longest and strictest pause wins, also one of no time.
+a CLIENT PAUSE 900 WRITE
+a CLIENT PAUSE 0 ALL
+b GET k
+sleep 900
+
+# What expires in a pause is announced after it.
+s PSUBSCRIBE __key*
+a CONFIG SET notify-keyspace-events KEA
+a< SET k 1 PX 100;CLIENT PAUSE 60000 WRITE
+sleep 200
+a GET k
+a CLIENT UNPAUSE
+a CONFIG SET notify-keyspace-events ""
+
+s PSUBSCRIBE __key*
+a CONFIG SET notify-keyspace-events KEA
+a< HSET h f 1 g 2;HPEXPIRE h 100 FIELDS 1 f;CLIENT PAUSE 60000 WRITE
+sleep 200
+a HGET h f
+a CLIENT UNPAUSE
+a CONFIG SET notify-keyspace-events ""
+
+# Commands of a client with NO-TOUCH don't count as a use, but for TOUCH.
+a SET k 1
+sleep 2100
+a CLIENT NO-TOUCH ON
+a GET k
+a OBJECT IDLETIME k
+a< MULTI;GET k;EXEC
+a OBJECT IDLETIME k
+a TOUCH k
+a OBJECT IDLETIME k
+
+# An EXEC that is refused outside MULTI ends the watches too.
+a WATCH k
+a SUBSCRIBE c
+a EXEC
+a UNSUBSCRIBE c
+b SET k 1
+a< MULTI;PING;EXEC
+
+a< MULTI;BLMOVE x y LEFT RIGHT 0;BRPOPLPUSH x y 0;BLPOP x 0;EXEC
+a< MULTI;NOSUCH;SET k 1;EXEC
+a< CLIENT REPLY SKIP;CLIENT REPLY x;PING
+
 # Shard channels are apart from the others.
 a SSUBSCRIBE s1
 b SUBSCRIBE s1

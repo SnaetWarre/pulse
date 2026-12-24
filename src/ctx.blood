@@ -36,6 +36,8 @@ pub struct BlockedEntry {
     pub ready: bool = false
     /// It takes over entries that others leave pending (XREADGROUP with CLAIM).
     pub claims: bool = false
+    /// Its command writes, so CLIENT PAUSE WRITE holds it back.
+    pub writes: bool = false
     pub keys: Vec<Vec<u8>> = []
 }
 
@@ -53,13 +55,11 @@ pub struct Client {
     pub created_ms: i64 = 0
     pub active_ms: i64 = 0
     /// The names it subscribed to, by kind. Empty until its first subscription.
-    subs: Vec<Vec<Vec<u8>>> = []
+    subs: Vec<std.SecureMap<Vec<u8>, bool>> = []
     /// Its command waits, for a key or for the end of a pause.
     pub blocked: bool = false
     /// Its command waits for the end of a pause.
     pub postponed: bool = false
-    /// It gets no reply when that ends, because of CLIENT REPLY.
-    pub silent: bool = false
     // The rest is what the session was like when it last ran something. See `note`.
     pub db: u64 = 0
     pub resp: u8 = 2
@@ -129,8 +129,6 @@ pub enum Errand {
     /// End its wait, as if its time was up or with an error.
     GiveUp
     Unblock
-    /// Run the command that a pause held back.
-    Resume
 }
 
 /// Counts names by hash, so one lookup tells that nobody asked about a name.
@@ -259,7 +257,10 @@ pub struct Ctx {
     /// CLIENT PAUSE: until when, 0 for not paused, and whether it holds back reads too.
     pub pause_until_ms: i64 = 0
     pub pause_all: bool = false
-    postponed: Vec<Order> = []
+    /// Whose command waits for the end of a pause, in the order they came.
+    postponed: std.VecDeque<Receiver> = std.VecDeque.new()
+    /// Those of them whose pause is over, and who run in turn. A new pause can hold them back again.
+    released: std.VecDeque<Receiver> = std.VecDeque.new()
     pub next_client_id: u64 = 1
     pub connections_received: u64 = 0
     pub total_errors: u64 = 0
@@ -389,7 +390,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
-    if eq_ci(name, "maxmemory-policy") { ctx.db.lfu = str_eq_ci(value, "allkeys-lfu") || str_eq_ci(value, "volatile-lfu") }
+    if eq_ci(name, "maxmemory-policy") { ctx.db.lfu = str_eq_ci(value, "allkeys-lfu") || str_eq_ci(value, "volatile-lfu"); ctx.db.set_quiet(false) }
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
     if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
@@ -451,7 +452,7 @@ pub fn Ctx.new_session(mut ctx: Ctx, fd: i32, move addr: str, move laddr: str) -
 pub fn Ctx.client_count(ctx: Ctx) -> u64 { ctx.clients.len() - 1 - ctx.free_clients.len() }
 
 /// Copies into the registry what others may see of `ses`.
-pub fn Ctx.note(mut ctx: Ctx, ses: Session) {
+pub fn Ctx.note(mut ctx: Ctx, ses: Session, active: bool) {
     let i = ses.slot
     if ctx.clients[i].id != ses.id { return }
     ctx.clients[i].db = ses.db
@@ -460,10 +461,9 @@ pub fn Ctx.note(mut ctx: Ctx, ses: Session) {
     ctx.clients[i].no_touch = ses.no_touch
     ctx.clients[i].queued = if ses.multi { ses.multi_queue.len().to_i64() } else if ses.in_exec { ses.exec_len.to_i64() } else { -1 }
     ctx.clients[i].watching = ses.watching
-    ctx.clients[i].silent = ses.silent_wait
     ctx.clients[i].last_cmd = ses.last_cmd
     ctx.clients[i].traffic = ses.traffic
-    ctx.clients[i].active_ms = ctx.now_ms
+    if active { ctx.clients[i].active_ms = ctx.now_ms }
 }
 
 /// Removes the client in `slot` from every registry, unless `sid` has left it already.
@@ -471,19 +471,18 @@ pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     if sid == 0 || ctx.clients[slot].id != sid { return }
     if ctx.clients[slot].watching > 0 { ctx.remove_watches(sid) }
     if ctx.clients[slot].blocked { ctx.remove_blocked(sid) }
-    if ctx.clients[slot].postponed { drop_order(mut ctx.postponed, sid) }
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }
     ctx.clients[slot] = Client {}
     ctx.free_clients.push(slot)
 }
 
-priv fn drop_order(mut list: Vec<Order>, sid: u64) {
-    for i in 0..list.len() {
-        if list[i].sid == sid {
-            let _ = list.try_remove(i)
-            return
-        }
+/// The next client to try again the command that a pause held back.
+pub fn Ctx.pop_postponed(mut ctx: Ctx) -> Option<(i32, u64)> {
+    while ctx.released.pop_front() is .Some(o) {
+        // One that is gone may have left its place to another.
+        if ctx.client_by_id(o.sid.to_i64()) is .Some(_) { return .Some((o.fd, o.sid)) }
     }
+    .None
 }
 
 /// Removes all watches owned by a session.
@@ -558,7 +557,8 @@ pub fn Ctx.wake_blocked(mut ctx: Ctx, dbi: u64, key: [u8]) {
 /// Counts the keys and hash fields that expired since the last call, and tells those who asked to know.
 /// A watch needs nothing from this: it knows when its key expires.
 pub fn Ctx.drain_expired(mut ctx: Ctx) {
-    if !ctx.db.has_pending_expired() { return }
+    // Nothing seems to change during a pause.
+    if ctx.pause_until_ms != 0 || !ctx.db.has_pending_expired() { return }
     let gone = ctx.db.take_pending_expired()
     for i in 0..gone.len() {
         let e = gone[i]
@@ -644,28 +644,23 @@ pub fn Ctx.subscribe(mut ctx: Ctx, mut ses: Session, name: [u8], kind: u64) {
     } else {
         ctx.topics[kind].insert(name.to_vec(), [who])
     }
-    if ctx.clients[ses.slot].subs.len() == 0 { for _ in 0..3 { ctx.clients[ses.slot].subs.push([]) } }
-    ctx.clients[ses.slot].subs[kind].push(name.to_vec())
+    if ctx.clients[ses.slot].subs.len() == 0 { for _ in 0..3 { ctx.clients[ses.slot].subs.push(std.SecureMap.with_key<Vec<u8>, bool>(ctx.db.key)) } }
+    ctx.clients[ses.slot].subs[kind].insert(name.to_vec(), true)
     ctx.refresh_pubsub_mode(mut ses)
 }
 
 /// Ends one subscription, if there is one.
 pub fn Ctx.unsubscribe(mut ctx: Ctx, mut ses: Session, name: [u8], kind: u64) {
     if !ctx.leave_topic(ses.id, name, kind) { return }
-    let slot = ses.slot
-    for i in 0..ctx.clients[slot].subs[kind].len() {
-        if ctx.clients[slot].subs[kind][i].view_of().eq(name) {
-            let _ = ctx.clients[slot].subs[kind].try_remove(i)
-            break
-        }
-    }
+    let _ = ctx.clients[ses.slot].subs[kind].remove(name.to_vec())
     ctx.refresh_pubsub_mode(mut ses)
 }
 
 /// Ends every subscription of a kind and returns their names.
 pub fn Ctx.unsubscribe_all(mut ctx: Ctx, slot: u64, kind: u64) -> Vec<Vec<u8>> {
     if ctx.sub_count(slot, kind) == 0 { return [] }
-    let names = std.mem.take(mut ctx.clients[slot].subs[kind])
+    let gone = std.mem.replace(mut ctx.clients[slot].subs[kind], std.SecureMap.with_key<Vec<u8>, bool>(ctx.db.key))
+    let names = gone.keys_view().to_vec()
     let sid = ctx.clients[slot].id
     for n in names { let _ = ctx.leave_topic(sid, n.view_of(), kind) }
     names
@@ -754,7 +749,7 @@ pub fn Ctx.postpone(mut ctx: Ctx, mut ses: Session) {
     ses.blocked = true
     ses.postponed = true
     ctx.db.news = true
-    ctx.postponed.push(Order { fd: ses.fd, sid: ses.id, what: .Resume })
+    ctx.postponed.push_back(Receiver { sid: ses.id, fd: ses.fd })
     if ctx.clients[ses.slot].id == ses.id { ctx.clients[ses.slot].blocked = true; ctx.clients[ses.slot].postponed = true }
 }
 
@@ -767,8 +762,12 @@ pub fn Ctx.pause(mut ctx: Ctx, until_ms: i64, all: bool) {
 pub fn Ctx.end_pause(mut ctx: Ctx) {
     ctx.pause_until_ms = 0
     ctx.pause_all = false
-    for o in ctx.postponed { ctx.orders.push_back(o); ctx.db.news = true }
-    ctx.postponed.clear()
+    // The clients it held back carry on after the current one. See `pop_postponed`.
+    while ctx.postponed.pop_front() is .Some(o) {
+        if ctx.client_by_id(o.sid.to_i64()) is .Some(slot) { ctx.clients[slot].blocked = false }
+        ctx.released.push_back(o)
+    }
+    ctx.db.news = true
 }
 
 fn name_is(a: [u8], lit: str) -> bool {
@@ -859,7 +858,7 @@ pub fn Ctx.block(mut ctx: Ctx, mut ses: Session, move keys: Vec<Vec<u8>>, kind: 
     ses.block_deadline_ms = deadline_ms
     for i in 0..keys.len() { ctx.wanted.add(keys[i].view_of()) }
     if ctx.clients[ses.slot].id == ses.id { ctx.clients[ses.slot].blocked = true }
-    ctx.blocked.push(BlockedEntry { sid: ses.id, fd: ses.fd, db: ctx.db.active, deadline_ms, kind, keys: move keys })
+    ctx.blocked.push(BlockedEntry { sid: ses.id, fd: ses.fd, db: ctx.db.active, deadline_ms, kind, writes: pulse.table.FLAGS[ses.last_cmd] & pulse.table.FLAG_WRITE != 0, keys: move keys })
 }
 
 /// Makes a blocked session try again at `at_ms` (0 for never) and after `wake_claimers`.
@@ -887,10 +886,11 @@ pub fn Ctx.wake_claimers(mut ctx: Ctx, key: [u8]) {
 /// Unblocks a session locally and from the registry.
 pub fn Ctx.unblock(mut ctx: Ctx, mut ses: Session) {
     ses.blocked = false
+    ses.postponed = false
     ses.silent_wait = false
     ses.block_deadline_ms = 0
     ses.block_args.clear()
-    if ctx.clients[ses.slot].id == ses.id { ctx.clients[ses.slot].blocked = false }
+    if ctx.clients[ses.slot].id == ses.id { ctx.clients[ses.slot].blocked = false; ctx.clients[ses.slot].postponed = false }
     ctx.remove_blocked(ses.id)
 }
 
@@ -904,11 +904,19 @@ priv fn Ctx.can_serve(mut ctx: Ctx, i: u64) -> bool {
     false
 }
 
+/// Whether a pause holds back blocked client `i`.
+priv fn Ctx.held(ctx: Ctx, i: u64) -> bool { ctx.pause_until_ms != 0 && (ctx.pause_all || ctx.blocked[i].writes) }
+
 /// The connection and session of the next blocked client whose command should run again: the one that
 /// waits longest goes first.
 pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<(i32, u64)> {
     for i in 0..ctx.blocked.len() {
         if !ctx.blocked[i].ready { continue }
+        if ctx.held(i) {
+            // It gets its turn after the pause, even when its time is up before that.
+            ctx.blocked[i].ready = ctx.can_serve(i)
+            continue
+        }
         ctx.blocked[i].ready = false
         if ctx.can_serve(i) { return .Some((ctx.blocked[i].fd, ctx.blocked[i].sid)) }
     }
@@ -919,6 +927,7 @@ pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<(i32, u64)> {
 pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
     for i in 0..ctx.blocked.len() {
         let e = ctx.blocked[i]
+        if e.ready && ctx.held(i) { continue }
         if e.deadline_ms != 0 && e.deadline_ms <= now_ms {
             let who = (e.fd, e.sid)
             ctx.drop_blocked(i)
@@ -937,6 +946,7 @@ pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
 pub fn Ctx.next_wake(ctx: Ctx) -> i64 {
     let first = ctx.pause_until_ms
     for i in 0..ctx.blocked.len() {
+        if ctx.blocked[i].ready && ctx.held(i) { continue }
         for at in [ctx.blocked[i].deadline_ms, ctx.blocked[i].retry_ms] {
             if at != 0 && (first == 0 || at < first) { first = at }
         }
@@ -945,7 +955,11 @@ pub fn Ctx.next_wake(ctx: Ctx) -> i64 {
 }
 
 /// Number of blocked clients.
-pub fn Ctx.blocked_count(ctx: Ctx) -> u64 { ctx.blocked.len() + ctx.postponed.len() }
+pub fn Ctx.blocked_count(ctx: Ctx) -> u64 {
+    let n: u64 = 0
+    for c in ctx.clients { if c.blocked { n += 1 } }
+    n
+}
 
 /// How many clients have subscriptions, or else how many watch a key.
 pub fn Ctx.count_clients(ctx: Ctx, subscribers: bool) -> u64 {

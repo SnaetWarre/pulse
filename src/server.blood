@@ -310,7 +310,8 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 continue
             }
             let ok = send_replies(mut poll, mut conns[idx], lim)
-            if conns[idx].session.traffic.output != 0 { record(mut conns[idx], mut ctx) }
+            let sent = unsent(conns[idx]) == 0
+            record(mut conns[idx], mut ctx, sent)
             if !ok {
                 ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
                 close_registered(mut poll, fd)
@@ -472,7 +473,7 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     c.session.traffic.input = c.inbox.len() - c.parser.start
     c.session.traffic.input_cap = c.inbox.cap()
     run_inbox(mut c, mut ctx, now, lim)
-    record(mut c, mut ctx)
+    record(mut c, mut ctx, true)
     if c.eof && !c.paused && !c.yielded { c.closing = true }
 }
 
@@ -491,12 +492,12 @@ priv fn count_commands(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, reque
 
 /// Tells the registry of clients what this one is like now.
 @inline(never)
-priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx) {
+priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
     c.session.traffic.input = c.inbox.len() - c.parser.start
     c.session.traffic.input_cap = c.inbox.cap()
     c.session.traffic.output = if c.paused || c.write_wanted || c.sending { unsent(c) + c.in_flight } else { 0 }
     c.session.traffic.output_cap = c.outbox.cap()
-    ctx.note(c.session)
+    ctx.note(c.session, active)
 }
 
 priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
@@ -855,11 +856,10 @@ priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool 
 priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) {
     let req = blocked_request(c.session)
     c.session.block_args.clear()
-    c.session.postponed = false
     ctx.unblock(mut c.session)
     run_request(mut ctx, mut c, req.view_of(), now_ms)
     count_commands(mut ctx, mut c.session, 1)
-    record(mut c, mut ctx)
+    record(mut c, mut ctx, true)
 }
 
 /// Does what commands asked of the connections of other clients.
@@ -868,13 +868,9 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
         let .Some(i) = slot_of(conns, o.fd, o.sid) else { continue }
         match o.what {
             .Kill => drop_client(mut conns[i]),
-            .Resume => {
-                if conns[i].eof { continue }
-                resume(mut ctx, mut conns[i], now_ms)
-                if !conns[i].session.blocked { served.push_back(i) }
-            },
             .GiveUp | .Unblock => {
-                if o.what == .GiveUp { pulse.resp.null_array_resp(mut conns[i].outbox, conns[i].session.resp) }
+                if conns[i].session.silent_wait {}
+                else if o.what == .GiveUp { pulse.resp.null_array_resp(mut conns[i].outbox, conns[i].session.resp) }
                 else { pulse.resp.error(mut conns[i].outbox, "UNBLOCKED client unblocked via CLIENT UNBLOCK") }
                 ctx.unblock(mut conns[i].session)
                 served.push_back(i)
@@ -888,7 +884,11 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
 
 /// Ends the waits whose time is up.
 priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
-    if ctx.pause_until_ms != 0 && ctx.pause_until_ms <= now_ms { ctx.end_pause() }
+    if ctx.pause_until_ms != 0 && ctx.pause_until_ms <= now_ms {
+        ctx.end_pause()
+        // Before anyone's time is up, the keys that came during the pause go to those who wait for them.
+        settle(mut ctx, mut conns, mut list, std.u64.MAX, now_ms, lim)
+    }
     while ctx.blocked.len() > 0 {
         let .Some((fd, sid)) = ctx.pop_timeout(now_ms) else { break }
         let .Some(i) = slot_of(conns, fd, sid) else { continue }
@@ -930,8 +930,18 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
             }
         }
         if at >= conns.len() || !conns[at].yielded {
-            let .Some(next) = served.pop_front() else { return }
-            at = next
+            if served.pop_front() is .Some(next) {
+                at = next
+            } else {
+                // Each client a pause held back runs all it has sent before the next one does.
+                let .Some((fd, sid)) = ctx.pop_postponed() else { return }
+                let .Some(i) = slot_of(conns, fd, sid) else { continue }
+                if conns[i].eof { continue }
+                resume(mut ctx, mut conns[i], now_ms)
+                queue_send(mut list, mut conns[i])
+                if !conns[i].session.blocked { served.push_front(i) }
+                continue
+            }
         }
         carry_on(mut ctx, mut conns[at], mut list, now_ms, lim)
     }
@@ -961,7 +971,7 @@ priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
                 conns[i].outbox.push_bytes(plain.view_of()[1..plain.len()])
             }
             if unsent(conns[i]) + conns[i].in_flight > lim.behind { drop_client(mut conns[i]) }
-            if conns[i].sending || conns[i].write_wanted { record(mut conns[i], mut ctx) }
+            if conns[i].sending || conns[i].write_wanted { record(mut conns[i], mut ctx, false) }
             queue_send(mut list, mut conns[i])
         }
     }

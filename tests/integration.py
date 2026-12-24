@@ -1578,6 +1578,18 @@ def client_registry(ctx):
             replies = [a.command("CLIENT", "UNBLOCK", ids[1], how)[0] for _ in range(2)]
             ctx.check("unblock", replies == [b":1\r\n", b":0\r\n"], f"{replies}")
             ctx.check("unblock", c.read_exact(len(reply) + 10) == reply + b"$4\r\nnext\r\n", how)
+        # That works after a pause held it back, and without a reply when it asked for none.
+        a.command("CLIENT", "PAUSE", "60000", "WRITE")
+        c.send(resp("DEL", "none"))
+        wait_until(lambda: client_fields(a, "LIST", "ID", ids[1])[0]["flags"] == "b")
+        a.command("CLIENT", "UNPAUSE")
+        ctx.check("unblock", c.read_exact(4) == b":0\r\n")
+        c.send(resp("BLPOP", "none", "0") + resp("CLIENT", "REPLY", "SKIP") + resp("BLPOP", "none", "0") + resp("ECHO", "next"))
+        for reply in (b"*-1\r\n", b"$4\r\nnext\r\n"):
+            wait_until(lambda: client_fields(a, "LIST", "ID", ids[1])[0]["flags"] == "b")
+            got = a.command("CLIENT", "UNBLOCK", ids[1])[0]
+            ctx.check("unblock", got == b":1\r\n", f"{got} before {reply}")
+            ctx.check("unblock", c.read_exact(len(reply)) == reply, f"{reply}")
         # A client whose command a pause holds back is not blocked, and the command dies with it.
         a.command("CLIENT", "PAUSE", "60000", "WRITE")
         c.send(resp("SET", "late", "1"))

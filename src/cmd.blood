@@ -296,7 +296,11 @@ fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 
 /// `run_command` for the callers that are not worth another copy of every handler.
 fn run_apart(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
-    run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+    let quiet = ses.no_touch && id != pulse.table.C_TOUCH
+    if quiet { ctx.db.set_quiet(true) }
+    let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+    if quiet { ctx.db.set_quiet(false) }
+    act
 }
 
 fn copy_args(p: pulse.resp.Parser, buf: [u8]) -> Vec<Vec<u8>> {
@@ -339,7 +343,7 @@ fn refuse(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut out: std.bytes
         pulse.resp.error(mut out, why)
         return .None
     }
-    if ses.multi { pulse.cmd_tx.abandon(mut ctx, mut ses) }
+    pulse.cmd_tx.abandon(mut ctx, mut ses)
     let b = std.bytes.Bytes.new()
     b.push_str("EXECABORT Transaction discarded because of: ")
     b.push_bytes(if why.starts_with(b"ERR ") { why[4..why.len()] } else { why })
@@ -375,6 +379,7 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
             b.push_str(upper_of(pulse.table.COMMANDS[top].name))
             b.push_str(" HELP.")
             pulse.resp.error(mut out, b.view_of())
+            ses.last_cmd = pulse.ctx.NO_COMMAND
             return .None
         }
         id = found
@@ -409,7 +414,8 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
             pulse.resp.error(mut out, "ERR Command not allowed inside a transaction")
             return .None
         }
-        ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) })
+        // After an error EXEC refuses them all anyway.
+        if !ses.multi_error { ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) }) }
         if writes(id) { ses.multi_writes = true }
         pulse.resp.simple(mut out, "QUEUED")
         return .None
@@ -424,20 +430,23 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let silent = ses.reply_mode == 1 || skipped
     let act: Action = .Continue
     let shown = false
-    let queued = ses.multi_queue.len()
     ctx.not_run += 1
     ses.last_cmd = pulse.ctx.NO_COMMAND
     if top is .Some(t) {
         ses.last_cmd = t
         if admit(mut ctx, mut ses, p, buf, mut out, t) is .Some(id) {
             ctx.not_run -= 1
-            if id == pulse.table.C_CLIENT_REPLY { return run_apart(mut ctx, mut ses, p, buf, now, mut out, id) }
+            if id == pulse.table.C_CLIENT_REPLY {
+                act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
+                if silent && out.len() > before && out.view_of()[before] == '-' { out.truncate(before); ses.skip_replies = 0 }
+                return act
+            }
             act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
             shown = confirms(id) && !(id == pulse.table.C_RESET && skipped)
         } else if ses.postponed {
             ses.block_args = copy_args(p, buf)
             return .Continue
-        } else if ses.multi_queue.len() == queued {
+        } else if out.view_of()[before] == '-' {
             ctx.total_errors += 1
             if ses.multi { ses.multi_error = true }
         }
@@ -461,10 +470,10 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     act
 }
 
-/// Whether nothing about the client or the server holds a command back: no MULTI, password,
-/// subscriptions, CLIENT REPLY setting or pause.
+/// Whether nothing about the client or the server changes how a command runs: no MULTI, password,
+/// subscriptions, CLIENT REPLY or NO-TOUCH setting, or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
-    !ses.multi && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
+    !ses.multi && !ses.no_touch && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
         && !ctx.password_set && !ctx.loading && ctx.pause_until_ms == 0
 }
 

@@ -149,6 +149,10 @@ pub struct Db {
     pub expired_keys: u64 = 0
     /// Set while the memory policy counts accesses (LFU), with its two settings.
     pub lfu: bool = false
+    /// The running command doesn't count as a use of its keys (CLIENT NO-TOUCH).
+    quiet: bool = false
+    /// `lfu` or `quiet`, so that `touch` only has one thing to test.
+    odd_touch: bool = false
     pub lfu_factor: u64 = 10
     pub lfu_decay: u64 = 1
     lfu_rng: u64 = 0x9e37_79b9_7f4a_7c15
@@ -277,7 +281,14 @@ priv fn lfu_touch(mut db: Db, i: u64) {
 /// Records that a command used entry `i`.
 @inline(always)
 priv fn touch(mut db: Db, i: u64) {
-    if db.lfu { lfu_touch(mut db, i) } else { db.entries[i].access = db.clock }
+    if db.odd_touch { slow_touch(mut db, i) } else { db.entries[i].access = db.clock }
+}
+
+priv fn slow_touch(mut db: Db, i: u64) { if !db.quiet { lfu_touch(mut db, i) } }
+
+pub fn Db.set_quiet(mut db: Db, on: bool) {
+    db.quiet = on
+    db.odd_touch = db.lfu || on
 }
 
 /// Finds the value of `k`, which must have type `kind`. An expired key is gone.
@@ -567,7 +578,8 @@ priv fn drop_expired(mut db: Db, k: [u8], i: u64) {
     remove_at(mut db, i)
 }
 
-priv fn note_expired(mut db: Db, k: [u8], what: Expired, emptied: bool) {
+/// Remembers for `take_pending_expired` that a key, a field or a member expired.
+pub fn note_expired(mut db: Db, k: [u8], what: Expired, emptied: bool) {
     db.pending_expired.push(PendingExpire { db: db.active, key: copy_bytes(k), what, emptied })
     db.news = true
 }
