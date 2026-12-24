@@ -18,12 +18,18 @@ fn cmd_hset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     if argc % 2 != 0 { return pulse.cmd.reply_arity(mut out, "hset") }
     let k = p.arg(buf, 1)
     let f = ctx.db.make(k, .Hash, now)?
+    let hlim = ctx.config_u64(b"hash-max-listpack-value")
+    let eli = ctx.config_u64(b"hash-max-listpack-entries")
     let added: i64 = 0
     let i: u64 = 2
     while i < argc {
-        if ctx.db.hashes.at[f.id].map.set(p.arg(buf, i), p.arg(buf, i + 1)) { added += 1 }
+        let fld = p.arg(buf, i)
+        let val = p.arg(buf, i + 1)
+        if ctx.db.hashes.at[f.id].map.set(fld, val) { added += 1 }
+        ctx.db.hashes.at[f.id].note_field(fld, val, hlim)
         i += 2
     }
+    ctx.db.hashes.at[f.id].note_size(eli)
     ctx.changed(k)
     ctx.event(pulse.ctx.EV_HASH, "hset", k)
     pulse.resp.integer(mut out, added)

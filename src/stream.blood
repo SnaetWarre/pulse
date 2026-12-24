@@ -564,6 +564,89 @@ pub fn Stream.new(key: std.crypto.SipKey) -> Stream {
     }
 }
 
+/// Deep copy of a stream, used by COPY. Every block, group, pending entry and IDMP record is
+/// duplicated so later changes to either stream never affect the other.
+pub fn Stream.clone_of(s: Stream) -> Stream {
+    let out = Stream.new(s.key)
+    let blocks: Vec<Block> = Vec.with_capacity(s.blocks.len())
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        let nb = Block { alive: b.alive, first: b.first, last: b.last }
+        for i in 0..b.ids.len() { nb.ids.push(b.ids[i]) }
+        for i in 0..b.offsets.len() { nb.offsets.push(b.offsets[i]) }
+        nb.data.push_bytes(b.data.view_of())
+        nb.names.push_bytes(b.names.view_of())
+        for i in 0..b.name_ends.len() { nb.name_ends.push(b.name_ends[i]) }
+        blocks.push(move nb)
+    }
+    out.blocks = move blocks
+    out.block_head = s.block_head
+    out.count = s.count
+    out.last = s.last
+    out.max_deleted = s.max_deleted
+    out.added = s.added
+    out.idmp_duration = s.idmp_duration
+    out.idmp_maxsize = s.idmp_maxsize
+    out.prune_cursor = s.prune_cursor
+    out.iids_tracked = s.iids_tracked
+    out.iids_added = s.iids_added
+    out.iids_duplicates = s.iids_duplicates
+
+    let groups: Vec<Group> = Vec.with_capacity(s.groups.len())
+    for gi in 0..s.groups.len() {
+        let g = s.groups[gi]
+        let ng = Group {
+            alive: g.alive,
+            name: copy_bytes(g.name),
+            last_delivered: g.last_delivered,
+            entries_read: g.entries_read,
+            lag_valid: g.lag_valid,
+            nacked_next: g.nacked_next,
+            consumer_index: std.SecureMap.with_key<Vec<u8>, u64>(s.key),
+        }
+        g.pel.for_each(|id: Id, p: Pending| -> () {
+            ng.pel.insert(id, Pending {
+                owner: p.owner, delivery_time: p.delivery_time, count: p.count, seq: p.seq,
+            })
+        })
+        g.nacked.for_each(|seq: u64, id: Id| -> () { ng.nacked.insert(seq, id) })
+        for ci in 0..g.consumers.len() {
+            let c = g.consumers[ci]
+            let nc = Consumer { name: copy_bytes(c.name), alive: c.alive, seen: c.seen, active: c.active }
+            c.pending.for_each(|id: Id, v: u8| -> () { nc.pending.insert(id, v) })
+            ng.consumers.push(move nc)
+        }
+        for i in 0..g.consumer_free.len() { ng.consumer_free.push(g.consumer_free[i]) }
+        let ck = g.consumer_index.keys_view()
+        let cv = g.consumer_index.values_view()
+        for i in 0..ck.len() { ng.consumer_index.insert(ck[i].clone(), cv[i]) }
+        groups.push(move ng)
+    }
+    out.groups = move groups
+    let gk = s.group_index.keys_view()
+    let gv = s.group_index.values_view()
+    for i in 0..gk.len() { out.group_index.insert(gk[i].clone(), gv[i]) }
+    for i in 0..s.group_free.len() { out.group_free.push(s.group_free[i]) }
+
+    out.producers = std.SecureMap.with_key<Vec<u8>, Producer>(s.key)
+    let pk = s.producers.keys_view()
+    let pv = s.producers.values_view()
+    for pi in 0..pk.len() {
+        let p = pv[pi]
+        let np = Producer { index: std.SecureMap.with_key<Vec<u8>, Id>(s.key) }
+        for ri in 0..p.records.len() {
+            if p.records.get(ri) is .Some(r) {
+                np.records.push_back(IdmpRecord { iid: copy_bytes(r.iid), stream_id: r.stream_id, at_ms: r.at_ms })
+            }
+        }
+        let ik = p.index.keys_view()
+        let iv = p.index.values_view()
+        for ii in 0..ik.len() { np.index.insert(ik[ii].clone(), iv[ii]) }
+        out.producers.insert(pk[pi].clone(), move np)
+    }
+    out
+}
+
 /// Number of live entries.
 pub fn Stream.len(s: Stream) -> u64 { s.count }
 

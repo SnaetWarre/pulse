@@ -76,7 +76,9 @@ fn push(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser
     let f = ctx.db.make(k, .List, now)?
     for i in 2..p.argc() {
         let item = p.arg(buf, i).to_vec()
+        let n = item.len()
         if front { ctx.db.lists.at[f.id].items.push_front(move item) } else { ctx.db.lists.at[f.id].items.push_back(move item) }
+        ctx.db.lists.at[f.id].added(n)
     }
     note_push(mut ctx, k, front)
     pulse.resp.integer(mut out, ctx.db.lists.at[f.id].items.len().to_i64())
@@ -102,7 +104,10 @@ fn pop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
 fn pop_items(mut ctx: pulse.ctx.Ctx, f: pulse.db.Found, front: bool, n: u64, mut out: std.bytes.Bytes) -> u64 {
     for _ in 0..n {
         let item = if front { ctx.db.lists.at[f.id].items.pop_front() } else { ctx.db.lists.at[f.id].items.pop_back() }
-        if item is .Some(v) { pulse.resp.bulk(mut out, v.view_of()) }
+        if item is .Some(v) {
+            ctx.db.lists.at[f.id].removed(v.len())
+            pulse.resp.bulk(mut out, v.view_of())
+        }
     }
     let left = ctx.db.lists.at[f.id].items.len()
     if left == 0 { ctx.db.drop_found(f) }

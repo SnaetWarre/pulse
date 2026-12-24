@@ -90,7 +90,7 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
             return .Continue
         }
     }
-    ctx.db.set(k, v, mut_exp)
+    ctx.db.set_at(k, v, mut_exp, now)
     ctx.changed(k)
     ctx.event(pulse.ctx.EV_STRING, "set", k)
     if mut_exp != 0 { ctx.event(pulse.ctx.EV_GENERIC, "expire", k) }

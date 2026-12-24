@@ -5,7 +5,16 @@ namespace pulse.cmd_keys
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
     .Some(match id {
         pulse.table.C_DEL | pulse.table.C_UNLINK => cmd_del(mut ctx, mut ses, p, buf, now, mut out),
-        pulse.table.C_EXISTS | pulse.table.C_TOUCH => cmd_exists(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_EXISTS => cmd_exists(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_TOUCH => cmd_touch(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_KEYS => cmd_keys(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_SCAN => cmd_scan(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_RANDOMKEY => cmd_randomkey(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_RENAME => cmd_rename(mut ctx, mut ses, p, buf, now, mut out, false),
+        pulse.table.C_RENAMENX => cmd_rename(mut ctx, mut ses, p, buf, now, mut out, true),
+        pulse.table.C_COPY => cmd_copy(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_SORT => cmd_sort(mut ctx, mut ses, p, buf, now, mut out, true)?,
+        pulse.table.C_SORT_RO => cmd_sort(mut ctx, mut ses, p, buf, now, mut out, false)?,
         pulse.table.C_EXPIRE => cmd_expire(mut ctx, mut ses, p, buf, now, mut out, "expire", 1000, false),
         pulse.table.C_PEXPIRE => cmd_expire(mut ctx, mut ses, p, buf, now, mut out, "pexpire", 1, false),
         pulse.table.C_EXPIREAT => cmd_expire(mut ctx, mut ses, p, buf, now, mut out, "expireat", 1000, true),
@@ -22,10 +31,14 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_FLUSHDB => cmd_flush(mut ctx, mut ses, p, buf, now, mut out, false),
         pulse.table.C_FLUSHALL => cmd_flush(mut ctx, mut ses, p, buf, now, mut out, true),
         pulse.table.C_OBJECT_ENCODING => object_encoding(mut ctx, mut ses, p, buf, now, mut out),
-        pulse.table.C_OBJECT_REFCOUNT => object_number(mut ctx, mut ses, p, buf, now, mut out, 1),
-        pulse.table.C_OBJECT_IDLETIME => object_number(mut ctx, mut ses, p, buf, now, mut out, 0),
+        pulse.table.C_OBJECT_REFCOUNT => object_refcount(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_OBJECT_IDLETIME => object_idletime(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_OBJECT_FREQ => object_freq(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_OBJECT_HELP => object_help(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_BLESS_SET => cmd_bless_set(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_BLESS_GET => cmd_bless_get(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_BLESS_CLEAR => cmd_bless_clear(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_BLESS_SCAN => cmd_bless_scan(mut ctx, mut ses, p, buf, now, mut out),
         _ => return .None,
     })
 }
@@ -54,6 +67,800 @@ fn cmd_exists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     pulse.resp.integer(mut out, count)
     .Continue
 }
+
+@inline(always)
+fn cmd_touch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let count: i64 = 0
+    for i in 1..p.argc() {
+        if ctx.db.touch_key(p.arg(buf, i), now) { count += 1 }
+    }
+    pulse.resp.integer(mut out, count)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Glob matching: `*`, `?`, `[...]` with ranges, `^` negating, and `\` escapes.
+// Iterative star backtracking handles `a*a*a*b` in polynomial time.
+
+priv fn class_match(pat: [u8], start: u64, ch: u8) -> (bool, u64) {
+    let n = pat.len()
+    let mut_i: u64 = start + 1u64
+    let neg = mut_i < n && pat[mut_i] == '^'
+    if neg { mut_i += 1u64 }
+    let matched = false
+    while mut_i < n {
+        if pat[mut_i] == ']' {
+            mut_i += 1u64
+            return (if neg { !matched } else { matched }, mut_i)
+        }
+        let c = pat[mut_i]
+        let escaped = c == '\\' && mut_i + 1u64 < n
+        let cval: u8 = if escaped {
+            mut_i += 1u64
+            pat[mut_i]
+        } else { c }
+        mut_i += 1u64
+        if !escaped && mut_i + 1u64 < n && pat[mut_i] == '-' {
+            let end = pat[mut_i + 1u64]
+            mut_i += 2u64
+            let lo: u8 = if cval < end { cval } else { end }
+            let hi: u8 = if cval < end { end } else { cval }
+            if ch >= lo && ch <= hi { matched = true }
+        } else if ch == cval {
+            matched = true
+        }
+    }
+    (if neg { !matched } else { matched }, n)
+}
+
+fn glob_match(pat: [u8], text: [u8]) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = 0
+    let star_ti: u64 = 0
+    let has_star = false
+    while ti < tn {
+        if pi < pn {
+            let pc = pat[pi]
+            if pc == '*' {
+                while pi < pn && pat[pi] == '*' { pi += 1u64 }
+                has_star = true
+                star_pi = pi
+                star_ti = ti
+                continue
+            }
+            if pc == '?' {
+                pi += 1u64
+                ti += 1u64
+                continue
+            }
+            if pc == '\\' && pi + 1u64 < pn {
+                if pat[pi + 1u64] == text[ti] {
+                    pi += 2u64
+                    ti += 1u64
+                    continue
+                }
+            } else if pc == '[' {
+                let (ok, next) = class_match(pat, pi, text[ti])
+                if ok {
+                    pi = next
+                    ti += 1u64
+                    continue
+                }
+            } else if pc == text[ti] {
+                pi += 1u64
+                ti += 1u64
+                continue
+            }
+        }
+        if has_star {
+            star_ti += 1u64
+            ti = star_ti
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+    while pi < pn && pat[pi] == '*' { pi += 1u64 }
+    pi == pn
+}
+
+// ---------------------------------------------------------------------------
+// KEYS and SCAN
+
+fn cmd_keys(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let pat = p.arg(buf, 1)
+    let n = ctx.db.len()
+    let hits: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        if ctx.db.entry_live(i, now) {
+            let k = ctx.db.entry_key(i)
+            if glob_match(pat, k) { hits.push(i) }
+        }
+        i += 1u64
+    }
+    pulse.resp.array(mut out, hits.len())
+    for idx in hits { pulse.resp.bulk(mut out, ctx.db.entry_key(idx)) }
+    .Continue
+}
+
+/// Cursor parsing matching Redis's tolerant strtoull form: leading whitespace, an optional
+/// sign, decimal digits, and no trailing bytes. Negative inputs whose wrapped value exceeds
+/// i64 max are refused, while values above i64 max with a leading '+' are accepted.
+priv fn parse_cursor(s: [u8]) -> Option<u64> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    while i < n && (s[i] == 32u8 || (s[i] >= 9u8 && s[i] <= 13u8)) { i += 1u64 }
+    if i >= n { return .None }
+    let neg = s[i] == '-'
+    if neg || s[i] == '+' { i += 1u64 }
+    if i >= n { return .None }
+    let acc: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        let val: u64 = if acc == 0u64 { 0u64 } else { (std.u64.MAX - acc) + 1u64 }
+        if val > std.i64.MAX.to_u64() { return .None }
+        return .Some(val)
+    }
+    .Some(acc)
+}
+
+@derive(Copy, Eq)
+priv enum DbArg { Ok(i64), NotInteger, OutOfInt32 }
+
+priv fn parse_db_arg(s: [u8]) -> DbArg {
+    let .Some(v) = pulse.cmd.parse_int(s) else { return .NotInteger }
+    if v < -2147483648i64 || v > 2147483647i64 { return .OutOfInt32 }
+    .Ok(v)
+}
+
+priv fn db_arg_error(mut out: std.bytes.Bytes, a: DbArg) -> pulse.cmd.Action {
+    match a {
+        .NotInteger => pulse.cmd.reply_not_integer(mut out),
+        .OutOfInt32 => pulse.cmd.fail_with(mut out, "ERR value is out of range, value must between -2147483648 and 2147483647"),
+        .Ok(_) => .Continue,
+    }
+}
+
+fn cmd_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let argc = p.argc()
+    let .Some(cursor) = parse_cursor(p.arg(buf, 1)) else {
+        return pulse.cmd.fail_with(mut out, "ERR invalid cursor")
+    }
+    let pat: Option<Vec<u8>> = .None
+    let typ: Option<Vec<u8>> = .None
+    let count: u64 = 10u64
+    let i: u64 = 2u64
+    while i < argc {
+        let o = p.arg(buf, i)
+        if pulse.cmd.name_is(o, "MATCH") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            pat = .Some(p.arg(buf, i + 1u64).to_vec())
+            i += 2u64
+        } else if pulse.cmd.name_is(o, "COUNT") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(c) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.reply_not_integer(mut out)
+            }
+            if c <= 0i64 { return pulse.cmd.reply_syntax(mut out) }
+            count = c.to_u64()
+            i += 2u64
+        } else if pulse.cmd.name_is(o, "TYPE") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            typ = .Some(p.arg(buf, i + 1u64).to_vec())
+            i += 2u64
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+    }
+    let idxs: Vec<u64> = []
+    let next = ctx.db.scan_into(cursor, count, mut idxs)
+    let hits: Vec<u64> = []
+    for j in 0..idxs.len() {
+        let idx = idxs[j]
+        if !ctx.db.entry_live(idx, now) { continue }
+        let k = ctx.db.entry_key(idx)
+        if pat is .Some(pat_v) {
+            if !glob_match(pat_v.view_of(), k) { continue }
+        }
+        if typ is .Some(t) {
+            let kn = pulse.db.kind_name(ctx.db.entry_kind(idx))
+            if !pulse.ctx.eq_ci(t.view_of(), kn) { continue }
+        }
+        hits.push(idx)
+    }
+    let nb = std.bytes.Bytes.new()
+    nb.push_u64(next)
+    pulse.resp.array(mut out, 2u64)
+    pulse.resp.bulk(mut out, nb.view_of())
+    pulse.resp.array(mut out, hits.len())
+    for idx in hits { pulse.resp.bulk(mut out, ctx.db.entry_key(idx)) }
+    .Continue
+}
+
+@overflow(wrap)
+priv fn mix_seed(now: i64, ticks: u64) -> u64 {
+    let x = now.to_u64() ^ ticks * 0x9e37_79b9_7f4a_7c15u64 ^ 0xd1b5_4a32_d192_ed03u64
+    x = x ^ (x >> 30)
+    x = x * 0xbf58_476d_1ce4_e5b9u64
+    x = x ^ (x >> 27)
+    x = x * 0x94d0_49bb_1331_11ebu64
+    x ^ (x >> 31)
+}
+
+fn cmd_randomkey(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let seed = mix_seed(now, ctx.commands_processed)
+    if ctx.db.random_key(seed, now) is .Some(k) {
+        pulse.resp.bulk(mut out, k)
+    } else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// RENAME, RENAMENX, COPY, MOVE
+
+fn cmd_rename(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, nx: bool) -> pulse.cmd.Action {
+    let src = p.arg(buf, 1)
+    let dst = p.arg(buf, 2)
+    let res = if nx { ctx.db.rename_key_nx(src, dst, now) } else { ctx.db.rename_key(src, dst, now) }
+    match res {
+        .Missing => return pulse.cmd.fail_with(mut out, "ERR no such key"),
+        .DestinationExists => {
+            pulse.resp.integer(mut out, 0)
+            return .Continue
+        }
+        .Renamed => {},
+    }
+    if !src.eq(dst) {
+        ctx.changed(src)
+        ctx.changed(dst)
+        ctx.event(pulse.ctx.EV_GENERIC, "rename_from", src)
+        ctx.event(pulse.ctx.EV_GENERIC, "rename_to", dst)
+    }
+    if nx {
+        pulse.resp.integer(mut out, 1)
+    } else {
+        pulse.resp.simple(mut out, "OK")
+    }
+    .Continue
+}
+
+/// Marks a key changed in an inactive database: watches and blocked clients there are woken.
+priv fn changed_in(mut ctx: pulse.ctx.Ctx, dbi: u64, key: [u8]) {
+    ctx.prop_default = true
+    ctx.dirty += 1
+    for i in 0..ctx.watches.len() {
+        if ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
+            ctx.watches[i].dirty = true
+        }
+    }
+    for i in 0..ctx.blocked.len() {
+        if ctx.blocked[i].db == dbi && !ctx.blocked[i].ready {
+            let bkeys = ctx.blocked[i].keys
+            let hit = false
+            for j in 0..bkeys.len() {
+                if bkeys[j].view_of().eq(key) { hit = true }
+            }
+            if hit {
+                ctx.blocked[i].ready = true
+                let sid = ctx.blocked[i].sid
+                ctx.ready_blocked.push_back(sid)
+            }
+        }
+    }
+}
+
+fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let argc = p.argc()
+    let src = p.arg(buf, 1)
+    let dst = p.arg(buf, 2)
+    let dest_db: u64 = ctx.db.active
+    let replace = false
+    let i: u64 = 3u64
+    while i < argc {
+        let o = p.arg(buf, i)
+        if pulse.cmd.name_is(o, "DB") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let d = parse_db_arg(p.arg(buf, i + 1u64))
+            let .Ok(dv) = d else { return db_arg_error(mut out, d) }
+            if dv < 0i64 || dv.to_u64() >= ctx.db.databases {
+                return pulse.cmd.fail_with(mut out, "ERR DB index is out of range")
+            }
+            dest_db = dv.to_u64()
+            i += 2u64
+        } else if pulse.cmd.name_is(o, "REPLACE") {
+            replace = true
+            i += 1u64
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+    }
+    if dest_db == ctx.db.active && src.eq(dst) {
+        return pulse.cmd.fail_with(mut out, "ERR source and destination objects are the same")
+    }
+    let res = ctx.db.copy_key(src, dst, dest_db, replace, now)
+    match res {
+        .OutOfRange => return pulse.cmd.fail_with(mut out, "ERR DB index is out of range"),
+        .SameKey => return pulse.cmd.fail_with(mut out, "ERR source and destination objects are the same"),
+        .Missing | .Exists => {
+            pulse.resp.integer(mut out, 0)
+            return .Continue
+        }
+        .Copied => {},
+    }
+    if dest_db == ctx.db.active {
+        ctx.changed(dst)
+        ctx.event(pulse.ctx.EV_GENERIC, "copy_to", dst)
+    } else {
+        changed_in(mut ctx, dest_db, dst)
+        ctx.watch_key_db(dest_db, dst)
+        ctx.event_in(dest_db, pulse.ctx.EV_GENERIC, "copy_to", dst)
+    }
+    pulse.resp.integer(mut out, 1)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// SORT and SORT_RO
+
+priv struct SortOpts {
+    by: Option<Vec<u8>> = .None
+    gets: Vec<Vec<u8>> = []
+    desc: bool = false
+    alpha: bool = false
+    offset: i64 = 0
+    count: i64 = -1
+    store: Option<Vec<u8>> = .None
+    dontsort: bool = false
+}
+
+priv fn is_digit_ci(c: u8, base: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10u32) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10u32) }
+    .None
+}
+
+/// Parses an optional sign, 0x hex mantissa (with optional dot and binary exponent), and
+/// returns its value. At least one hex digit is required.
+priv fn parse_hex_score(s: [u8], start: u64, neg: bool) -> Option<f64> {
+    let i = start
+    let n = s.len()
+    let mant: f64 = 0.0
+    let frac_bits: i64 = 0
+    let dot = false
+    let digits: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c == '.' {
+            if dot { return .None }
+            dot = true
+            i += 1u64
+            continue
+        }
+        if c == 'p' || c == 'P' {
+            i += 1u64
+            let exp_neg = false
+            if i < n && (s[i] == '+' || s[i] == '-') {
+                exp_neg = s[i] == '-'
+                i += 1u64
+            }
+            if i >= n { return .None }
+            let eacc: i64 = 0
+            while i < n {
+                let d = s[i]
+                if d < '0' || d > '9' { return .None }
+                if eacc < 1_000_000i64 { eacc = eacc * 10i64 + (d - '0').to_i64() }
+                i += 1u64
+            }
+            if digits == 0u64 { return .None }
+            if mant == 0.0 { return .Some(0.0) }
+            let p_exp: i64 = if exp_neg { -eacc } else { eacc }
+            let total_exp: i64 = p_exp - frac_bits
+            if total_exp > 1100i64 { return .None }
+            if total_exp < -1200i64 {
+                // Vanishingly small but nonzero nonzero hex float: strtod sets ERANGE.
+                return .None
+            }
+            let v = mant * std.f64.pow(2.0, total_exp.to_f64())
+            if v != v || v == std.f64.INFINITY { return .None }
+            if neg { return .Some(-v) }
+            return .Some(v)
+        }
+        let d = is_digit_ci(c, 16u8) ?? return .None
+        if d >= 16u32 { return .None }
+        mant = mant * 16.0 + d.to_f64()
+        digits += 1u64
+        if dot { frac_bits += 4i64 }
+        i += 1u64
+    }
+    if digits == 0u64 { return .None }
+    if mant == 0.0 { return .Some(0.0) }
+    let v = mant * std.f64.pow(2.0, (0i64 - frac_bits).to_f64())
+    if v != v || v == std.f64.INFINITY || v == std.f64.NEG_INFINITY { return .None }
+    if neg { return .Some(-v) }
+    .Some(v)
+}
+
+/// Whether the unsigned digits after a sign spell infinity.
+priv fn is_inf_literal(s: [u8], from: u64) -> bool {
+    let n = s.len() - from
+    if n == 3u64 {
+        return (s[from] == 'i' || s[from] == 'I')
+            && (s[from + 1u64] == 'n' || s[from + 1u64] == 'N')
+            && (s[from + 2u64] == 'f' || s[from + 2u64] == 'F')
+    }
+    if n == 8u64 {
+        let lit = b"infinity"
+        let i: u64 = 0
+        while i < 8u64 {
+            let c = s[from + i]
+            let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            if lc != lit[i] { return false }
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+priv fn parse_score(s: [u8]) -> Option<f64> {
+    let n = s.len()
+    if n == 0 { return .None }
+    for i in 0..n {
+        let b = s[i]
+        if b <= 32u8 || b == 127u8 { return .None }
+    }
+    let i: u64 = if s[0] == '+' || s[0] == '-' { 1u64 } else { 0u64 }
+    if i >= n { return .None }
+    let neg = s[0] == '-'
+    if i + 1u64 < n && s[i] == '0' && (s[i + 1u64] == 'x' || s[i + 1u64] == 'X') {
+        return parse_hex_score(s, i + 2u64, neg)
+    }
+    let v: f64 = try {
+        std.num.parse_f64_bytes(s)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if v != v { return .None }
+    if is_inf_literal(s, i) { return .Some(v) }
+    if v == std.f64.INFINITY || v == std.f64.NEG_INFINITY { return .None }
+    if v == 0.0 {
+        // Reject decimal underflow to zero (e.g. 1e-400) unless the mantissa is actually zero.
+        let nonzero = false
+        let j: u64 = i
+        while j < n {
+            if s[j] >= '1' && s[j] <= '9' { nonzero = true }
+            j += 1u64
+        }
+        if nonzero {
+            // Find the decimal exponent value, if any, to allow 1e-324 but reject 1e-400.
+            let epos = std.bytes.find_byte(s, i, n, 'e')
+            let epos2 = std.bytes.find_byte(s, i, n, 'E')
+            let ep = if epos < n { epos } else { epos2 }
+            let expval: i64 = if ep < n {
+                let k = ep + 1u64
+                let eneg = k < n && s[k] == '-'
+                let dstart = if k < n && (s[k] == '+' || s[k] == '-') { k + 1u64 } else { k }
+                let acc: i64 = 0
+                let m: u64 = dstart
+                while m < n {
+                    if s[m] < '0' || s[m] > '9' { return .None }
+                    if acc < 1_000_000i64 { acc = acc * 10i64 + (s[m] - '0').to_i64() }
+                    m += 1u64
+                }
+                if eneg { -acc } else { acc }
+            } else { 0i64 }
+            if expval <= -325i64 { return .None }
+        }
+    }
+    .Some(v)
+}
+
+/// Replaces the first `*` in `pat` with `elem`.
+priv fn subst_pattern(pat: [u8], elem: [u8]) -> Vec<u8> {
+    let star = std.bytes.find_byte(pat, 0, pat.len(), '*')
+    if star >= pat.len() { return pat.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(pat.len() - 1u64 + elem.len())
+    out.push_bytes(pat[0..star])
+    out.push_bytes(elem)
+    out.push_bytes(pat[star + 1u64..pat.len()])
+    out
+}
+
+/// Finds the `->` split in a SORT/GET/BY pattern.
+priv fn arrow_at(pat: [u8]) -> Option<u64> {
+    if pat.len() < 2u64 { return .None }
+    let i: u64 = 0
+    while i + 1u64 < pat.len() {
+        if pat[i] == '-' && pat[i + 1u64] == '>' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Looks up one SORT BY/GET pattern for `elem`. `None` when the key/field is missing or not the
+/// right type. `#` returns the element itself.
+fn sort_lookup(mut ctx: pulse.ctx.Ctx, pat: [u8], elem: [u8], now: i64) -> Option<Vec<u8>> {
+    if pat.len() == 1u64 && pat[0] == '#' { return .Some(elem.to_vec()) }
+    if arrow_at(pat) is .Some(at) {
+        let key = subst_pattern(pat[0..at], elem)
+        let field = subst_pattern(pat[at + 2u64..pat.len()], elem)
+        let kind = ctx.db.kind_of(key.view_of(), now)
+        if kind != .Some(.Hash) { return .None }
+        let got: Option<[u8]> = try { ctx.db.hget(key.view_of(), field.view_of(), now)? } catch { pulse.db.WrongType { .. } => return .None }
+        if got is .Some(v) { return .Some(v.to_vec()) }
+        return .None
+    }
+    let key = subst_pattern(pat, elem)
+    let kind = ctx.db.kind_of(key.view_of(), now)
+    if kind != .Some(.Str) { return .None }
+    let got: Option<[u8]> = try { ctx.db.get(key.view_of(), now)? } catch { pulse.db.WrongType { .. } => return .None }
+    if got is .Some(v) { return .Some(v.to_vec()) }
+    .None
+}
+
+@derive(std.Default)
+priv struct SortItem {
+    value: Vec<u8>
+    weight: Vec<u8>
+    score: f64
+    has_weight: bool
+}
+
+priv fn flip_ord(o: std.Ordering) -> std.Ordering {
+    match o {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+priv fn sort_cmp(items: Vec<SortItem>, ia: u64, ib: u64, alpha: bool, by: bool, desc: bool) -> std.Ordering {
+    let a = items[ia]
+    let b = items[ib]
+    if alpha {
+        let o = if by { std.bytes.cmp(a.weight.view_of(), b.weight.view_of()) }
+                else { std.bytes.cmp(a.value.view_of(), b.value.view_of()) }
+        return if desc { flip_ord(o) } else { o }
+    }
+    if by && a.has_weight && b.has_weight {
+        if a.score < b.score { return .Less }
+        if a.score > b.score { return .Greater }
+        return .Equal
+    }
+    if a.score < b.score { return .Less }
+    if a.score > b.score { return .Greater }
+    std.bytes.cmp(a.value.view_of(), b.value.view_of())
+}
+
+fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, allow_store: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let opts = SortOpts {}
+    let i: u64 = 2u64
+    while i < argc {
+        let o = p.arg(buf, i)
+        if pulse.cmd.name_is(o, "BY") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let pat = p.arg(buf, i + 1u64)
+            let has_star = std.bytes.find_byte(pat, 0u64, pat.len(), '*') < pat.len()
+            opts.dontsort = pulse.cmd.name_is(pat, "nosort") || !has_star
+            opts.by = .Some(pat.to_vec())
+            i += 2u64
+        } else if pulse.cmd.name_is(o, "LIMIT") {
+            if i + 2u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            let .Some(off) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+                return pulse.cmd.reply_not_integer(mut out)
+            }
+            let .Some(cnt) = pulse.cmd.parse_int(p.arg(buf, i + 2u64)) else {
+                return pulse.cmd.reply_not_integer(mut out)
+            }
+            opts.offset = off
+            opts.count = cnt
+            i += 3u64
+        } else if pulse.cmd.name_is(o, "GET") {
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            opts.gets.push(p.arg(buf, i + 1u64).to_vec())
+            i += 2u64
+        } else if pulse.cmd.name_is(o, "ASC") {
+            opts.desc = false
+            i += 1u64
+        } else if pulse.cmd.name_is(o, "DESC") {
+            opts.desc = true
+            i += 1u64
+        } else if pulse.cmd.name_is(o, "ALPHA") {
+            opts.alpha = true
+            i += 1u64
+        } else if pulse.cmd.name_is(o, "STORE") {
+            if !allow_store || i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            opts.store = .Some(p.arg(buf, i + 1u64).to_vec())
+            i += 2u64
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+    }
+
+    let key = p.arg(buf, 1)
+    let elems: Vec<Vec<u8>> = []
+    let kind = ctx.db.kind_of(key, now)
+    if kind is .Some(k) {
+        if k == .List {
+            let .Some(f) = ctx.db.look(key, .List, now)? else { return .Continue }
+            let items = ctx.db.lists.at[f.id].items
+            for j in 0..items.len() {
+                if items.get(j) is .Some(it) { elems.push(it.view_of().to_vec()) }
+            }
+        } else if k == .Set {
+            let .Some(f) = ctx.db.look(key, .Set, now)? else { return .Continue }
+            let map = ctx.db.sets.at[f.id].map
+            for j in 0..map.len() {
+                let (m, _) = map.at(j)
+                elems.push(m.to_vec())
+            }
+        } else if k == .ZSet {
+            let .Some(f) = ctx.db.look(key, .ZSet, now)? else { return .Continue }
+            let order = ctx.db.zsets.at[f.id].order
+            for j in 0..order.len() {
+                if order.at(j) is .Some(pair) { elems.push(pair.1.to_vec()) }
+            }
+        } else {
+            fail pulse.db.WrongType {}
+        }
+    }
+
+    let items: Vec<SortItem> = []
+    for ei in 0..elems.len() {
+        let e = std.mem.take(mut elems[ei])
+        let weight: Vec<u8> = []
+        let score: f64 = 0.0
+        let has_weight = false
+        if opts.alpha {
+            if opts.by is .Some(by) {
+                if !opts.dontsort {
+                    if sort_lookup(mut ctx, by.view_of(), e.view_of(), now) is .Some(w) {
+                        weight = move w
+                    }
+                }
+            }
+        } else if !opts.dontsort {
+            if opts.by is .Some(by) {
+                if sort_lookup(mut ctx, by.view_of(), e.view_of(), now) is .Some(w) {
+                    let .Some(sc) = parse_score(w.view_of()) else {
+                        return pulse.cmd.fail_with(mut out, "ERR One or more scores can't be converted into double")
+                    }
+                    score = sc
+                    has_weight = true
+                } else {
+                    score = 0.0
+                }
+            } else {
+                let .Some(sc) = parse_score(e.view_of()) else {
+                    return pulse.cmd.fail_with(mut out, "ERR One or more scores can't be converted into double")
+                }
+                score = sc
+            }
+        }
+        items.push(SortItem { value: move e, weight: move weight, score, has_weight })
+    }
+
+    if !opts.dontsort && items.len() > 1u64 {
+        let ord: Vec<u64> = []
+        for j in 0..items.len() { ord.push(j) }
+        let alpha = opts.alpha
+        let by = opts.by is .Some(_)
+        let desc = opts.desc
+        ord.sort_by(|ia: u64, ib: u64| -> std.Ordering {
+            sort_cmp(items, ia, ib, alpha, by, desc)
+        })
+        let sorted: Vec<SortItem> = Vec.with_capacity(items.len())
+        for idx in ord {
+            let it = std.mem.take(mut items[idx])
+            sorted.push(move it)
+        }
+        items = move sorted
+    }
+    if opts.dontsort {
+        if opts.desc { items.reverse() }
+    } else if opts.desc && !opts.alpha {
+        items.reverse()
+    }
+
+    // LIMIT selection.
+    let n = items.len()
+    let start: u64 = if opts.offset <= 0i64 {
+        0u64
+    } else {
+        let off = opts.offset.to_u64()
+        if off >= n { n } else { off }
+    }
+    let end: u64 = if opts.count < 0i64 {
+        n
+    } else {
+        let cnt = opts.count.to_u64()
+        let room = n - start
+        if cnt > room { n } else { start + cnt }
+    }
+
+    if opts.store is .Some(dest) {
+        let stored: Vec<Vec<u8>> = []
+        let si: u64 = start
+        while si < end {
+            if opts.gets.len() == 0 {
+                stored.push(items[si].value.clone())
+            } else {
+                for gi in 0..opts.gets.len() {
+                    let pat = opts.gets[gi]
+                    if sort_lookup(mut ctx, pat.view_of(), items[si].value.view_of(), now) is .Some(v) {
+                        stored.push(move v)
+                    } else {
+                        let empty: Vec<u8> = []
+                        stored.push(move empty)
+                    }
+                }
+            }
+            si += 1u64
+        }
+        let cnt = stored.len()
+        if cnt == 0u64 {
+            if ctx.db.remove(dest.view_of(), now) {
+                ctx.changed(dest.view_of())
+                ctx.event(pulse.ctx.EV_GENERIC, "del", dest.view_of())
+            }
+            pulse.resp.integer(mut out, 0)
+            return .Continue
+        }
+        let f = ctx.db.replace_at(dest.view_of(), .List, now)
+        for v in move stored {
+            let len = v.len()
+            ctx.db.lists.at[f.id].items.push_back(move v)
+            ctx.db.lists.at[f.id].added(len)
+        }
+        ctx.changed(dest.view_of())
+        ctx.event(pulse.ctx.EV_GENERIC, "sortstore", dest.view_of())
+        pulse.resp.integer(mut out, cnt.to_i64())
+        return .Continue
+    }
+
+    if opts.gets.len() == 0 {
+        pulse.resp.array(mut out, end - start)
+        let si: u64 = start
+        while si < end {
+            pulse.resp.bulk(mut out, items[si].value.view_of())
+            si += 1u64
+        }
+    } else {
+        pulse.resp.array(mut out, (end - start) * opts.gets.len())
+        let si: u64 = start
+        while si < end {
+            for gi in 0..opts.gets.len() {
+                let pat = opts.gets[gi]
+                if sort_lookup(mut ctx, pat.view_of(), items[si].value.view_of(), now) is .Some(v) {
+                    pulse.resp.bulk(mut out, v.view_of())
+                } else {
+                    pulse.resp.null_bulk_resp(mut out, ses.resp)
+                }
+            }
+            si += 1u64
+        }
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Expiry family (existing behavior)
 
 /// The TTL family: in units of `unit` ms, and the time itself rather than what is left with `at`.
 fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, unit: i64, at: bool) -> pulse.cmd.Action {
@@ -213,6 +1020,9 @@ fn cmd_type(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     .Continue
 }
 
+// ---------------------------------------------------------------------------
+// OBJECT
+
 fn object_encoding(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 2)
     let enc = ctx.db.encoding(
@@ -233,18 +1043,33 @@ fn object_encoding(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     .Continue
 }
 
-fn object_number(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, n: i64) -> pulse.cmd.Action {
+fn object_refcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.db.find(p.arg(buf, 2), now) is .Some(_) {
-        pulse.resp.integer(mut out, n)
+        pulse.resp.integer(mut out, 1)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
     }
     .Continue
 }
 
+fn object_idletime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let k = p.arg(buf, 2)
+    if ctx.db.find(k, now) is .None {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let pol = ctx.config_get(b"maxmemory-policy") ?? "noeviction"
+    if pulse.ctx.str_eq_ci(pol, "allkeys-lfu") || pulse.ctx.str_eq_ci(pol, "volatile-lfu") {
+        pulse.resp.error(mut out, "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
+    } else {
+        pulse.resp.integer(mut out, ctx.db.idle_seconds(k, now) ?? 0)
+    }
+    .Continue
+}
+
 fn object_freq(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 2)
-    if ctx.db.kind_of(k, now) is .None {
+    if ctx.db.find(k, now) is .None {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
@@ -252,7 +1077,7 @@ fn object_freq(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     if !pulse.ctx.str_eq_ci(pol, "allkeys-lfu") && !pulse.ctx.str_eq_ci(pol, "volatile-lfu") {
         pulse.resp.error(mut out, "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
     } else {
-        pulse.resp.integer(mut out, 5)
+        pulse.resp.integer(mut out, ctx.db.access_freq(k, now) ?? 5)
     }
     .Continue
 }
@@ -280,10 +1105,99 @@ fn object_help(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     .Continue
 }
 
-fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let .Some(n) = pulse.cmd.parse_int(p.arg(buf, 1)) else {
-        return pulse.cmd.reply_not_integer(mut out)
+// ---------------------------------------------------------------------------
+// BLESS
+
+fn cmd_bless_set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let tok = p.arg(buf, 3)
+    if !pulse.cmd.name_is(tok, "NO-EVICT") { return pulse.cmd.reply_syntax(mut out) }
+    let k = p.arg(buf, 2)
+    let res = ctx.db.bless_key(k, now)
+    if res is .None { return pulse.cmd.fail_with(mut out, "ERR no such key") }
+    if res == .Some(true) {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_GENERIC, "bless", k)
+        pulse.resp.integer(mut out, 1)
+    } else {
+        pulse.resp.integer(mut out, 0)
     }
+    .Continue
+}
+
+fn cmd_bless_clear(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let tok = p.arg(buf, 3)
+    if !pulse.cmd.name_is(tok, "NO-EVICT") { return pulse.cmd.reply_syntax(mut out) }
+    let k = p.arg(buf, 2)
+    let res = ctx.db.unbless_key(k, now)
+    if res is .None { return pulse.cmd.fail_with(mut out, "ERR no such key") }
+    if res == .Some(true) {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_GENERIC, "unbless", k)
+        pulse.resp.integer(mut out, 1)
+    } else {
+        pulse.resp.integer(mut out, 0)
+    }
+    .Continue
+}
+
+fn cmd_bless_get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let k = p.arg(buf, 2)
+    let flags = ctx.db.key_flags(k, now)
+    if flags is .None { return pulse.cmd.fail_with(mut out, "ERR no such key") }
+    let f = flags ?? 0u8
+    let has = f & pulse.db.KEY_NO_EVICT != 0
+    pulse.resp.array(mut out, if has { 1u64 } else { 0u64 })
+    if has { pulse.resp.bulk(mut out, b"NO-EVICT") }
+    .Continue
+}
+
+fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let argc = p.argc()
+    let .Some(cursor) = parse_cursor(p.arg(buf, 2)) else {
+        return pulse.cmd.fail_with(mut out, "ERR invalid cursor")
+    }
+    if !pulse.cmd.name_is(p.arg(buf, 3), "NO-EVICT") { return pulse.cmd.reply_syntax(mut out) }
+    let count: u64 = 10u64
+    let i: u64 = 4u64
+    if i < argc {
+        if !pulse.cmd.name_is(p.arg(buf, i), "COUNT") || i + 1u64 >= argc {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+        let .Some(c) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
+            return pulse.cmd.reply_not_integer(mut out)
+        }
+        if c <= 0i64 {
+            return pulse.cmd.fail_with(mut out, "ERR value is out of range, value must between 1 and 9223372036854775807")
+        }
+        count = c.to_u64()
+        i += 2u64
+        if i < argc { return pulse.cmd.reply_syntax(mut out) }
+    }
+    let idxs: Vec<u64> = []
+    let next = ctx.db.scan_into(cursor, count, mut idxs)
+    let hits: Vec<u64> = []
+    for j in 0..idxs.len() {
+        let idx = idxs[j]
+        if !ctx.db.entry_live(idx, now) { continue }
+        let flags = ctx.db.flags_of_entry(idx)
+        if flags & pulse.db.KEY_NO_EVICT == 0 { continue }
+        hits.push(idx)
+    }
+    let nb = std.bytes.Bytes.new()
+    nb.push_u64(next)
+    pulse.resp.array(mut out, 2u64)
+    pulse.resp.bulk(mut out, nb.view_of())
+    pulse.resp.array(mut out, hits.len())
+    for idx in hits { pulse.resp.bulk(mut out, ctx.db.entry_key(idx)) }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// SELECT, SWAPDB, MOVE
+
+fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let d = parse_db_arg(p.arg(buf, 1))
+    let .Ok(n) = d else { return db_arg_error(mut out, d) }
     if n < 0i64 || n.to_u64() >= ctx.db.databases {
         pulse.resp.error(mut out, "ERR DB index is out of range")
         return .Continue
@@ -309,6 +1223,12 @@ fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     let a = a_opt ?? 0i64
     let b = b_opt ?? 0i64
+    if a < -2147483648i64 || a > 2147483647i64 {
+        return pulse.cmd.fail_with(mut out, "ERR invalid first DB index")
+    }
+    if b < -2147483648i64 || b > 2147483647i64 {
+        return pulse.cmd.fail_with(mut out, "ERR invalid second DB index")
+    }
     if a < 0i64 || b < 0i64 || a.to_u64() >= ctx.db.databases || b.to_u64() >= ctx.db.databases {
         return pulse.cmd.fail_with(mut out, "ERR DB index is out of range")
     }
@@ -322,9 +1242,8 @@ fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 }
 
 fn cmd_move(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let .Some(dst) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
-        return pulse.cmd.reply_not_integer(mut out)
-    }
+    let d = parse_db_arg(p.arg(buf, 2))
+    let .Ok(dst) = d else { return db_arg_error(mut out, d) }
     if dst < 0i64 || dst.to_u64() >= ctx.db.databases {
         return pulse.cmd.fail_with(mut out, "ERR DB index is out of range")
     }

@@ -1,0 +1,461 @@
+/// Tests for the keyspace command family.
+namespace pulse.cmd_keys
+
+priv fn new_db() -> pulse.db.Db {
+    pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+}
+
+priv fn rq(args: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for i in 0..args.len() {
+        let a = args[i].view_of()
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec(mut db, p, req, now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
+    let got = feed(mut db, req, now)
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+priv fn send(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+priv fn expect_s(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, args: [str], now: i64, want: [u8]) needs { std.test.Asserts } {
+    let got = send(mut ctx, mut ses, rq(args), now)
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+test "keys matches glob classes ranges escapes and avoids exponential backtracking" {
+    let db = new_db()
+    let names: Vec<Vec<u8>> = [
+        b"a".to_vec(), b"b".to_vec(), b"-".to_vec(), b"[".to_vec(), b"]".to_vec(),
+        b"^".to_vec(), b"!".to_vec(), b"*".to_vec(), b"?".to_vec(), b"\\".to_vec(),
+        b"ab".to_vec(), b"a]".to_vec(), b"a[".to_vec(), b"a-".to_vec(), b"A".to_vec(),
+        b"0".to_vec(), b"9".to_vec(), b"m".to_vec(), b"z".to_vec(), b"hello".to_vec(),
+        b"hallo".to_vec(), b"hxllo".to_vec(), b"hllo".to_vec(),
+    ]
+    for i in 0..names.len() {
+        let args: Vec<Vec<u8>> = [b"SET".to_vec(), names[i].clone(), b"v".to_vec()]
+        expect(mut db, rqb(args), 1000, b"+OK\r\n")
+    }
+    expect(mut db, rq(["KEYS", "a[1]"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["SET", "a*", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["KEYS", "a\\*"]), 1000, b"*1\r\n$2\r\na*\r\n")
+    // Classes, negation, ranges and escapes.
+    expect(mut db, rq(["KEYS", "h[ae]llo"]), 1000, b"*2\r\n$5\r\nhello\r\n$5\r\nhallo\r\n")
+    expect(mut db, rq(["KEYS", "h[^e]llo"]), 1000, b"*2\r\n$5\r\nhallo\r\n$5\r\nhxllo\r\n")
+    expect(mut db, rq(["KEYS", "h?llo"]), 1000, b"*3\r\n$5\r\nhello\r\n$5\r\nhallo\r\n$5\r\nhxllo\r\n")
+    expect(mut db, rq(["KEYS", "a[-a]"]), 1000, b"*1\r\n$2\r\na-\r\n")
+    expect(mut db, rq(["KEYS", "[\\*]"]), 1000, b"*1\r\n$1\r\n*\r\n")
+    expect(mut db, rq(["KEYS", "[z-a]"]), 1000, b"*4\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nm\r\n$1\r\nz\r\n")
+    expect(mut db, rq(["KEYS", "[!a]"]), 1000, b"*2\r\n$1\r\na\r\n$1\r\n!\r\n")
+    // A long adversarial pattern must finish quickly and match only the trailing b.
+    let text = std.bytes.Bytes.new()
+    for _ in 0..4000u64 { text.push_byte('a') }
+    text.push_byte('b')
+    let t = text.into_vec()
+    let set_long: Vec<Vec<u8>> = [b"SET".to_vec(), t.clone(), b"v".to_vec()]
+    expect(mut db, rqb(set_long), 1000, b"+OK\r\n")
+    let pat = std.bytes.Bytes.new()
+    pat.push_str("a*a*a*a*a*a*a*a*b")
+    let req = std.bytes.Bytes.new()
+    req.push_str("*2\r\n$4\r\nKEYS\r\n$")
+    req.push_u64(pat.len())
+    req.push_str("\r\n")
+    req.push_bytes(pat.view_of())
+    req.push_str("\r\n")
+    let got = feed(mut db, req.into_vec(), 1000)
+    let want = std.bytes.Bytes.new()
+    want.push_str("*1\r\n$4001\r\n")
+    want.push_bytes(t.view_of())
+    want.push_str("\r\n")
+    assert std.bytes.eq(got.view_of(), want.view_of())
+}
+
+test "scan parsing, filters and cursor walk" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "a", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "b", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "c", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["LPUSH", "l", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SCAN", "abc"]), 1000, b"-ERR invalid cursor\r\n")
+    expect(mut db, rq(["SCAN", "-1"]), 1000, b"-ERR invalid cursor\r\n")
+    expect(mut db, rq(["SCAN", "0", "COUNT", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SCAN", "0", "COUNT", "0"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SCAN", "0", "COUNT", "-1"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SCAN", "0", "MATCH"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SCAN", "0", "TYPE"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SCAN", "0", "BOGUS", "x"]), 1000, b"-ERR syntax error\r\n")
+    // MATCH/TYPE filters and last-option-wins.
+    expect(mut db, rq(["SCAN", "0", "MATCH", "a*"]), 1000, b"*2\r\n$1\r\n0\r\n*1\r\n$1\r\na\r\n")
+    expect(mut db, rq(["SCAN", "0", "MATCH", "b", "MATCH", "a"]), 1000, b"*2\r\n$1\r\n0\r\n*1\r\n$1\r\na\r\n")
+    expect(mut db, rq(["SCAN", "0", "TYPE", "STRING"]), 1000, b"*2\r\n$1\r\n0\r\n*3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n")
+    expect(mut db, rq(["SCAN", "0", "TYPE", "list"]), 1000, b"*2\r\n$1\r\n0\r\n*1\r\n$1\r\nl\r\n")
+    expect(mut db, rq(["SCAN", "0", "TYPE", "nosuch"]), 1000, b"*2\r\n$1\r\n0\r\n*0\r\n")
+    // COUNT is a hint over examined entries; walking from 0 to 0 sees every key.
+    let req = std.bytes.Bytes.new()
+    req.push_str("*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\n1\r\n")
+    let r0 = feed(mut db, req.view_of(), 1000)
+    assert std.bytes.eq(r0.view_of(), b"*2\r\n$1\r\n3\r\n*1\r\n$1\r\nl\r\n")
+    // Cursor parsing accepts signs, spaces and huge values.
+    let huge = feed(mut db, rq(["SCAN", "-9223372036854775809"]), 1000)
+    assert std.bytes.eq(huge.view_of(), b"*2\r\n$1\r\n0\r\n*4\r\n$1\r\nl\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n")
+    let spaced = feed(mut db, rq(["SCAN", " 0"]), 1000)
+    assert spaced.len() > 0u64
+}
+
+test "touch, unlink, expiry and type" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "b", "2", "EX", "100"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["TOUCH", "a", "missing", "a"]), 1000, b":2\r\n")
+    expect(mut db, rq(["UNLINK", "a", "missing"]), 1000, b":1\r\n")
+    expect(mut db, rq(["UNLINK", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "a", "b"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "t", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "t"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["PTTL", "t"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["EXPIRETIME", "t"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["PEXPIRETIME", "t"]), 1000, b":-1\r\n")
+    expect(mut db, rq(["EXPIRE", "t", "10"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "t"]), 1000, b":10\r\n")
+    expect(mut db, rq(["PTTL", "t"]), 1000, b":10000\r\n")
+    expect(mut db, rq(["EXPIRETIME", "t"]), 1000, b":11\r\n")
+    expect(mut db, rq(["PEXPIRETIME", "t"]), 1000, b":11000\r\n")
+    expect(mut db, rq(["PERSIST", "t"]), 1000, b":1\r\n")
+    expect(mut db, rq(["PEXPIRE", "t", "20000"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXPIRETIME", "t"]), 1000, b":21\r\n")
+    expect(mut db, rq(["PEXPIRETIME", "t"]), 1000, b":21000\r\n")
+    expect(mut db, rq(["EXPIREAT", "t", "22"]), 1000, b":1\r\n")
+    expect(mut db, rq(["PEXPIRETIME", "t"]), 1000, b":22000\r\n")
+    expect(mut db, rq(["PEXPIREAT", "t", "23000"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXPIRETIME", "t"]), 1000, b":23\r\n")
+    expect(mut db, rq(["PERSIST", "t"]), 1000, b":1\r\n")
+    expect(mut db, rq(["TTL", "missing"]), 1000, b":-2\r\n")
+    expect(mut db, rq(["TYPE", "t"]), 1000, b"+string\r\n")
+    expect(mut db, rq(["TYPE", "missing"]), 1000, b"+none\r\n")
+    let help = feed(mut db, rq(["OBJECT", "HELP"]), 1000)
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_str("*15\r\n+OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n")
+    assert help.len() > prefix.len() && std.bytes.eq(help.view_of()[0..prefix.len()], prefix.view_of())
+}
+
+test "rename and renamenx keep values, expiry and flags" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["RENAME", "a", "b"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["GET", "b"]), 1000, b"$1\r\n1\r\n")
+    expect(mut db, rq(["EXISTS", "a"]), 1000, b":0\r\n")
+    expect(mut db, rq(["RENAME", "missing", "x"]), 1000, b"-ERR no such key\r\n")
+    expect(mut db, rq(["SET", "same", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["RENAME", "same", "same"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["RENAMENX", "same", "same"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "x", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "y", "2"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["RENAMENX", "x", "y"]), 1000, b":0\r\n")
+    expect(mut db, rq(["RENAMENX", "missing", "z"]), 1000, b"-ERR no such key\r\n")
+    expect(mut db, rq(["RENAMENX", "x", "z"]), 1000, b":1\r\n")
+    expect(mut db, rq(["GET", "z"]), 1000, b"$1\r\n1\r\n")
+    expect(mut db, rq(["SET", "e", "v", "EX", "100"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BLESS", "SET", "e", "NO-EVICT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["RENAME", "e", "e2"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["TTL", "e2"]), 1000, b":100\r\n")
+    expect(mut db, rq(["BLESS", "GET", "e2"]), 1000, b"*1\r\n$8\r\nNO-EVICT\r\n")
+    // Renaming a list moves its pool slot unchanged.
+    expect(mut db, rq(["RPUSH", "l", "a", "b"]), 1000, b":2\r\n")
+    let f = db.look(b"l", .List, 1000)? ?? return
+    expect(mut db, rq(["RENAME", "l", "l2"]), 1000, b"+OK\r\n")
+    let g = db.look(b"l2", .List, 1000)? ?? return
+    assert g.id == f.id
+    expect(mut db, rq(["LRANGE", "l2", "0", "-1"]), 1000, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+}
+
+test "copy duplicates values across databases and keeps expiry" {
+    let db = new_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    expect_s(mut ctx, mut ses, ["SET", "src", "v", "EX", "100"], 1000, b"+OK\r\n")
+    let _ = send(mut ctx, mut ses, rq(["BLESS", "SET", "src", "NO-EVICT"]), 1000)
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "dst"]), 1000).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "dst"]), 1000).view_of(), b":0\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "dst", "REPLACE"]), 1000).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["TTL", "dst"]), 1000).view_of(), b":100\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["BLESS", "GET", "dst"]), 1000).view_of(), b"*1\r\n$8\r\nNO-EVICT\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "src"]), 1000).view_of(), b"-ERR source and destination objects are the same\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "src", "REPLACE"]), 1000).view_of(), b"-ERR source and destination objects are the same\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "missing", "x"]), 1000).view_of(), b":0\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "missing", "missing"]), 1000).view_of(), b"-ERR source and destination objects are the same\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "x", "DB", "abc"]), 1000).view_of(), b"-ERR value is not an integer or out of range\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "x", "DB", "99"]), 1000).view_of(), b"-ERR DB index is out of range\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "x", "BOGUS"]), 1000).view_of(), b"-ERR syntax error\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "d1", "DB", "1", "REPLACE"]), 1000).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["GET", "d1"]), 1000).view_of(), b"$1\r\nv\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["TTL", "d1"]), 1000).view_of(), b":100\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "0"]), 1000).view_of(), b"+OK\r\n")
+    // A copied list is independent from its source.
+    let _ = send(mut ctx, mut ses, rq(["RPUSH", "l", "a", "b"]), 1000)
+    let id1 = ctx.db.look(b"l", .List, 1000)? ?? return
+    let _ = send(mut ctx, mut ses, rq(["COPY", "l", "l2"]), 1000)
+    let id2 = ctx.db.look(b"l2", .List, 1000)? ?? return
+    assert id1.id != id2.id
+    let _ = send(mut ctx, mut ses, rq(["LPUSH", "l", "c"]), 1000)
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["LRANGE", "l2", "0", "-1"]), 1000).view_of(), b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+    let _ = send(mut ctx, mut ses, rq(["HSET", "h", "f", "v"]), 1000)
+    let _ = send(mut ctx, mut ses, rq(["COPY", "h", "h2"]), 1000)
+    let _ = send(mut ctx, mut ses, rq(["HSET", "h", "g", "w"]), 1000)
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["HGET", "h2", "g"]), 1000).view_of(), b"$-1\r\n")
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+test "move swapdb select and flushdb keep databases separate" {
+    let db = new_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let _ = send(mut ctx, mut ses, rq(["SET", "k", "v"]), 1000)
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["MOVE", "k", "0"]), 1000).view_of(), b"-ERR source and destination objects are the same\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["MOVE", "k", "1"]), 1000).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["MOVE", "k", "1"]), 1000).view_of(), b":0\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["EXISTS", "k"]), 1000).view_of(), b":0\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["GET", "k"]), 1000).view_of(), b"$1\r\nv\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "0"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["MOVE", "k", "-1"]), 1000).view_of(), b"-ERR DB index is out of range\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["MOVE", "k", "-9223372036854775808"]), 1000).view_of(), b"-ERR value is out of range, value must between -2147483648 and 2147483647\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SET", "a", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SWAPDB", "0", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["GET", "k"]), 1000).view_of(), b"$1\r\nv\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["EXISTS", "a"]), 1000).view_of(), b":0\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SWAPDB", "abc", "0"]), 1000).view_of(), b"-ERR invalid first DB index\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SWAPDB", "99", "0"]), 1000).view_of(), b"-ERR DB index is out of range\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "-2147483649"]), 1000).view_of(), b"-ERR value is out of range, value must between -2147483648 and 2147483647\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["FLUSHDB", "BOGUS"]), 1000).view_of(), b"-ERR syntax error\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["FLUSHDB"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["EXISTS", "a"]), 1000).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "0"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SET", "other", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["FLUSHALL"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["DBSIZE"]), 1000).view_of(), b":0\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["DBSIZE"]), 1000).view_of(), b":0\r\n")
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+test "sort covers numeric, alpha, by, get, limit and store" {
+    let db = new_db()
+    expect(mut db, rq(["RPUSH", "l", "3", "1", "2"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SORT", "l"]), 1000, b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["SORT", "l", "DESC"]), 1000, b"*3\r\n$1\r\n3\r\n$1\r\n2\r\n$1\r\n1\r\n")
+    expect(mut db, rq(["SORT", "l", "LIMIT", "1", "1"]), 1000, b"*1\r\n$1\r\n2\r\n")
+    expect(mut db, rq(["SORT", "l", "LIMIT", "-1", "2"]), 1000, b"*2\r\n$1\r\n1\r\n$1\r\n2\r\n")
+    expect(mut db, rq(["SORT", "l", "LIMIT", "1", "-1"]), 1000, b"*2\r\n$1\r\n2\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["SORT", "l", "BY", "nosort"]), 1000, b"*3\r\n$1\r\n3\r\n$1\r\n1\r\n$1\r\n2\r\n")
+    expect(mut db, rq(["SORT", "l", "BY", "nosort", "DESC"]), 1000, b"*3\r\n$1\r\n2\r\n$1\r\n1\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["SORT", "l", "BY", "w_*"]), 1000, b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["SET", "w_1", "30"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "w_2", "10"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "w_3", "20"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "o_1", "one"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "o_2", "two"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "o_3", "three"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SORT", "l", "BY", "w_*"]), 1000, b"*3\r\n$1\r\n2\r\n$1\r\n3\r\n$1\r\n1\r\n")
+    expect(mut db, rq(["SORT", "l", "BY", "w_*", "GET", "o_*"]), 1000, b"*3\r\n$3\r\ntwo\r\n$5\r\nthree\r\n$3\r\none\r\n")
+    expect(mut db, rq(["SORT", "l", "BY", "w_*", "GET", "#", "GET", "o_*"]), 1000, b"*6\r\n$1\r\n2\r\n$3\r\ntwo\r\n$1\r\n3\r\n$5\r\nthree\r\n$1\r\n1\r\n$3\r\none\r\n")
+    expect(mut db, rq(["SORT", "l", "BY", "w_*", "GET", "missing*"]), 1000, b"*3\r\n$-1\r\n$-1\r\n$-1\r\n")
+    expect(mut db, rq(["SORT", "l", "BY", "w_*", "GET", "missing*", "STORE", "d"]), 1000, b":3\r\n")
+    expect(mut db, rq(["LRANGE", "d", "0", "-1"]), 1000, b"*3\r\n$0\r\n\r\n$0\r\n\r\n$0\r\n\r\n")
+    expect(mut db, rq(["SORT", "l", "STORE", "d"]), 1000, b":3\r\n")
+    expect(mut db, rq(["TYPE", "d"]), 1000, b"+list\r\n")
+    expect(mut db, rq(["SORT", "missing", "STORE", "d"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "d"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SORT_RO", "l", "STORE", "d"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["RPUSH", "hl", "a", "b", "c"]), 1000, b":3\r\n")
+    expect(mut db, rq(["HSET", "h_a", "f", "3"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HSET", "h_b", "f", "1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HSET", "h_c", "f", "2"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SORT", "hl", "BY", "h_*->f", "GET", "h_*->f"]), 1000, b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["SET", "s", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SORT", "s"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["RPUSH", "bad", "1", "x"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SORT", "bad"]), 1000, b"-ERR One or more scores can't be converted into double\r\n")
+    expect(mut db, rq(["SORT", "bad", "BY", "nosort"]), 1000, b"*2\r\n$1\r\n1\r\n$1\r\nx\r\n")
+    expect(mut db, rq(["SORT", "l", "LIMIT", "abc", "1"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SORT", "l", "LIMIT", "0"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SORT", "l", "BOGUS"]), 1000, b"-ERR syntax error\r\n")
+    // Hex scores and out-of-range decimals follow strtod validation.
+    expect(mut db, rq(["RPUSH", "hx", "0x10", "2"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SORT", "hx"]), 1000, b"*2\r\n$1\r\n2\r\n$4\r\n0x10\r\n")
+    expect(mut db, rq(["RPUSH", "ov", "1e400"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SORT", "ov"]), 1000, b"-ERR One or more scores can't be converted into double\r\n")
+}
+
+test "bless get set clear scan and flag lifetime" {
+    let db = new_db()
+    expect(mut db, rq(["BLESS", "GET", "missing"]), 1000, b"-ERR no such key\r\n")
+    expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SET", "b", "2"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BLESS", "GET", "a"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["BLESS", "SET", "a", "NO-EVICT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BLESS", "SET", "a", "NO-EVICT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["BLESS", "GET", "a"]), 1000, b"*1\r\n$8\r\nNO-EVICT\r\n")
+    expect(mut db, rq(["BLESS", "SET", "b", "NO-EVICT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BLESS", "SET", "a", "BOGUS"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BLESS", "SET", "missing", "NO-EVICT"]), 1000, b"-ERR no such key\r\n")
+    expect(mut db, rq(["BLESS", "CLEAR", "a", "NO-EVICT"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BLESS", "CLEAR", "a", "NO-EVICT"]), 1000, b":0\r\n")
+    // Overwriting a key keeps its blessed flag.
+    expect(mut db, rq(["BLESS", "SET", "b", "NO-EVICT"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "b", "new"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["BLESS", "GET", "b"]), 1000, b"*1\r\n$8\r\nNO-EVICT\r\n")
+    expect(mut db, rq(["BLESS", "SCAN", "0", "NO-EVICT"]), 1000, b"*2\r\n$1\r\n0\r\n*1\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["BLESS", "SCAN", "abc", "NO-EVICT"]), 1000, b"-ERR invalid cursor\r\n")
+    expect(mut db, rq(["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "0"]), 1000, b"-ERR value is out of range, value must between 1 and 9223372036854775807\r\n")
+    expect(mut db, rq(["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["BLESS", "SCAN", "0", "NO-EVICT", "COUNT"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BLESS", "SCAN", "0", "NO-EVICT", "BOGUS"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "1", "COUNT", "2"]), 1000, b"-ERR syntax error\r\n")
+    // DELETE drops the flag with the key.
+    expect(mut db, rq(["DEL", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BLESS", "GET", "b"]), 1000, b"-ERR no such key\r\n")
+}
+
+test "randomkey picks a live key" {
+    let db = new_db()
+    expect(mut db, rq(["RANDOMKEY"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["SET", "only", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["RANDOMKEY"]), 1000, b"$4\r\nonly\r\n")
+    expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
+    let got = feed(mut db, rq(["RANDOMKEY"]), 1000)
+    assert std.bytes.eq(got.view_of(), b"$1\r\na\r\n") || std.bytes.eq(got.view_of(), b"$4\r\nonly\r\n")
+    expect(mut db, rq(["RANDOMKEY", "extra"]), 1000, b"-ERR wrong number of arguments for 'randomkey' command\r\n")
+    // An expired key is skipped.
+    expect(mut db, rq(["SET", "exp", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["PEXPIRE", "exp", "10"]), 1000, b":1\r\n")
+    let db2 = new_db()
+    expect(mut db2, rq(["SET", "exp", "v"]), 1000, b"+OK\r\n")
+    expect(mut db2, rq(["PEXPIRE", "exp", "10"]), 1000, b":1\r\n")
+    expect(mut db2, rq(["RANDOMKEY"]), 2000, b"$-1\r\n")
+}
+
+test "object encoding idletime and freq use tracked metadata" {
+    let db = new_db()
+    expect(mut db, rq(["OBJECT", "ENCODING", "missing"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["SET", "s", "123"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["OBJECT", "ENCODING", "s"]), 1000, b"$3\r\nint\r\n")
+    expect(mut db, rq(["SET", "s", "hello"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["OBJECT", "ENCODING", "s"]), 1000, b"$6\r\nembstr\r\n")
+    let raw = Vec.filled(100u64, 120u8)
+    let set_raw: Vec<Vec<u8>> = [b"SET".to_vec(), b"s".to_vec(), raw.clone()]
+    expect(mut db, rqb(set_raw), 1000, b"+OK\r\n")
+    expect(mut db, rq(["OBJECT", "ENCODING", "s"]), 1000, b"$3\r\nraw\r\n")
+    expect(mut db, rq(["OBJECT", "REFCOUNT", "s"]), 1000, b":1\r\n")
+    expect(mut db, rq(["OBJECT", "REFCOUNT", "missing"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["OBJECT", "IDLETIME", "missing"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["OBJECT", "FREQ", "missing"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["OBJECT", "FREQ", "s"]), 1000, b"-ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n")
+
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SET", "idle", "v"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "idle"]), 1000).view_of(), b":0\r\n")
+    // TYPE and EXISTS do not touch the key; GET does.
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "idle"]), 2500).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["TYPE", "idle"]), 2500).view_of(), b"+string\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "idle"]), 2500).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["GET", "idle"]), 2500).view_of(), b"$1\r\nv\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "idle"]), 3500).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["TOUCH", "idle"]), 3500).view_of(), b":1\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "idle"]), 3500).view_of(), b":0\r\n")
+    // Under LFU, IDLETIME is unavailable and FREQ starts at 5 and increments on access.
+    let _ = ctx.config_set(b"maxmemory-policy", "allkeys-lfu")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SET", "freq", "v"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "FREQ", "freq"]), 1000).view_of(), b":5\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["GET", "freq"]), 1000).view_of(), b"$1\r\nv\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "FREQ", "freq"]), 1000).view_of(), b":6\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "freq"]), 1000).view_of(), b"-ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.\r\n")
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+test "keyspace commands emit events and journal replayable forms" {
+    let db = new_db()
+    db.journaling = true
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let _ = ctx.config_set(b"notify-keyspace-events", "KEA")
+    let ev0 = ctx.event_count
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SET", "x", "1"]), 1000).view_of(), b"+OK\r\n")
+    assert ctx.event_count == ev0 + 1u64
+    ctx.db.journal.clear()
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["RENAME", "x", "y"]), 1000).view_of(), b"+OK\r\n")
+    assert std.bytes.eq(ctx.db.journal.view_of(), b"*3\r\n$6\r\nRENAME\r\n$1\r\nx\r\n$1\r\ny\r\n")
+    assert ctx.event_count == ev0 + 3u64
+    ctx.db.journal.clear()
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "y", "z"]), 1000).view_of(), b":1\r\n")
+    assert std.bytes.eq(ctx.db.journal.view_of(), b"*3\r\n$4\r\nCOPY\r\n$1\r\ny\r\n$1\r\nz\r\n")
+    ctx.db.journal.clear()
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["RPUSH", "l", "2", "1"]), 1000).view_of(), b":2\r\n")
+    ctx.db.journal.clear()
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SORT", "l", "STORE", "d"]), 1000).view_of(), b":2\r\n")
+    assert std.bytes.eq(ctx.db.journal.view_of(), b"*4\r\n$4\r\nSORT\r\n$1\r\nl\r\n$5\r\nSTORE\r\n$1\r\nd\r\n")
+    ctx.db.journal.clear()
+    // No-op bless writes nothing; the first set does.
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["BLESS", "SET", "y", "NO-EVICT"]), 1000).view_of(), b":1\r\n")
+    let jb = ctx.db.journal.view_of().to_vec()
+    assert std.bytes.eq(jb.view_of(), b"*4\r\n$5\r\nBLESS\r\n$3\r\nSET\r\n$1\r\ny\r\n$8\r\nNO-EVICT\r\n")
+    ctx.db.journal.clear()
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["BLESS", "SET", "y", "NO-EVICT"]), 1000).view_of(), b":0\r\n")
+    assert ctx.db.journal.len() == 0u64
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["BLESS", "CLEAR", "y", "NO-EVICT"]), 1000).view_of(), b":1\r\n")
+    assert ctx.db.journal.len() > 0u64
+    // Empty SORT result still records the received form so replay deletes the destination.
+    ctx.db.journal.clear()
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SORT", "missing", "STORE", "d"]), 1000).view_of(), b":0\r\n")
+    assert std.bytes.eq(ctx.db.journal.view_of(), b"*4\r\n$4\r\nSORT\r\n$7\r\nmissing\r\n$5\r\nSTORE\r\n$1\r\nd\r\n")
+    pulse.cmd.give_back(mut ctx, mut db)
+}

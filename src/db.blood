@@ -5,10 +5,12 @@ namespace pulse.db
 @derive(Copy, Eq, Show)
 pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Array, Json }
 
-/// A list. `big` stays set once the list has outgrown the compact encoding Redis would report.
+/// A list. `big` reports whether the raw item bytes no longer fit one compact listpack.
 pub struct List {
     pub items: std.VecDeque<Vec<u8>> = std.VecDeque.new()
     pub big: bool = false
+    /// Sum of the live items' byte lengths.
+    pub bytes: u64 = 0
 }
 
 /// A hash: field to value, with an expiry per field where one is set.
@@ -29,6 +31,46 @@ pub struct ZSet {
     pub scores: pulse.dict.Dict
     pub order: pulse.zset.ZSet
     pub big: bool = false
+}
+
+/// Most raw item bytes a list may hold while OBJECT ENCODING reports `listpack`.
+pub const LIST_PACK_MAX_BYTES: u64 = 8185
+
+/// Records one item added to `l`, updating the sum and the compact-encoding flag.
+pub fn List.added(mut l: List, n: u64) {
+    l.bytes = std.u64.saturating_add(l.bytes, n)
+    l.big = l.bytes > LIST_PACK_MAX_BYTES
+}
+
+/// Records one item removed from `l`; `big` tracks the remaining bytes.
+pub fn List.removed(mut l: List, n: u64) {
+    l.bytes = l.bytes.saturating_sub(n)
+    l.big = l.bytes > LIST_PACK_MAX_BYTES
+}
+
+/// Marks `h` as too large for the compact hash encoding when a field or value exceeds `limit`.
+pub fn Hash.note_field(mut h: Hash, field: [u8], value: [u8], limit: u64) {
+    if field.len() > limit || value.len() > limit { h.big = true }
+}
+
+/// Marks `h` as too large for the compact hash encoding once it holds more than `entries`.
+pub fn Hash.note_size(mut h: Hash, entries: u64) {
+    if h.map.len() > entries { h.big = true }
+}
+
+/// Marks `z` as too large for the compact sorted-set encoding when its member exceeds `limit`.
+pub fn ZSet.note_member(mut z: ZSet, member: [u8], limit: u64) {
+    if member.len() > limit { z.big = true }
+}
+
+/// Marks `z` as too large for the compact sorted-set encoding once it holds more than `entries`.
+pub fn ZSet.note_size(mut z: ZSet, entries: u64) {
+    if z.order.len() > entries { z.big = true }
+}
+
+/// Marks `s` as converted from its compact encoding: 0 intset, 1 listpack, 2 hashtable.
+pub fn Set.note_enc(mut s: Set, enc: u8) {
+    if enc > s.enc { s.enc = enc }
 }
 
 /// Values of one type. A key holds a position in the pool of its type, so moving, renaming or
@@ -64,10 +106,17 @@ priv struct Entry {
     /// How much of `blob` is the key.
     klen: u32
     kind: Kind
+    /// Per-key metadata bits: bit 0 is NO-EVICT (BLESS).
+    flags: u8 = 0
     blob: Vec<u8>
     /// Position in the pool of `kind`, unused for a string.
     id: u32 = 0
+    /// Low 24 bits: last-access time in seconds modulo 2^24. High 8 bits: LFU counter.
+    access: u32 = 0x0500_0000
 }
+
+/// NO-EVICT key flag.
+pub const KEY_NO_EVICT: u8 = 1
 
 /// A slot holds the entry's index plus one in its low 40 bits and the top of its hash above them.
 priv const INDEX: u64 = 0xff_ffff_ffff
@@ -169,10 +218,44 @@ priv fn new_value(mut db: Db, kind: Kind) -> u32 {
     }
 }
 
+/// Low 24 bits of `access`: access wall-clock seconds modulo 2^24.
+@inline(always)
+priv fn lru_of(access: u32) -> u32 { access & 0x00ff_ffffu32 }
+
+/// High 8 bits of `access`: the LFU access counter.
+@inline(always)
+priv fn freq_of(access: u32) -> u32 { access >> 24u32 }
+
+/// Millisecond clock modulo 2^24, kept in the low 24 bits of `access`. Avoiding a division in
+/// the hot GET path keeps the access update to a few instructions; IDLETIME divides at query.
+@inline(always)
+priv fn clock_of(now: i64) -> u32 {
+    if now <= 0 { return 0 }
+    (now.to_u64() & 0x00ff_ffffu64).to_u32()
+}
+
+/// Stamps a freshly created entry with the current clock and initial LFU count 5.
+@inline(always)
+priv fn stamp_new(mut db: Db, i: u64, now: i64) {
+    if now <= 0 { return }
+    db.entries[i].access = (5u32 << 24u32) | clock_of(now)
+}
+
+/// Records an access to entry `i`: moves its LRU clock forward and increments its LFU counter.
+@inline(always)
+priv fn touch_entry(mut db: Db, i: u64, now: i64) {
+    if now <= 0 { return }
+    let old = db.entries[i].access
+    let f = freq_of(old)
+    let nf: u32 = if f < 255u32 { f + 1u32 } else { 255u32 }
+    db.entries[i].access = (nf << 24u32) | clock_of(now)
+}
+
 /// Finds the value of `k`, which must have type `kind`. An expired key is gone.
 pub fn Db.look(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found> fails { WrongType } {
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
     if db.entries[i].kind != kind { fail WrongType {} }
+    touch_entry(mut db, i, now)
     .Some(Found { entry: i, id: db.entries[i].id })
 }
 
@@ -182,16 +265,25 @@ pub fn Db.make(mut db: Db, k: [u8], kind: Kind, now: i64) -> Found fails { Wrong
     if Db.look(mut db, k, kind, now)? is .Some(f) { return f }
     let id = new_value(mut db, kind)
     add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
-    Found { entry: db.entries.len() - 1, id }
+    let at = db.entries.len() - 1
+    stamp_new(mut db, at, now)
+    Found { entry: at, id }
 }
 
 /// Replaces whatever `k` held by an empty value of type `kind` without an expiry, as the STORE
 /// commands do. The caller must fill it, as for `make`.
 pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
+    Db.replace_at(mut db, k, kind, 0)
+}
+
+/// Like `replace`, also stamping the new key's access time.
+pub fn Db.replace_at(mut db: Db, k: [u8], kind: Kind, now: i64) -> Found {
     if seek(db, k, hash_of(db, k)) is .Some(i) { remove_at(mut db, i) }
     let id = new_value(mut db, kind)
     add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
-    Found { entry: db.entries.len() - 1, id }
+    let at = db.entries.len() - 1
+    stamp_new(mut db, at, now)
+    Found { entry: at, id }
 }
 
 /// Removes the key that `look` or `make` found, once its value is empty.
@@ -509,9 +601,15 @@ pub fn Db.warm(mut db: Db, buf: [u8], from: u64) -> u64 {
 
 /// Sets `k` to the string `v` whatever it held, expiring at `expire_ms` (0 for never).
 pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
+    Db.set_at(mut db, k, v, expire_ms, 0)
+}
+
+/// Like `set`, also recording the access time for OBJECT IDLETIME/FREQ.
+pub fn Db.set_at(mut db: Db, k: [u8], v: [u8], expire_ms: i64, now: i64) {
     let hash = hash_of(db, k)
     let .Some(i) = seek(db, k, hash) else {
         add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
+        stamp_new(mut db, db.entries.len() - 1, now)
         return
     }
     note_expiry(mut db, i, expire_ms)
@@ -527,6 +625,7 @@ pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
         db.entries[i].blob.truncate(k.len())
         db.entries[i].blob.push_bytes(v)
     }
+    touch_entry(mut db, i, now)
 }
 
 /// Sets when entry `i` expires and keeps `volatile` right.
@@ -544,6 +643,7 @@ priv fn text(db: Db, i: u64) -> [u8] from { db } {
 pub fn Db.get(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
     if db.entries[i].kind != .Str { fail WrongType {} }
+    touch_entry(mut db, i, now)
     .Some(text(db, i))
 }
 
@@ -582,6 +682,7 @@ pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongTy
         blob.push_bytes(k)
         blob.push_i64(delta)
         add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, blob: move blob })
+        stamp_new(mut db, db.entries.len() - 1, now)
         return delta
     }
     let i = idx ?? 0
@@ -590,6 +691,7 @@ pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongTy
     let sum: i64 = try { old.checked_add(delta)? } catch { std.Overflow { .. } => fail WouldOverflow {} }
     db.entries[i].blob.truncate(k.len())
     db.entries[i].blob.push_i64(sum)
+    touch_entry(mut db, i, now)
     sum
 }
 
@@ -609,7 +711,9 @@ pub fn Db.set_expiry(mut db: Db, k: [u8], expire_ms: i64, now: i64) -> bool {
 /// Adds `item` at the head (`front`) or tail, creating the list, and returns the new length.
 pub fn Db.push(mut db: Db, k: [u8], item: [u8], front: bool, now: i64) -> u64 fails { WrongType } {
     let f = Db.make(mut db, k, .List, now)?
+    let n = item.len()
     if front { db.lists.at[f.id].items.push_front(copy_bytes(item)) } else { db.lists.at[f.id].items.push_back(copy_bytes(item)) }
+    db.lists.at[f.id].added(n)
     db.lists.at[f.id].items.len()
 }
 
@@ -617,6 +721,7 @@ pub fn Db.push(mut db: Db, k: [u8], item: [u8], front: bool, now: i64) -> u64 fa
 pub fn Db.pop(mut db: Db, k: [u8], front: bool, now: i64) -> Option<Vec<u8>> fails { WrongType } {
     let .Some(f) = Db.look(mut db, k, .List, now)? else { return .None }
     let item = if front { db.lists.at[f.id].items.pop_front() } else { db.lists.at[f.id].items.pop_back() }
+    if item is .Some(v) { db.lists.at[f.id].removed(v.len()) }
     if db.lists.at[f.id].items.len() == 0 { Db.drop_found(mut db, f) }
     item
 }
@@ -630,7 +735,10 @@ pub fn Db.list(mut db: Db, k: [u8], now: i64) -> Option<view std.VecDeque<Vec<u8
 /// Sets `field`, creating the hash, and returns whether the field is new.
 pub fn Db.hset(mut db: Db, k: [u8], field: [u8], v: [u8], now: i64) -> bool fails { WrongType } {
     let f = Db.make(mut db, k, .Hash, now)?
-    db.hashes.at[f.id].map.set(field, v)
+    let added = db.hashes.at[f.id].map.set(field, v)
+    db.hashes.at[f.id].note_field(field, v, 64u64)
+    db.hashes.at[f.id].note_size(512u64)
+    added
 }
 
 pub fn Db.hget(mut db: Db, k: [u8], field: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
@@ -650,6 +758,247 @@ pub fn Db.hash(mut db: Db, k: [u8], now: i64) -> Option<view pulse.dict.Dict> fr
     let .Some(f) = Db.look(mut db, k, .Hash, now)? else { return .None }
     let all = db.hashes.at.view_of()
     .Some(all[f.id].map)
+}
+
+/// Marks `k` as accessed, updating its idle time and LFU counter. Returns whether it exists.
+pub fn Db.touch_key(mut db: Db, k: [u8], now: i64) -> bool {
+    let .Some(i) = Db.find(mut db, k, now) else { return false }
+    touch_entry(mut db, i, now)
+    true
+}
+
+/// A key's raw metadata flags, or `.None` when it is missing.
+pub fn Db.key_flags(mut db: Db, k: [u8], now: i64) -> Option<u8> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    .Some(db.entries[i].flags)
+}
+
+/// Adds the NO-EVICT flag. `.None` when missing, `.Some(true)` when newly added.
+pub fn Db.bless_key(mut db: Db, k: [u8], now: i64) -> Option<bool> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let had = db.entries[i].flags & KEY_NO_EVICT != 0
+    db.entries[i].flags |= KEY_NO_EVICT
+    .Some(!had)
+}
+
+/// Removes the NO-EVICT flag. `.None` when missing, `.Some(true)` when it was present.
+pub fn Db.unbless_key(mut db: Db, k: [u8], now: i64) -> Option<bool> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let had = db.entries[i].flags & KEY_NO_EVICT != 0
+    db.entries[i].flags &= 0xfeu8
+    .Some(had)
+}
+
+/// Seconds since `k` was last accessed, or `.None` when missing.
+pub fn Db.idle_seconds(mut db: Db, k: [u8], now: i64) -> Option<i64> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let lru = lru_of(db.entries[i].access).to_u64()
+    if now <= 0 || lru == 0 { return .Some(0) }
+    let cur = now.to_u64() & 0x00ff_ffffu64
+    let diff = (cur + 16_777_216u64 - lru) & 0x00ff_ffffu64
+    .Some((diff / 1000u64).to_i64())
+}
+
+/// The LFU counter of `k`, or `.None` when missing.
+pub fn Db.access_freq(mut db: Db, k: [u8], now: i64) -> Option<i64> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    .Some(freq_of(db.entries[i].access).to_i64())
+}
+
+/// Walks entry indexes downwards from `cursor`, appending at most `count` indexes to `out`
+/// (cleared first) and returning the next cursor. A key removed by moving the last entry into
+/// the hole is either already visited or still to visit, so a full walk sees every key that was
+/// present for the whole walk.
+pub fn Db.scan_into(db: Db, cursor: u64, count: u64, mut out: Vec<u64>) -> u64 {
+    out.clear()
+    let len = db.entries.len()
+    if len == 0 { return 0 }
+    if count == 0 { return cursor }
+    let start = if cursor == 0 {
+        len - 1
+    } else {
+        let c = cursor - 1
+        if c >= len { len - 1 } else { c }
+    }
+    let i = start
+    let visited: u64 = 0
+    while visited < count {
+        out.push(i)
+        visited += 1
+        if i == 0 { return 0 }
+        i -= 1
+    }
+    i + 1
+}
+
+/// The key bytes of entry `i`; the view lives as long as `db` is unchanged.
+pub fn Db.entry_key(db: Db, i: u64) -> [u8] from { db } {
+    db.entries[i].blob[0..db.entries[i].klen.to_u64()]
+}
+
+/// The value kind of entry `i`.
+pub fn Db.entry_kind(db: Db, i: u64) -> Kind { db.entries[i].kind }
+
+/// The metadata flags of entry `i`.
+pub fn Db.flags_of_entry(db: Db, i: u64) -> u8 { db.entries[i].flags }
+
+/// Whether entry `i` is unexpired at `now` (`now == 0` disables expiry).
+pub fn Db.entry_live(db: Db, i: u64, now: i64) -> bool {
+    let exp = db.entries[i].expire_ms
+    exp == 0 || now == 0 || exp > now
+}
+
+/// A live key chosen by `seed`, or `.None` when the database has no live key.
+pub fn Db.random_key(db: Db, seed: u64, now: i64) -> Option<[u8]> from { db } {
+    let len = db.entries.len()
+    if len == 0 { return .None }
+    let start = seed % len
+    let off: u64 = 0
+    while off < len {
+        let idx = if start + off < len { start + off } else { start + off - len }
+        if Db.entry_live(db, idx, now) { return .Some(Db.entry_key(db, idx)) }
+        off += 1
+    }
+    .None
+}
+
+/// Result of RENAME/RENAMENX.
+@derive(Copy, Eq)
+pub enum RenameResult { Missing, DestinationExists, Renamed }
+
+/// RENAME: moves `src`'s entry (including its pool position, expiry and flags) to `dst`.
+pub fn Db.rename_key(mut db: Db, src: [u8], dst: [u8], now: i64) -> RenameResult {
+    rename_inner(mut db, src, dst, false, now)
+}
+
+/// RENAMENX: like RENAME, but refuses when `dst` exists.
+pub fn Db.rename_key_nx(mut db: Db, src: [u8], dst: [u8], now: i64) -> RenameResult {
+    rename_inner(mut db, src, dst, true, now)
+}
+
+priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> RenameResult {
+    let .Some(_) = Db.find(mut db, src, now) else { return .Missing }
+    if src.eq(dst) {
+        return if nx { .DestinationExists } else { .Renamed }
+    }
+    if Db.find(mut db, dst, now) is .Some(di) {
+        if nx { return .DestinationExists }
+        remove_at(mut db, di)
+    }
+    let .Some(si) = Db.find(mut db, src, now) else { return .Missing }
+    let e = detach_at(mut db, si)
+    if e.kind == .Str {
+        let klen = e.klen.to_u64()
+        let vlen = e.blob.len() - klen
+        let nb = Vec.with_capacity(dst.len() + vlen)
+        nb.push_bytes(dst)
+        nb.push_bytes(e.blob.view_of()[klen..])
+        e.blob = move nb
+    } else {
+        e.blob = copy_bytes(dst)
+    }
+    e.hash = hash_of(db, dst)
+    e.klen = dst.len().to_u32()
+    add(mut db, move e)
+    .Renamed
+}
+
+/// Result of COPY.
+@derive(Copy, Eq)
+pub enum CopyResult { Copied, Missing, Exists, OutOfRange, SameKey }
+
+/// Copies `src` from the active database to `dst` in `dest_db`, optionally replacing an existing
+/// destination. The copy is independent: every container, field and member is duplicated.
+pub fn Db.copy_key(mut db: Db, src: [u8], dst: [u8], dest_db: u64, replace: bool, now: i64) -> CopyResult {
+    if dest_db >= db.databases { return .OutOfRange }
+    if dest_db == db.active && src.eq(dst) { return .SameKey }
+    let orig = db.active
+    let .Some(fi) = Db.find(mut db, src, now) else { return .Missing }
+    let kind = db.entries[fi].kind
+    let id = db.entries[fi].id
+    let expiry = db.entries[fi].expire_ms
+    let flags = db.entries[fi].flags
+    let str_val: Vec<u8> = if kind == .Str { copy_bytes(text(db, fi)) } else { [] }
+    if dest_db != orig { let _ = Db.use_db(mut db, dest_db) }
+    if Db.find(mut db, dst, now) is .Some(di) {
+        if !replace {
+            if dest_db != orig { let _ = Db.use_db(mut db, orig) }
+            return .Exists
+        }
+        remove_at(mut db, di)
+    }
+    if kind == .Str {
+        add(mut db, Entry {
+            hash: hash_of(db, dst), expire_ms: expiry, klen: dst.len().to_u32(),
+            kind, flags, blob: join(dst, str_val.view_of()),
+        })
+    } else {
+        let nid = clone_value(mut db, kind, id)
+        add(mut db, Entry {
+            hash: hash_of(db, dst), expire_ms: expiry, klen: dst.len().to_u32(),
+            kind, flags, blob: copy_bytes(dst), id: nid,
+        })
+    }
+    stamp_new(mut db, db.entries.len() - 1, now)
+    if dest_db != orig { let _ = Db.use_db(mut db, orig) }
+    .Copied
+}
+
+/// Deep-copies one pooled value into a new pool position.
+priv fn clone_value(mut db: Db, kind: Kind, id: u32) -> u32 {
+    let key = db.key
+    match kind {
+        .Str | .Array | .Json => 0,
+        .List => {
+            let src = db.lists.at[id]
+            let items: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+            for i in 0..src.items.len() {
+                if src.items.get(i) is .Some(it) { items.push_back(copy_bytes(it.view_of())) }
+            }
+            let l = List { items: move items, big: src.big, bytes: src.bytes }
+            db.lists.put(move l)
+        },
+        .Hash => {
+            let src = db.hashes.at[id]
+            let m = pulse.dict.Dict.new(key)
+            for i in 0..src.map.len() {
+                let (f, v) = src.map.at(i)
+                let _ = m.set(f, v)
+            }
+            let h = Hash { map: move m, big: src.big }
+            db.hashes.put(move h)
+        },
+        .Set => {
+            let src = db.sets.at[id]
+            let m = pulse.dict.Dict.new(key)
+            for i in 0..src.map.len() {
+                let (f, v) = src.map.at(i)
+                let _ = m.set(f, v)
+            }
+            let s = Set { map: move m, enc: src.enc }
+            db.sets.put(move s)
+        },
+        .ZSet => {
+            let src = db.zsets.at[id]
+            let scores = pulse.dict.Dict.new(key)
+            for i in 0..src.scores.len() {
+                let (f, v) = src.scores.at(i)
+                let _ = scores.set(f, v)
+            }
+            let order = pulse.zset.ZSet.new()
+            for i in 0..src.order.len() {
+                if src.order.at(i) is .Some(pair) {
+                    order.insert(pair.0, pair.1)
+                }
+            }
+            let z = ZSet { scores: move scores, order: move order, big: src.big }
+            db.zsets.put(move z)
+        },
+        .Stream => {
+            let s = pulse.stream.Stream.clone_of(db.streams.at[id])
+            db.streams.put(move s)
+        },
+    }
 }
 
 /// Looks at up to `budget` entries from `cursor` on, wrapping round, and removes and journals the
@@ -708,8 +1057,9 @@ pub fn is_redis_int(s: [u8]) -> bool {
     parse_strict_i64(s) is .Some(_)
 }
 
-/// The OBJECT ENCODING name of the value at `k`, using the limits from CONFIG.
+/// The OBJECT ENCODING name of the value at `k`, using the sticky encoding flags.
 pub fn Db.encoding(mut db: Db, k: [u8], now: i64, hash_entries: u64, hash_value: u64, set_int_entries: u64, set_lp_entries: u64, set_lp_value: u64, zset_lp_entries: u64, zset_lp_value: u64) -> Option<str> {
+    let _ = (hash_entries, hash_value, set_int_entries, set_lp_entries, set_lp_value, zset_lp_entries, zset_lp_value)
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
     let kind = db.entries[i].kind
     if kind == .Str {
@@ -719,49 +1069,21 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64, hash_entries: u64, hash_value:
         return .Some("raw")
     }
     if kind == .List {
-        return .Some(if list_max_ok(db, i) { "listpack" } else { "quicklist" })
+        return .Some(if db.lists.at[db.entries[i].id].big { "quicklist" } else { "listpack" })
     }
     if kind == .Hash {
-        if db.hashes.at[db.entries[i].id].map.len() <= hash_entries && map_max_value_ok(db, i, hash_value) { return .Some("listpack") }
-        return .Some("hashtable")
+        return .Some(if db.hashes.at[db.entries[i].id].big { "hashtable" } else { "listpack" })
     }
     if kind == .Set {
-        let _ = (set_int_entries, set_lp_entries, set_lp_value)
+        let enc = db.sets.at[db.entries[i].id].enc
+        if enc == 0u8 { return .Some("intset") }
+        if enc == 1u8 { return .Some("listpack") }
         return .Some("hashtable")
     }
     if kind == .ZSet {
-        let _ = (zset_lp_entries, zset_lp_value)
-        return .Some("btree")
+        return .Some(if db.zsets.at[db.entries[i].id].big { "btree" } else { "listpack" })
     }
     if kind == .Stream { return .Some("stream") }
     if kind == .Array { return .Some("array") }
     .Some("json")
-}
-
-/// Whether the active list entry fits in one listpack (8 KiB by default).
-priv fn list_max_ok(db: Db, i: u64) -> bool {
-    let all = db.lists.at.view_of()
-    let list = all[db.entries[i].id].items
-    let n = list.len()
-    let bytes: u64 = 0
-    let j: u64 = 0
-    while j < n {
-        if list.get(j) is .Some(item) {
-            let add = item.len() + 2u64
-            if add > 8192u64 || bytes > 8192u64 - add { return false }
-            bytes += add
-        }
-        j += 1
-    }
-    true
-}
-
-priv fn map_max_value_ok(db: Db, i: u64, value_limit: u64) -> bool {
-    let all = db.hashes.at.view_of()
-    let map = all[db.entries[i].id].map
-    for j in 0..map.len() {
-        let (f, v) = map.at(j)
-        if f.len() > value_limit || v.len() > value_limit { return false }
-    }
-    true
 }

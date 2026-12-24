@@ -700,3 +700,271 @@ test "warm counts whole requests and changes nothing" {
     assert db.len() == 5000
     for n in 0..5000u64 { assert db.get(odd_key(n), 10)? is .Some(v) && v.eq(odd_key(n + 1)) }
 }
+
+test "entry layout stays compact" {
+    // Adding flags and access metadata must fit existing padding, not grow the hot entry.
+    assert std.mem.size_of<Entry>() == 56u64
+}
+
+test "scan downward keeps every key present for the whole walk" (seed: u64) {
+    let db = fresh()
+    let keys: Vec<Vec<u8>> = []
+    let present: Vec<bool> = []
+    let ever_removed: Vec<bool> = []
+    for i in 0..120u64 {
+        let kb = std.bytes.Bytes.new()
+        kb.push_str("key-")
+        kb.push_u64(i)
+        let k = kb.into_vec()
+        db.set(k, b"v", 0)
+        keys.push(k)
+        present.push(true)
+        ever_removed.push(false)
+    }
+    let seen: Vec<bool> = Vec.filled(keys.len(), false)
+    let extra_keys: Vec<Vec<u8>> = []
+    let rng = seed | 1
+    let cursor = 0u64
+    let calls: u64 = 0
+    loop {
+        let count = 1u64 + roll(mut rng, 11u64)
+        let idxs: Vec<u64> = []
+        let next = Db.scan_into(db, cursor, count, mut idxs)
+        for j in 0..idxs.len() {
+            let k = Db.entry_key(db, idxs[j])
+            for ki in 0..keys.len() {
+                if seen[ki] == false && k.eq(keys[ki].view_of()) {
+                    seen[ki] = true
+                }
+            }
+        }
+        cursor = next
+        calls += 1
+        // Mutate between calls: remove existing keys and add new ones.
+        let action = roll(mut rng, 5u64)
+        if action == 0 || action == 1 {
+            let ki = roll(mut rng, keys.len())
+            if present[ki] {
+                assert db.remove(keys[ki].view_of(), 0)
+                present[ki] = false
+                ever_removed[ki] = true
+            }
+        } else if action == 2 {
+            let kb = std.bytes.Bytes.new()
+            kb.push_str("extra-")
+            kb.push_u64(calls)
+            kb.push_u64(roll(mut rng, 1000u64))
+            let k = kb.into_vec()
+            db.set(k, b"x", 0)
+            extra_keys.push(k)
+        } else if action == 3 {
+            // Reassign an existing key (does not move its entry).
+            let ki = roll(mut rng, keys.len())
+            if present[ki] {
+                db.set(keys[ki].view_of(), b"y", 0)
+            }
+        }
+        if cursor == 0u64 { break }
+        assert calls < 100000u64
+    }
+    let checked: u64 = 0
+    for ki in 0..keys.len() {
+        if !ever_removed[ki] {
+            assert seen[ki]
+            checked += 1
+        }
+    }
+    assert checked > 0u64
+}
+
+test "rename move swap keep pool positions and copy is independent" {
+    let db = fresh()
+    let f = db.make(b"l", .List, 1000)?
+    let id = f.id
+    let _ = db.push(b"l", b"a", false, 1000)?
+    let _ = db.push(b"l", b"b", false, 1000)?
+    assert Db.rename_key(mut db, b"l", b"l2", 1000) == .Renamed
+    let g = db.look(b"l2", .List, 1000)? ?? return
+    assert g.id == id
+    assert db.lists.at[id].items.len() == 2u64
+    assert db.set_expiry(b"l2", 5000, 1000)
+    assert db.bless_key(b"l2", 1000) == .Some(true)
+    assert Db.rename_key_nx(mut db, b"l2", b"l2", 1000) == .DestinationExists
+    // Move to another database keeps the same pool slot and drops expiry only from the source.
+    assert db.move_key(b"l2", 1, 1000) == .Moved
+    assert db.expiry(b"l2", 1000) is .None
+    assert db.use_db(1)
+    let h = db.look(b"l2", .List, 1000)? ?? return
+    assert h.id == id
+    assert db.expiry(b"l2", 1000) == .Some(5000)
+    assert db.key_flags(b"l2", 1000) == .Some(KEY_NO_EVICT)
+    // Swap databases: entries and pool positions move with their database.
+    assert db.use_db(0)
+    let _ = db.set_at(b"s0", b"zero", 0, 1000)
+    assert db.swap_db(0, 1)
+    assert db.find(b"l2", 1000) is .Some(_)
+    assert db.find(b"s0", 1000) is .None
+    assert db.use_db(1)
+    assert db.find(b"s0", 1000) is .Some(_)
+    assert db.find(b"l2", 1000) is .None
+    // Swap back so database 0 holds s0 again, then check the list's pool slot in database 1.
+    assert db.swap_db(0, 1)
+    assert db.find(b"l2", 1000) is .Some(_)
+    assert db.use_db(1)
+    let back = db.look(b"l2", .List, 1000)? ?? return
+    assert back.id == id
+    // COPY duplicates the list and its flags, but uses another pool slot.
+    assert db.use_db(0)
+    let res = db.copy_key(b"s0", b"s1", 0, false, 1000)
+    assert res == .Copied
+    assert db.key_flags(b"s1", 1000) == .Some(0)
+    assert db.copy_key(b"s0", b"s1", 0, false, 1000) == .Exists
+    assert db.copy_key(b"s0", b"s1", 0, true, 1000) == .Copied
+    assert db.copy_key(b"s0", b"s0", 0, true, 1000) == .SameKey
+    assert db.copy_key(b"s0", b"s2", 99, true, 1000) == .OutOfRange
+    // Cross-database copy with expiry and bless flag.
+    db.set_at(b"src", b"value", 9000, 1000)
+    assert db.bless_key(b"src", 1000) == .Some(true)
+    assert db.copy_key(b"src", b"dst", 2, false, 1000) == .Copied
+    assert db.use_db(2)
+    assert db.get(b"dst", 1000)? is .Some(v) && v.eq(b"value")
+    assert db.expiry(b"dst", 1000) == .Some(9000)
+    assert db.key_flags(b"dst", 1000) == .Some(KEY_NO_EVICT)
+    assert db.use_db(0)
+    let lsrc = db.make(b"cl", .List, 1000)?
+    let _ = db.push(b"cl", b"x", false, 1000)?
+    assert db.copy_key(b"cl", b"cl2", 0, false, 1000) == .Copied
+    let fl2 = db.look(b"cl2", .List, 1000)? ?? return
+    assert fl2.id != lsrc.id
+    let _ = db.pop(b"cl", false, 1000)?
+    let c2 = db.look(b"cl2", .List, 1000)? ?? return
+    assert db.lists.at[c2.id].items.len() == 1u64
+}
+
+test "flushdb and dropping a big value leave other databases alone" {
+    let db = fresh()
+    // Database 1 holds many keys and a large list value.
+    assert db.use_db(1)
+    for i in 0..200u64 {
+        let kb = std.bytes.Bytes.new()
+        kb.push_u64(i)
+        db.set(kb.view_of(), b"v", 0)
+    }
+    let big = Vec.with_capacity(200000u64)
+    for _ in 0..200000u64 { big.push_byte('x') }
+    let fbig = db.make(b"big", .List, 1000)?
+    let _ = db.push(b"big", big.view_of(), false, 1000)?
+    let big_id = fbig.id
+    let other_before = db.len()
+    // Active database 0 has one key; flushing it must not release database 1's value.
+    assert db.use_db(0)
+    db.set_at(b"only", b"v", 0, 1000)
+    db.flush()
+    assert db.len() == 0u64
+    assert db.use_db(1)
+    assert db.len() == other_before
+    assert db.lists.at[big_id].items.len() == 1u64
+    // Dropping the big value is O(1) in other databases too.
+    assert db.remove(b"big", 1000)
+    assert db.lists.at[big_id].items.len() == 0u64
+    assert db.len() == other_before - 1u64
+    // Dropping the value already released its pool bytes.
+    assert db.lists.at[big_id].bytes == 0u64
+    db.flush_all()
+    assert !db.any_keys()
+    assert db.len() == 0u64
+}
+
+test "sticky encoding fields track writes without scans" {
+    let db = fresh()
+    // List: 8185 raw bytes remains listpack; one more byte converts it, shrinking converts back.
+    let s8185 = Vec.filled(8185u64, 'x')
+    let f = db.make(b"l", .List, 1000)?
+    let _ = db.push(b"l", s8185.view_of(), false, 1000)?
+    assert db.lists.at[f.id].big == false
+    let _ = db.push(b"l", b"y", false, 1000)?
+    assert db.lists.at[f.id].big == true
+    let _ = db.pop(b"l", false, 1000)?
+    assert db.lists.at[f.id].big == false
+    assert db.encoding(b"l", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("listpack")
+    // Hash: 64-byte value stays listpack; 65 bytes converts and stays converted after HDEL.
+    let _ = db.hset(b"h", b"f", Vec.filled(64u64, 97u8).view_of(), 1000)?
+    assert db.encoding(b"h", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("listpack")
+    let _ = db.hset(b"h", b"g", Vec.filled(65u64, 97u8).view_of(), 1000)?
+    assert db.encoding(b"h", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("hashtable")
+    let _ = db.hdel(b"h", b"g", 1000)?
+    assert db.encoding(b"h", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("hashtable")
+    // Hash entry count conversion is sticky too.
+    let fh = db.make(b"hcnt", .Hash, 1000)?
+    let _ = db.hset(b"hcnt", b"f", b"v", 1000)?
+    for i in 0..512u64 {
+        let fb = std.bytes.Bytes.new()
+        fb.push_str("f")
+        fb.push_u64(i)
+        let _ = db.hset(b"hcnt", fb.view_of(), b"v", 1000)?
+    }
+    assert db.hashes.at[fh.id].big == true
+    // Set encoding reads the sticky enc byte; ZSet reads the sticky big flag.
+    let fs = db.make(b"s", .Set, 1000)?
+    assert db.encoding(b"s", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("intset")
+    db.sets.at[fs.id].enc = 1u8
+    assert db.encoding(b"s", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("listpack")
+    db.sets.at[fs.id].enc = 2u8
+    assert db.encoding(b"s", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("hashtable")
+    let fz = db.make(b"z", .ZSet, 1000)?
+    assert db.encoding(b"z", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("listpack")
+    db.zsets.at[fz.id].big = true
+    assert db.encoding(b"z", 1000, 512, 64, 512, 128, 64, 128, 64) == .Some("btree")
+}
+
+test "copy duplicates set, sorted set and stream values" {
+    let db = fresh()
+    // Set
+    let fs = db.make(b"s", .Set, 1000)?
+    let _ = db.sets.at[fs.id].map.set(b"a", b"")
+    db.sets.at[fs.id].enc = 1u8
+    assert db.copy_key(b"s", b"s2", 0, false, 1000) == .Copied
+    let fs2 = db.look(b"s2", .Set, 1000)? ?? return
+    assert fs2.id != fs.id
+    assert db.sets.at[fs2.id].map.contains(b"a")
+    assert db.sets.at[fs2.id].enc == 1u8
+    let _ = db.sets.at[fs.id].map.remove(b"a")
+    assert !db.sets.at[fs.id].map.contains(b"a")
+    assert db.sets.at[fs2.id].map.contains(b"a")
+    // Sorted set
+    let fz = db.make(b"z", .ZSet, 1000)?
+    let _ = db.zsets.at[fz.id].scores.set(b"m", b"\x00\x00\x00\x00\x00\x00\xf0\x3f")
+    db.zsets.at[fz.id].order.insert(1.0, b"m")
+    db.zsets.at[fz.id].big = true
+    assert db.copy_key(b"z", b"z2", 0, false, 1000) == .Copied
+    let fz2 = db.look(b"z2", .ZSet, 1000)? ?? return
+    assert fz2.id != fz.id
+    assert db.zsets.at[fz2.id].order.len() == 1u64
+    assert db.zsets.at[fz2.id].scores.contains(b"m")
+    assert db.zsets.at[fz2.id].big == true
+    assert db.zsets.at[fz.id].order.remove(1.0, b"m")
+    assert db.zsets.at[fz2.id].order.len() == 1u64
+    // Stream
+    let fst = db.make(b"st", .Stream, 1000)?
+    let _ = db.streams.at[fst.id].add(
+        .Explicit { id: pulse.stream.Id.new(1u64, 1u64) },
+        [pulse.stream.FieldArg { name: b"f", value: b"v" }],
+        pulse.stream.AddOpts.new(), 1000,
+    )?
+    db.streams.at[fst.id].group_create(b"g", pulse.stream.Id.new(0u64, 0u64), .None)?
+    assert db.streams.at[fst.id].group_createconsumer(b"g", b"c", 1000)?
+    assert db.copy_key(b"st", b"st2", 0, false, 1000) == .Copied
+    let fst2 = db.look(b"st2", .Stream, 1000)? ?? return
+    assert fst2.id != fst.id
+    assert pulse.stream.Stream.len(db.streams.at[fst2.id]) == 1u64
+    assert db.streams.at[fst2.id].group_exists(b"g")
+    let _ = db.streams.at[fst.id].add(
+        .Explicit { id: pulse.stream.Id.new(2u64, 1u64) },
+        [pulse.stream.FieldArg { name: b"g", value: b"w" }],
+        pulse.stream.AddOpts.new(), 1000,
+    )?
+    assert pulse.stream.Stream.len(db.streams.at[fst.id]) == 2u64
+    assert pulse.stream.Stream.len(db.streams.at[fst2.id]) == 1u64
+    let ev = db.streams.at[fst2.id].entry(pulse.stream.Id.new(1u64, 1u64)) ?? return
+    assert ev.field_count() == 1u64
+}
