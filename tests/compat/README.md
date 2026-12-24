@@ -2,4 +2,4 @@ Pulse compatibility suite: `tests/compat/run.py` starts a Pulse binary and the R
 
 Run `python3 tests/compat/selftest.py` after changing a comparator: it feeds them wrong replies that they must reject.
 
-`$REDIS8` must name a directory with `redis-server` and `redis-cli` 8.12.2, and with `command-docs.json`, which is the output of `redis-cli -3 --json command docs`. [`ci.yml`](../../.github/workflows/ci.yml) shows how to make one.
+`$REDIS8` must name a directory with `redis-server` and `redis-cli` 8.12.2, and with `command-docs.json`, which is the output of `redis-cli -3 --json command docs`. [`action.yml`](../../.github/actions/redis/action.yml) shows how to make one.
