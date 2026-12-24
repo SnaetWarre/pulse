@@ -1874,3 +1874,336 @@ test "single-entry group read cursors and radix node helper" {
     assert xn is .None
     assert s2.xpending_summary(b"g")?.count == 0
 }
+
+priv fn add_many(mut s: Stream, n: u64) fails {
+    MustBeGreaterThanZero, EqualOrSmaller, Exhausted, EmptyProducerId, EmptyIdempotentId, IdmpNeedsAutoId
+} {
+    let fs: Vec<FieldArg> = [fa(b"f", b"v")]
+    let i: u64 = 1
+    while i <= n {
+        let _ = s.add(.Explicit { id: Id { ms: i, seq: 0 } }, fs.view_of(), AddOpts.new(), 0)?
+        i += 1
+    }
+}
+
+test "claim keeps only count best candidates and sorts fully for count 0" {
+    let s = fresh()
+    let n: u64 = 12000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    // Delivery times decrease with ID, so idle time increases with ID: the old insertion sort
+    // saw its worst case on every claim.
+    let i: u64 = 1
+    while i <= n {
+        let t: i64 = (n + 1 - i).to_i64()
+        let seen: u64 = 0
+        s.for_each_group_new(b"g", b"c1", 1, false, t, |_v: EntryView| { seen += 1 })?
+        assert seen == 1
+        i += 1
+    }
+    let now: i64 = (n + 2).to_i64()
+    let out = s.read_group_claim(b"g", b"c2", 0, 4, false, now)?
+    assert out.len() == 4
+    assert out[0].id == Id { ms: n, seq: 0 }
+    assert out[1].id == Id { ms: n - 1, seq: 0 }
+    assert out[2].id == Id { ms: n - 2, seq: 0 }
+    assert out[3].id == Id { ms: n - 3, seq: 0 }
+    // count == 0 exercises the full O(n log n) sort branch; callback avoids owning fields.
+    let seen: u64 = 0
+    let first = Id.min()
+    s.for_each_group_claim(b"g", b"c3", 0, 0, false, now, |id: Id, _e: Option<EntryView>, _idle: i64, _c: i64, claimed: bool| {
+        if seen == 0 { first = id }
+        assert claimed
+        seen += 1
+    })?
+    assert seen == n
+    assert first == Id { ms: n - 4, seq: 0 }
+}
+
+test "autoclaim walks bounded chunks and keeps cursors" {
+    let s = fresh()
+    let n: u64 = 100000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    let got: u64 = 0
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| { got += 1 })?
+    assert got == n
+    let total: u64 = 0
+    let start = Id { ms: 1, seq: 0 }
+    let i: u64 = 0
+    while i < 1000 {
+        let scan = s.for_each_autoclaim(b"g", b"c2", 0, start, AutoClaimOpts { count: 10, justid: true }, 100000, |_id: Id, _e: Option<EntryView>| { total += 1 })?
+        assert scan.claimed == 10
+        assert scan.cursor == Id { ms: start.ms + 10, seq: 0 }
+        start = scan.cursor
+        i += 1
+    }
+    assert total == 10000
+}
+
+test "pending filters and history stop after count" {
+    let s = fresh()
+    let n: u64 = 60000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    let seen: u64 = 0
+    s.for_each_group_new(b"g", b"c1", n - 20, false, 100, |_v: EntryView| { seen += 1 })?
+    assert seen == n - 20
+    let seen2: u64 = 0
+    s.for_each_group_new(b"g", b"c2", 20, false, 100, |_v: EntryView| { seen2 += 1 })?
+    assert seen2 == 20
+    let i: u64 = 0
+    while i < 1000 {
+        let local: u64 = 0
+        s.for_each_pending_detail(b"g", Id.min(), Id.max(), 10, .Some(0), .None, 200, |id: Id, owner: [u8], _idle: i64, _c: i64| {
+            assert id == Id { ms: local + 1, seq: 0 }
+            assert owner.eq(b"c1")
+            local += 1
+        })?
+        assert local == 10
+        i += 1
+    }
+    let cname: [u8] = b"c2"
+    i = 0
+    while i < 1000 {
+        let local: u64 = 0
+        s.for_each_pending_detail(b"g", Id.min(), Id.max(), 10, .None, .Some(cname), 200, |id: Id, owner: [u8], _idle: i64, _c: i64| {
+            assert id == Id { ms: (n - 20) + local + 1, seq: 0 }
+            assert owner.eq(b"c2")
+            local += 1
+        })?
+        assert local == 10
+        i += 1
+    }
+    i = 0
+    while i < 1000 {
+        let local: u64 = 0
+        s.for_each_group_history(b"g", b"c1", Id.min(), 10, 300, |id: Id, entry: Option<EntryView>, _idle: i64, _c: i64, claimed: bool| {
+            assert id == Id { ms: local + 1, seq: 0 }
+            assert entry is .Some(_)
+            assert !claimed
+            local += 1
+        })?
+        assert local == 10
+        i += 1
+    }
+    // Acked entries must also leave the consumer's own pending map.
+    assert s.xack(b"g", [Id { ms: 1, seq: 0 }]) == 1
+    assert s.group_delconsumer(b"g", b"c1")? == n - 21
+}
+
+test "full info stops after count" {
+    let s = fresh()
+    let n: u64 = 50000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    let seen: u64 = 0
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| { seen += 1 })?
+    assert seen == n
+    let i: u64 = 0
+    while i < 1000 {
+        let pf = s.group_pending_full(b"g", 10)?
+        assert pf.len() == 10
+        assert pf[0].id == Id { ms: 1, seq: 0 }
+        assert pf[9].id == Id { ms: 10, seq: 0 }
+        assert pf[0].owner.view_of().eq(b"c1")
+        let cf = s.consumers_full(b"g", 10)?
+        assert cf.len() == 1
+        assert cf[0].pending.len() == 10
+        assert cf[0].pending[9].id == Id { ms: 10, seq: 0 }
+        let cb: u64 = 0
+        s.for_each_pending_full(b"g", 10, |_id: Id, owner: [u8], _dt: i64, _c: i64| {
+            assert owner.eq(b"c1")
+            cb += 1
+        })?
+        assert cb == 10
+        i += 1
+    }
+}
+
+test "nacked release and claim stay ordered and fast" {
+    let s = fresh()
+    let n: u64 = 20000
+    add_many(mut s, n)?
+    s.group_create(b"g", Id.min(), .None)?
+    let seen: u64 = 0
+    s.for_each_group_new(b"g", b"c1", 0, false, 100, |_v: EntryView| { seen += 1 })?
+    assert seen == n
+    let ids: Vec<Id> = Vec.with_capacity(n)
+    let i: u64 = 1
+    while i <= n {
+        ids.push(Id { ms: i, seq: 0 })
+        i += 1
+    }
+    assert s.xnack(b"g", .Fail, ids.view_of(), .None, false)? == n
+    i = 0
+    while i < n {
+        let _ = s.xnack(b"g", .Fail, [ids[i]], .None, false)?
+        i += 1
+    }
+    let claimed: u64 = 0
+    s.for_each_group_claim(b"g", b"c2", 0, n, false, 200, |id: Id, _entry: Option<EntryView>, _idle: i64, _c: i64, is_claimed: bool| {
+        assert is_claimed
+        assert id == Id { ms: claimed + 1, seq: 0 }
+        claimed += 1
+    })?
+    assert claimed == n
+}
+
+test "one entry with 100000 distinct fields is linear" {
+    let s = fresh()
+    let n: u64 = 100000
+    let names: Vec<u8> = Vec.with_capacity(n * 4)
+    let i: u64 = 0
+    while i < n {
+        names.push_u64_le(i)
+        i += 1
+    }
+    let nv = names.view_of()
+    let fs: Vec<FieldArg> = []
+    i = 0
+    while i < n {
+        fs.push(fa(nv[i * 4..i * 4 + 4], b"v"))
+        i += 1
+    }
+    let id = s.add(.Explicit { id: Id { ms: 1, seq: 0 } }, fs.view_of(), AddOpts.new(), 0)?
+    assert s.len() == 1
+    let v = s.entry(id) ?? return
+    assert v.field_count() == n
+    let count: u64 = 0
+    v.for_each_field(|name: [u8], value: [u8]| {
+        assert name.len() == 4
+        assert name.eq(nv[count * 4..count * 4 + 4])
+        assert value.eq(b"v")
+        count += 1
+    })
+    assert count == n
+}
+
+test "trim exact drops whole blocks and maxlen append stays linear" {
+    let s = fresh()
+    let n: u64 = 500000
+    add_many(mut s, n)?
+    let removed = s.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: false }, .KeepRef)
+    assert removed == n
+    assert s.len() == 0 && s.block_count() == 0
+    assert s.first_id() is .None && s.last_entry_id() is .None
+    assert s.last_id() == Id { ms: n, seq: 0 }
+    assert s.entries_added() == n
+    assert s.max_deleted_id() == Id.min()
+    let s2 = fresh()
+    let base: u64 = 300000
+    add_many(mut s2, base)?
+    let fs: Vec<FieldArg> = [fa(b"f", b"v")]
+    let o = AddOpts { trim: .Some(TrimSpec { kind: .MaxLen { max: base }, approx: false }), refs: .KeepRef, idmp: IdmpArg.none() }
+    let appends: u64 = 100000
+    let i: u64 = base + 1
+    while i <= base + appends {
+        let _ = s2.add(.Explicit { id: Id { ms: i, seq: 0 } }, fs.view_of(), o, 0)?
+        i += 1
+    }
+    assert s2.len() == base
+    assert s2.block_count() == base / 100
+    assert s2.first_id() == .Some(Id { ms: appends + 1, seq: 0 })
+    assert s2.last_entry_id() == .Some(Id { ms: base + appends, seq: 0 })
+    assert s2.info(0).blocks == base / 100
+    let tail = s2.range(Id { ms: appends + 1, seq: 0 }, Id.max(), false, 1)
+    assert tail.len() == 1 && tail[0].id == Id { ms: appends + 1, seq: 0 }
+    let scanned: u64 = 0
+    s2.for_each_entry(Id { ms: appends + 1, seq: 0 }, Id.max(), false, 0, |_v: EntryView| { scanned += 1 })
+    assert scanned == base
+}
+
+test "idmp prune is bounded per append" {
+    let s = fresh()
+    let fs: Vec<FieldArg> = [fa(b"f", b"v")]
+    let n: u64 = 30000
+    let pbuf: Vec<u8> = Vec.with_capacity(8)
+    let i: u64 = 0
+    while i < n {
+        pbuf.clear()
+        pbuf.push_u64_le(i)
+        let o = AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg { kind: .Auto, pid: pbuf.view_of(), iid: [] } }
+        let _ = s.add(.Auto, fs.view_of(), o, 1000)?
+        i += 1
+    }
+    let st = s.idmp_stats(1000)
+    assert st.pids == n && st.iids == n && st.added == n && st.duplicates == 0
+    let st2 = s.idmp_stats(103000)
+    assert st2.pids == 0 && st2.iids == 0 && st2.added == n
+    // Expiry is applied to the accessed producer on append even without a stats call first, and
+    // even when the bounded sample of other producers does not touch that producer.
+    let s2 = fresh()
+    let pids: Vec<Vec<u8>> = []
+    let i2: u64 = 0
+    while i2 < 11 {
+        let p = Vec.with_capacity(4)
+        p.push_u64_le(i2)
+        pids.push(p)
+        i2 += 1
+    }
+    let ids2: Vec<Id> = []
+    i2 = 0
+    while i2 < 11 {
+        let po = AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg { kind: .Manual, pid: pids[i2].view_of(), iid: b"i" } }
+        ids2.push(s2.add(.Auto, fs.view_of(), po, 1000)?)
+        i2 += 1
+    }
+    let po5 = AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg { kind: .Manual, pid: pids[5].view_of(), iid: b"i" } }
+    let id2 = s2.add(.Auto, fs.view_of(), po5, 103000)?
+    assert id2 != ids2[5]
+    assert s2.idmp_stats(103000).iids == 1 && s2.idmp_stats(103000).added == 12
+}
+
+test "auto iid uses two fixed-key siphash values" {
+    let one: Vec<FieldArg> = [fa(b"a", b"1")]
+    let h = auto_iid(one.view_of())
+    assert h.view_of().eq(b"\x50\xc2\x06\xf2\x41\x74\xcc\xb8\x9a\x05\xfb\xb0\x00\xcf\x58\x73")
+    let ab: Vec<FieldArg> = [fa(b"a", b"1"), fa(b"b", b"2")]
+    let ba: Vec<FieldArg> = [fa(b"b", b"2"), fa(b"a", b"1")]
+    assert auto_iid(ab.view_of()).view_of().eq(auto_iid(ba.view_of()).view_of())
+    let b1: Vec<FieldArg> = [fa(b"ab", b"c")]
+    let b2: Vec<FieldArg> = [fa(b"a", b"bc")]
+    assert !auto_iid(b1.view_of()).view_of().eq(auto_iid(b2.view_of()).view_of())
+    let twice: Vec<FieldArg> = [fa(b"a", b"1"), fa(b"a", b"1")]
+    assert !auto_iid(twice.view_of()).view_of().eq(h.view_of())
+}
+
+test "callback forms match owned replies" {
+    let s = fresh()
+    add_many(mut s, 5)?
+    s.group_create(b"g", Id.min(), .None)?
+    let owned = s.read_group_new(b"g", b"c1", 3, false, 100)?
+    s.for_each_group_new(b"g", b"c2", 3, false, 100, |_v: EntryView| {})?
+    let det0 = s.xpending_detail(b"g", Id.min(), Id.max(), 10, .None, .None, 100)?
+    assert det0[0].owner.view_of().eq(b"c1")
+    // c2 got the remaining 2; verify history callback view fields and idle/count.
+    let cb_count: u64 = 0
+    s.for_each_group_history(b"g", b"c1", Id.min(), 10, 200, |id: Id, entry: Option<EntryView>, idle: i64, old_count: i64, claimed: bool| {
+        let v = entry ?? return
+        assert v.field_count() == 1
+        assert id == Id { ms: cb_count + 1, seq: 0 }
+        assert idle == 100
+        assert old_count == 1
+        assert !claimed
+        cb_count += 1
+    })?
+    assert cb_count == 3
+    let hist = s.read_group_history(b"g", b"c1", Id.min(), 10, 300)?
+    assert hist.len() == 3
+    assert hist[0].count == 2 && hist[0].idle == 100
+    let o = ClaimOpts { min_idle: 0, delivery_time: .None, retrycount: .None, force: false, justid: false, lastid: .None }
+    let owned_claim = s.xclaim(b"g", b"c3", [owned[0].id], o, 400)?
+    let cb_claim: u64 = 0
+    s.for_each_xclaim(b"g", b"c4", [owned[0].id], o, 500, |id: Id, entry: Option<EntryView>| {
+        assert entry is .Some(_)
+        assert id == owned_claim[0].id
+        cb_claim += 1
+    })?
+    assert cb_claim == 1
+    let owned_auto = s.xautoclaim(b"g", b"c5", 0, Id.min(), AutoClaimOpts { count: 2, justid: true }, 600)?
+    let cb_auto: u64 = 0
+    s.for_each_autoclaim(b"g", b"c6", 0, Id.min(), AutoClaimOpts { count: 2, justid: true }, 600, |_id: Id, _e: Option<EntryView>| { cb_auto += 1 })?
+    assert cb_auto == owned_auto.claimed.len()
+    assert cb_auto == 2
+}
