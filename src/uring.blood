@@ -70,19 +70,14 @@ priv fn serve_uring(
     while !stopped {
         let wait_for: u32 = if touched.len() > 0 { 0 } else { 1 }
         if !timer_set {
-            match next_timeout(aof.is_some(), ctx.db.volatile, accept_failed, next_sweep, next_sync, std.sys.Clock.now()) {
+            let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+            let base = next_timeout(aof.is_some(), ctx.db.volatile, accept_failed, next_sweep, next_sync, std.sys.Clock.now())
+            match cap_blocked_timeout(base, ctx, wall_ms) {
                 .None => {},
                 .Some(0) => wait_for = 0,
                 // A completion can come before the timer starts and make something due earlier. The cap
                 // keeps that at most one sweep late.
-                .Some(delay) => {
-                    let wall_ms = std.sys.Clock.wall().ns / 1_000_000
-                    let capped = cap_blocked_timeout(.Some(if delay < SWEEP_NS { delay } else { SWEEP_NS }), ctx, wall_ms)
-                    match capped {
-                        .Some(d2) => if ring.push_timeout(if d2 < SWEEP_NS { d2 } else { SWEEP_NS }, op_data(OP_TIMEOUT, 0)) { timer_set = true } else { wait_for = 0 },
-                        .None => {},
-                    }
-                },
+                .Some(delay) => if ring.push_timeout(if delay < SWEEP_NS { delay } else { SWEEP_NS }, op_data(OP_TIMEOUT, 0)) { timer_set = true } else { wait_for = 0 },
             }
         }
         let rc = ring.submit_and_wait(wait_for)
@@ -147,6 +142,7 @@ priv fn serve_uring(
         }
 
         service_blocked_uring(mut ctx, mut conns, mut touched, now_ms, lim)
+        deliver_pushes_uring(mut ctx, mut conns, mut touched)
         if ctx.shutdown { stopped = true }
         if aof.is_some() {
             append_aof(mut aof, mut ctx)?
@@ -377,6 +373,20 @@ priv fn service_blocked_uring(mut ctx: pulse.ctx.Ctx, mut conns: Vec<RingConn>, 
                 if conns[idx].c.outbox.len() > conns[idx].c.out_at {
                     queue_send(mut touched, mut conns[idx].c)
                 }
+            }
+        }
+    }
+}
+
+
+priv fn deliver_pushes_uring(mut ctx: pulse.ctx.Ctx, mut conns: Vec<RingConn>, mut touched: Vec<i32>) {
+    while ctx.pushes.len() > 0u64 {
+        let d = ctx.pushes.pop_front() ?? pulse.ctx.PendingPush { sid: 0, pattern: false }
+        if conn_of_sid_ring(conns, d.sid) is .Some(ci) {
+            let idx = ci
+            if conns[idx].c.fd >= 0 {
+                encode_push(mut conns[idx].c, d)
+                queue_send(mut touched, mut conns[idx].c)
             }
         }
     }

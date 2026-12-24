@@ -432,7 +432,7 @@ pub fn null_bulk(mut out: std.bytes.Bytes) { out.push_bytes(b"$-1\r\n") }
 
 /// `*-1\r\n`
 @inline(always)
-pub fn null_array(mut out: std.bytes.Bytes) { out.push_bytes(b"*-1\r\n") }
+priv fn null_array(mut out: std.bytes.Bytes) { out.push_bytes(b"*-1\r\n") }
 
 /// `*n\r\n`; the caller then writes `n` replies.
 @inline(always)
@@ -586,4 +586,11 @@ pub fn simple_str(mut out: std.bytes.Bytes, s: str) {
         i += 1
     }
     out.push_u16_le(0x0a0du16)
+}
+
+
+/// Alias for [[boolean]] using the name from the RESP3 contract.
+@inline(always)
+pub fn bool(mut out: std.bytes.Bytes, resp: u8, v: bool) {
+    boolean(mut out, resp, v)
 }

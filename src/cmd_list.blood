@@ -41,6 +41,7 @@ fn deadline_of(t: TimeoutParse, now: i64) -> Option<i64> {
     .None
 }
 
+@inline(always)
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
     if cmd == pulse.cmd.LPUSH { return .Some(cmd_push(mut ctx, p, buf, now, mut out, true, "lpush")); }
     if cmd == pulse.cmd.RPUSH { return .Some(cmd_push(mut ctx, p, buf, now, mut out, false, "rpush")); }
@@ -62,7 +63,8 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     .None
 }
 
-fn cmd_push(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool, cname: str) -> pulse.cmd.Action {
+@inline(always)
+pub fn cmd_push(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool, cname: str) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc < 3u64 {
         if ctx.replay { ctx.fail_replay(); return .Continue }
@@ -95,7 +97,8 @@ fn list_len(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> Option<u64> fails { pu
     if maybe is .Some(l) { .Some(l.len()) } else { .None }
 }
 
-fn cmd_pop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool, cname: str) -> pulse.cmd.Action {
+@inline(always)
+pub fn cmd_pop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool, cname: str) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc != 2u64 && argc != 3u64 {
         if ctx.replay { ctx.fail_replay(); return .Continue }

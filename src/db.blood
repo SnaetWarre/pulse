@@ -46,17 +46,19 @@ struct Saved {
 }
 
 pub struct Db {
-    key: std.crypto.SipKey
+    /// Which database is currently loaded in the fields below.
+    pub active: u64 = 0
+    /// Whether changes are recorded in `journal`.
+    pub journaling: bool = false
     /// Every entry, in no particular order.
     entries: Vec<Entry> = []
     /// Open-addressing table over `entries`: a power of two long, at most 3/4 full, 0 when empty.
     slots: Vec<u64> = []
+    key: std.crypto.SipKey
     /// How many entries have an expiry, so `sweep` can skip a keyspace without any.
     volatile: u64 = 0
     /// Where the next `sweep` starts.
     cursor: u64 = 0
-    /// Whether changes are recorded in `journal`.
-    journaling: bool = false
     /// RESP requests that repeat every change since the server last wrote them to the AOF.
     journal: std.bytes.Bytes
     /// Scratch for `warm`.
@@ -64,8 +66,6 @@ pub struct Db {
     ahead: Vec<u64> = []
     /// How many databases exist (SELECT index range).
     pub databases: u64 = 16
-    /// Which database is currently loaded in the fields above.
-    pub active: u64 = 0
     /// Inactive databases, indexed by db number; `saved[active]` is empty.
     saved: Vec<Saved> = []
 }
@@ -108,8 +108,11 @@ pub fn Db.flush(mut db: Db) {
 pub fn Db.use_db(mut db: Db, n: u64) -> bool {
     if n >= db.databases { return false }
     if db.active == n { return true }
-    while db.saved.len() <= n || db.saved.len() <= db.active {
-        db.saved.push(Saved {})
+    let top = if n > db.active { n } else { db.active }
+    let need = top + 1u64
+    if db.saved.len() < need {
+        let extra = need - db.saved.len()
+        for _ in 0..extra { db.saved.push(Saved {}) }
     }
     let cur = Saved {
         entries: std.mem.take(mut db.entries)
@@ -133,7 +136,11 @@ pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
     if a == b { return true }
     let hi = if a > b { a } else { b }
     let hia = if db.active > hi { db.active } else { hi }
-    while db.saved.len() <= hia { db.saved.push(Saved {}) }
+    let need = hia + 1u64
+    if db.saved.len() < need {
+        let extra = need - db.saved.len()
+        for _ in 0..extra { db.saved.push(Saved {}) }
+    }
     let cur = Saved {
         entries: std.mem.take(mut db.entries)
         slots: std.mem.take(mut db.slots)
@@ -159,9 +166,7 @@ pub fn Db.flush_all(mut db: Db) {
     db.slots = []
     db.volatile = 0
     db.cursor = 0
-    for i in 0..db.saved.len() {
-        db.saved[i] = Saved {}
-    }
+    db.saved = []
 }
 
 /// Whether any database holds a key.

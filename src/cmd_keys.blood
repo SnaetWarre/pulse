@@ -2,6 +2,7 @@
 /// FLUSHDB and FLUSHALL.
 namespace pulse.cmd_keys
 
+@inline(always)
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
     if cmd == pulse.cmd.DEL { return .Some(cmd_del(mut ctx, p, buf, now, mut out)); }
     if cmd == pulse.cmd.EXISTS { return .Some(cmd_exists(mut ctx, p, buf, now, mut out)); }
@@ -27,6 +28,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     .None
 }
 
+@inline(always)
 fn cmd_del(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc < 2u64 {
@@ -50,6 +52,7 @@ fn cmd_del(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mu
     .Continue
 }
 
+@inline(always)
 fn cmd_exists(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.replay { ctx.fail_replay(); return .Continue }
     let argc = p.argc()
@@ -67,6 +70,7 @@ fn cmd_exists(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
     .Continue
 }
 
+@inline(always)
 fn cmd_ttl(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.replay { ctx.fail_replay(); return .Continue }
     if p.argc() != 2u64 {
@@ -94,6 +98,7 @@ fn cmd_ttl(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mu
     .Continue
 }
 
+@inline(always)
 fn cmd_persist(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if p.argc() != 2u64 {
         if ctx.replay { ctx.fail_replay(); return .Continue }
@@ -119,6 +124,7 @@ fn cmd_persist(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64
     .Continue
 }
 
+@inline(always)
 fn cmd_expire(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.replay { ctx.fail_replay(); return .Continue }
     let argc = p.argc()
@@ -211,6 +217,7 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
     .Continue
 }
 
+@inline(always)
 fn cmd_flushdb(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     let bad = argc > 2u64 || (argc == 2u64 && !(pulse.cmd.name_is(p.arg(buf, 1), "ASYNC") || pulse.cmd.name_is(p.arg(buf, 1), "SYNC")))
@@ -324,13 +331,30 @@ fn cmd_object(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         if !pulse.ctx.str_eq_ci(pol, "allkeys-lfu") && !pulse.ctx.str_eq_ci(pol, "volatile-lfu") {
             pulse.resp.error(mut out, "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
         } else {
-            pulse.resp.integer(mut out, 0)
+            pulse.resp.integer(mut out, 5)
         }
         return .Continue
     }
     // HELP
-    pulse.resp.array(mut out, 1)
-    pulse.resp.simple(mut out, "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:")
+    let lines: Vec<str> = [
+        "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+        "ENCODING <key>",
+        "    Return the kind of internal representation used in order to store the value",
+        "    associated with a <key>.",
+        "FREQ <key>",
+        "    Return the access frequency index of the <key>. The returned integer is",
+        "    proportional to the logarithm of the recent access frequency of the key.",
+        "IDLETIME <key>",
+        "    Return the idle time of the <key>, that is the approximated number of",
+        "    seconds elapsed since the last access to the key.",
+        "REFCOUNT <key>",
+        "    Return the number of references of the value associated with the specified",
+        "    <key>.",
+        "HELP",
+        "    Print this help.",
+    ]
+    pulse.resp.array(mut out, lines.len())
+    for i in 0..lines.len() { pulse.resp.simple_str(mut out, lines[i]) }
     .Continue
 }
 

@@ -192,6 +192,7 @@ def main():
             "type": a.get("type", ""),
             "display_text": a.get("display_text", ""),
             "token": a.get("token", ""),
+            "has_token": 1 if "token" in a else 0,
             "key_spec_index": a.get("key_spec_index", -1),
             "since": a.get("since", ""),
             "summary": a.get("summary", ""),
@@ -298,6 +299,7 @@ def main():
     w("    pub type_name: str")
     w("    pub display_text: str")
     w("    pub token: str")
+    w("    pub has_token: u8")
     w("    pub key_spec_index: i32")
     w("    pub since: str")
     w("    pub summary: str")
@@ -371,9 +373,9 @@ def main():
             if f in a["flags"]:
                 af |= 1 << i
         w(
-            "    ArgDoc { name: %s, type_name: %s, display_text: %s, token: %s, key_spec_index: %d, since: %s, summary: %s, flags: %d, first_child: %d, child_count: %d },"
+            "    ArgDoc { name: %s, type_name: %s, display_text: %s, token: %s, has_token: %d, key_spec_index: %d, since: %s, summary: %s, flags: %d, first_child: %d, child_count: %d },"
             % (
-                bstr(a["name"]), bstr(a["type"]), bstr(a["display_text"]), bstr(a["token"]),
+                bstr(a["name"]), bstr(a["type"]), bstr(a["display_text"]), bstr(a["token"]), a["has_token"],
                 a["key_spec_index"], bstr(a["since"]), bstr(a["summary"]), af,
                 a["first"], a["count"],
             )

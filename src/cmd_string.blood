@@ -1,6 +1,7 @@
 /// String commands: GET, SET, INCR, DECR.
 namespace pulse.cmd_string
 
+@inline(always)
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
     match cmd {
         pulse.cmd.GET => .Some(get(mut ctx, mut ses, p, buf, now, mut out)),
@@ -17,7 +18,8 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     }
 }
 
-fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+@inline(always)
+pub fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.replay { ctx.fail_replay(); return .Continue }
     if p.argc() != 2u64 {
         pulse.cmd.reply_arity(mut out, "get")
@@ -55,7 +57,8 @@ fn set_replay(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) -> bool {
     false
 }
 
-fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+@inline(always)
+pub fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc < 3u64 {
         pulse.cmd.reply_arity(mut out, "set")
@@ -147,7 +150,8 @@ fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
     .Continue
 }
 
-fn incr_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, delta: i64, cname: str) -> Option<pulse.cmd.Action> {
+@inline(always)
+pub fn incr_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, delta: i64, cname: str) -> Option<pulse.cmd.Action> {
     if p.argc() != 2u64 {
         if ctx.replay { return .None }
         pulse.cmd.reply_arity(mut out, cname)

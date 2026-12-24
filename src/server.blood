@@ -268,6 +268,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
             }
         }
         service_blocked(mut ctx, mut conns, mut send_list, now_ms, lim)
+        deliver_pushes(mut ctx, mut conns, mut send_list)
         if ctx.shutdown { stopped = true }
         if stopped {
             break
@@ -819,6 +820,38 @@ priv fn service_blocked(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_l
                 if conns[idx].outbox.len() > conns[idx].out_at {
                     queue_send(mut send_list, mut conns[idx])
                 }
+            }
+        }
+    }
+}
+
+
+/// Encodes one pub/sub push for the target connection's protocol.
+priv fn encode_push(mut c: Conn, d: pulse.ctx.PendingPush) {
+    let resp = c.session.resp
+    if d.pattern {
+        pulse.resp.push(mut c.outbox, resp, 4u64)
+        pulse.resp.bulk(mut c.outbox, "pmessage")
+        pulse.resp.bulk(mut c.outbox, d.target.view_of())
+        pulse.resp.bulk(mut c.outbox, d.channel.view_of())
+        pulse.resp.bulk(mut c.outbox, d.payload.view_of())
+    } else {
+        pulse.resp.push(mut c.outbox, resp, 3u64)
+        pulse.resp.bulk(mut c.outbox, "message")
+        pulse.resp.bulk(mut c.outbox, d.target.view_of())
+        pulse.resp.bulk(mut c.outbox, d.payload.view_of())
+    }
+}
+
+/// Drains queued pub/sub deliveries into the target connections' output buffers.
+priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_list: Vec<i32>) {
+    while ctx.pushes.len() > 0u64 {
+        let d = ctx.pushes.pop_front() ?? pulse.ctx.PendingPush { sid: 0, pattern: false }
+        if conn_of_sid(conns, d.sid) is .Some(ci) {
+            let idx = ci
+            if conns[idx].fd >= 0 {
+                encode_push(mut conns[idx], d)
+                queue_send(mut send_list, mut conns[idx])
             }
         }
     }

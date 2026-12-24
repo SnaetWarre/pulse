@@ -2,6 +2,7 @@
 /// DISCARD, WATCH, UNWATCH.
 namespace pulse.cmd_conn
 
+@inline(always)
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
     if cmd == pulse.cmd.PING { return .Some(cmd_ping(mut ctx, mut ses, p, buf, mut out)); }
     if cmd == pulse.cmd.ECHO { return .Some(cmd_echo(mut ctx, mut ses, p, buf, mut out)); }
@@ -14,9 +15,16 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     if pulse.cmd.name_is(name, "DISCARD") { return .Some(cmd_discard(mut ctx, mut ses, p, buf, mut out)); }
     if pulse.cmd.name_is(name, "WATCH") { return .Some(cmd_watch(mut ctx, mut ses, p, buf, mut out)); }
     if pulse.cmd.name_is(name, "UNWATCH") { return .Some(cmd_unwatch(mut ctx, mut ses, p, buf, mut out)); }
+    if pulse.cmd.name_is(name, "AUTH") { return .Some(cmd_auth(mut ctx, mut ses, p, buf, mut out)); }
+    if pulse.cmd.name_is(name, "SUBSCRIBE") { return .Some(cmd_subscribe(mut ctx, mut ses, p, buf, mut out, false)); }
+    if pulse.cmd.name_is(name, "PSUBSCRIBE") { return .Some(cmd_subscribe(mut ctx, mut ses, p, buf, mut out, true)); }
+    if pulse.cmd.name_is(name, "UNSUBSCRIBE") { return .Some(cmd_unsubscribe(mut ctx, mut ses, p, buf, mut out, false)); }
+    if pulse.cmd.name_is(name, "PUNSUBSCRIBE") { return .Some(cmd_unsubscribe(mut ctx, mut ses, p, buf, mut out, true)); }
+    if pulse.cmd.name_is(name, "PUBLISH") { return .Some(cmd_publish(mut ctx, mut ses, p, buf, mut out)); }
     .None
 }
 
+@inline(always)
 fn cmd_ping(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.replay { ctx.fail_replay(); return .Continue }
     let argc = p.argc()
@@ -30,6 +38,7 @@ fn cmd_ping(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     .Continue
 }
 
+@inline(always)
 fn cmd_echo(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.replay { ctx.fail_replay(); return .Continue }
     if p.argc() != 2u64 {
@@ -40,6 +49,7 @@ fn cmd_echo(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     .Continue
 }
 
+@inline(always)
 fn cmd_quit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.replay { ctx.fail_replay(); return .Continue }
     pulse.resp.simple(mut out, "OK")
@@ -157,6 +167,7 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     }
     if have_name { ses.name = new_name.clone() }
     ses.resp = proto_i.to_u8()
+    pulse.ctx.refresh_pubsub_mode(mut ses)
     ctx.update_client(ses)
     reply_hello(mut ctx, mut ses, mut out)
     .Continue
@@ -375,6 +386,7 @@ fn contains_id(ids: Vec<u64>, id: u64) -> bool {
 
 fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.replay { ctx.fail_replay(); return .Continue }
+    let old_db = ses.db
     ses.resp = 2
     ses.name = ""
     ses.lib_name = ""
@@ -397,10 +409,86 @@ fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     ses.skip_replies = 0
     ses.authenticated = true
     let _ = ctx.db.use_db(0)
+    if old_db != 0u64 && ctx.db.journaling {
+        ctx.prop_start()
+        ctx.prop_array(2)
+        ctx.prop_bulk("SELECT")
+        ctx.prop_bulk("0")
+    }
     ctx.remove_watches(ses.id)
     ctx.remove_blocked(ses.id)
+    ctx.remove_subscriptions(ses.id)
+    ses.restricted_pubsub = false
     ctx.update_client(ses)
     pulse.resp.simple(mut out, "RESET")
+    .Continue
+}
+
+fn cmd_subscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, pattern: bool) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    if p.argc() < 2u64 {
+        pulse.cmd.reply_arity(mut out, if pattern { "psubscribe" } else { "subscribe" })
+        return .Continue
+    }
+    let i: u64 = 1
+    while i < p.argc() {
+        let ch = p.arg(buf, i)
+        let count = ctx.subscribe(mut ses, ch, pattern)
+        ctx.update_client(ses)
+        pulse.resp.push(mut out, ses.resp, 3u64)
+        pulse.resp.bulk(mut out, if pattern { "psubscribe" } else { "subscribe" })
+        pulse.resp.bulk(mut out, ch)
+        pulse.resp.integer(mut out, count.to_i64())
+        i += 1
+    }
+    .Continue
+}
+
+fn cmd_unsubscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, pattern: bool) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    let argc = p.argc()
+    if argc == 1u64 {
+        let names = ctx.sub_names(ses, pattern)
+        if names.len() == 0u64 {
+            pulse.resp.push(mut out, ses.resp, 3u64)
+            pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
+            pulse.resp.null_bulk_resp(mut out, ses.resp)
+            pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
+            return .Continue
+        }
+        for i in 0..names.len() {
+            let nm = names[i]
+            let _ = ctx.unsubscribe(mut ses, nm.view_of(), pattern)
+            ctx.update_client(ses)
+            pulse.resp.push(mut out, ses.resp, 3u64)
+            pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
+            pulse.resp.bulk(mut out, nm.view_of())
+            pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
+        }
+        return .Continue
+    }
+    let i: u64 = 1
+    while i < argc {
+        let ch = p.arg(buf, i)
+        let _ = ctx.unsubscribe(mut ses, ch, pattern)
+        ctx.update_client(ses)
+        pulse.resp.push(mut out, ses.resp, 3u64)
+        pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
+        pulse.resp.bulk(mut out, ch)
+        pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
+        i += 1
+    }
+    .Continue
+}
+
+fn cmd_publish(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    if p.argc() != 3u64 {
+        pulse.cmd.reply_arity(mut out, "publish")
+        return .Continue
+    }
+    let n = ctx.publish(p.arg(buf, 1), p.arg(buf, 2))
+    pulse.resp.integer(mut out, n.to_i64())
     .Continue
 }
 
@@ -450,6 +538,28 @@ fn cmd_watch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         ctx.watch(mut ses, p.arg(buf, i))
         i += 1
     }
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+fn cmd_auth(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    let argc = p.argc()
+    if argc != 2u64 && argc != 3u64 {
+        pulse.cmd.reply_arity(mut out, "auth")
+        return .Continue
+    }
+    let user: [u8] = if argc == 3u64 { p.arg(buf, 1) } else { b"default" }
+    let pass: [u8] = if argc == 3u64 { p.arg(buf, 2) } else { p.arg(buf, 1) }
+    if ctx.requirepass.len == 0u64 {
+        pulse.resp.error(mut out, "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
+        return .Continue
+    }
+    if !pulse.ctx.eq_ci(user, "default") || !pulse.ctx.bytes_eq_str(pass, ctx.requirepass) {
+        pulse.resp.error(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
+        return .Continue
+    }
+    ses.authenticated = true
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
