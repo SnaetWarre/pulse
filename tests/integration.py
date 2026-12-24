@@ -1576,7 +1576,7 @@ def plain(value):
     return body.decode() if isinstance(body, bytes) else body
 
 
-@test("command_stats", checks=("slowlog", "secrets", "counts", "errors", "percentiles", "histogram", "together", "blocked"), timeout=60)
+@test("command_stats", checks=("slowlog", "secrets", "counts", "errors", "percentiles", "histogram", "together", "blocked", "doctor", "large", "reset", "refused"), timeout=60)
 def command_stats(ctx):
     """SLOWLOG, LATENCY HISTOGRAM and what INFO says of commands, compared with Redis but for the times."""
     servers = [ctx.start_target(), ctx.start_redis()]
@@ -1647,6 +1647,69 @@ def command_stats(ctx):
             steps = [v for _, v in get[3][1]]
             ctx.check("histogram", both_commands[0][1] == b"get" and get[1][1] == b"120" and steps[-1] == b"120"
                       and {int(us) for us in steps[::2]} <= {((1032 << i) - 1) // 1000 for i in range(20)}, f"{both_commands}")
+
+        # Which words are secret depends on what stands before them.
+        run("CONFIG SET slowlog-log-slower-than 0", "SLOWLOG RESET", "HELLO 2 SETNAME auth AUTH default one", "HELLO 2 SETNAME AUTH2 AUTH default two",
+            "HELLO 2 AUTH default one AUTH default two", "MIGRATE 127.0.0.1 1 AUTH 0 10 AUTH one AUTH2 u two KEYS a AUTH")
+        both("secrets", "SLOWLOG", "GET", "4")
+
+        # `$` stays as the client wrote it, however the wait ends.
+        run("DEL s1 s2", "XREAD BLOCK 10 STREAMS s1 s2 $ $", "XREAD BLOCK 10 STREAMS s1 s2 0 $")
+        both("blocked", "SLOWLOG", "GET", "2")
+        for c, other in zip(conns, others):
+            other.send(resp("XREAD", "BLOCK", "0", "STREAMS", "s1", "s2", "$", "$"))
+            wait_until(lambda: b"blocked_clients:1" in c.command("INFO", "clients")[1][1])
+            c.command("XADD", "s2", "1-1", "f", "v")
+            other.read_reply_raw()
+            other.command("XREAD", "STREAMS", "s1", "s2", "0", "0")
+            log = [e[3] for e in plain(c.command("SLOWLOG", "GET", "3")[1]) if e[3][0] == "XREAD"]
+            ctx.check("blocked", log == [["XREAD", "STREAMS", "s1", "s2", "0", "0"], ["XREAD", "BLOCK", "0", "STREAMS", "s1", "s2", "$", "$"]], f"{log}")
+
+        # A CONFIG RESETSTAT forgets what came before it in the same write.
+        run(*["GET s"] * 100, "CONFIG RESETSTAT", "PING")
+        for c in conns:
+            info = c.command("INFO", "stats")[1][1]
+            ctx.check("reset", b"total_commands_processed:2\r" in info, f"{info}")
+
+        # Errors that no command gives, and one that the client doesn't get.
+        run("CONFIG RESETSTAT")
+        for c, srv, other in zip(conns, servers, others):
+            for bad in (b"*1\r\nabc\r\n", b'SET a "b\r\n'):
+                with ctx.conn(srv) as broken:
+                    broken.send(bad)
+                    broken.read_reply_raw()
+            number = other.command("CLIENT", "ID")[0][1:].strip().decode()
+            other.send(resp("CLIENT", "REPLY", "OFF") + resp("BLPOP", "none", "0"))
+            wait_until(lambda: b"blocked_clients:1" in c.command("INFO", "clients")[1][1])
+            c.command("CLIENT", "UNBLOCK", number, "ERROR")
+            other.send(resp("CLIENT", "REPLY", "ON"))
+            ctx.check("refused", other.read_reply_raw()[0] == b"+OK\r\n", "the client got what CLIENT REPLY OFF hides")
+        both("refused", "INFO", "errorstats")
+
+        both("percentiles", "CONFIG", "SET", "latency-tracking-info-percentiles", "33.333333333333333 1e-300 50.10 0.0000004 99.9999999")
+        both("percentiles", "CONFIG", "GET", "latency-tracking-info-percentiles")
+        both("percentiles", "INFO", "latencystats", sort=True)
+        for bad in ("maxmemory 1 maxmemory 2", "maxmemory bad maxmemory 1", "maxmemory 1 nosuch 2 maxmemory 2"):
+            both("refused", "CONFIG", "SET", *bad.split(" "))
+
+        # A large command behind a small one of the same kind has its own time.
+        many = " ".join(f"m{i}" for i in range(200_000))
+        run("CONFIG SET latency-monitor-threshold 1 slowlog-log-slower-than 1000", "SLOWLOG RESET")
+        for c in conns:
+            c.send(resp("BLPOP", "none", "0.1") + resp("SADD", "big", "a") + resp("SADD", "big", *many.split(" ")))
+            for _ in range(3):
+                c.read_reply_raw()
+            log = [e[6] for e in plain(c.command("SLOWLOG", "GET")[1]) if e[3][0] == "SADD"]
+            events = [e[0] for e in plain(c.command("LATENCY", "LATEST")[1])]
+            ctx.check("large", log == ["200002"] and "fast-command" in events, f"{log} {events}")
+
+        # What the doctor says depends on the events, and no threshold is too high for it.
+        for c in conns:
+            c.command("LATENCY", "RESET", "command", "module-acquire-GIL")
+        for limits in ("40 slowlog-log-slower-than -1", "40 slowlog-log-slower-than 100000", "9223372036854775807 slowlog-log-slower-than 1000"):
+            run("CONFIG SET latency-monitor-threshold " + limits)
+            ours, theirs = (c.command("LATENCY", "DOCTOR")[1][1].partition(b"advices")[2] for c in conns)
+            ctx.check("doctor", ours == theirs and len(ours) > 100, f"{limits}: pulse {ours} redis {theirs}")
     finally:
         for c in conns + others:
             c.close()

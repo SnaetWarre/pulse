@@ -221,6 +221,8 @@ pub struct Session {
     /// How many commands EXEC is running.
     pub exec_len: u64 = 0
     pub block_args: Vec<Vec<u8>> = []
+    /// Which of them were `$$` when the client sent them.
+    pub dollars: Vec<u64> = []
     /// HIMPORT fieldsets prepared on this connection.
     pub fieldsets: Vec<Fieldset> = []
     /// Flags.
@@ -1008,6 +1010,7 @@ pub fn Ctx.unblock(mut ctx: Ctx, mut ses: Session) {
     ses.silent_wait = false
     ses.block_deadline_ms = 0
     ses.block_args.clear()
+    ses.dollars.clear()
     if ctx.clients[ses.slot].id != ses.id { return }
     ctx.clients[ses.slot].blocked = false
     ctx.clients[ses.slot].postponed = false

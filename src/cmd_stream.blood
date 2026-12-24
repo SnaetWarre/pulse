@@ -1590,6 +1590,7 @@ fn cmd_xread(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
             let b = std.bytes.Bytes.with_capacity(42u64)
             last.write(mut b)
             args[ids + j] = b.into_vec()
+            ses.dollars.push(ids + j)
         }
         ses.block_args = args
     }

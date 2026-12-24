@@ -10,7 +10,7 @@ namespace pulse.stats
 const NONE: u64 = 0xffff_ffff
 
 /// The most that a small command reads or writes.
-const SMALL: u64 = 4096
+pub const SMALL: u64 = 4096
 
 /// Redis stops counting kinds of errors here.
 const MAX_ERRORS: u64 = 128
@@ -79,6 +79,8 @@ pub struct Run {
     pub ran: u64 = 0
     /// When they began, or the last command before them ended.
     pub since: u64
+    /// How many commands ran in this turn of the client, since a CONFIG RESETSTAT if there was one.
+    pub total: u64 = 0
 }
 
 pub struct Stats {
@@ -92,6 +94,8 @@ pub struct Stats {
     // The configuration.
     pub tracking: bool = true
     pub percentiles: Vec<str> = ["50", "99", "99.9"]
+    /// CONFIG RESETSTAT ran, and the turn of its client is not over.
+    pub fresh: bool = false
     slow_us: i64 = 10_000
     slow_len: u64 = 128
     slow_argc: u64 = 32
@@ -248,6 +252,7 @@ pub fn reset(mut ctx: pulse.ctx.Ctx) {
     ctx.stats.errors = []
     ctx.stats.error_replies = 0
     ctx.stats.logged = Logged {}
+    ctx.stats.fresh = true
 }
 
 /// Takes over the configuration.
@@ -265,23 +270,27 @@ pub fn configure(mut ctx: pulse.ctx.Ctx) {
 // ---------------------------------------------------------------------------
 // SLOWLOG
 
-/// From where to where the arguments of a command are secret. The first is not less than the second
-/// when none are.
-priv fn secrets(id: u64, p: pulse.resp.Parser, buf: [u8]) -> (u64, u64) {
+/// Which arguments of a command are secret, as pairs of from where to where.
+priv fn secrets(id: u64, p: pulse.resp.Parser, buf: [u8]) -> Vec<(u64, u64)> {
     let argc = p.argc()
-    match id {
-        pulse.table.C_AUTH => (1, argc),
-        pulse.table.C_ACL_SETUSER => (2, argc),
-        pulse.table.C_HELLO | pulse.table.C_MIGRATE => {
-            for i in 2..argc {
-                let a = p.arg(buf, i)
-                if pulse.cmd.name_is(a, "AUTH2") { return (i + 1, pulse.cmd.least(i + 3, argc)) }
-                if pulse.cmd.name_is(a, "AUTH") { return (i + 1, pulse.cmd.least(if id == pulse.table.C_HELLO { i + 3 } else { i + 2 }, argc)) }
-            }
-            (argc, argc)
-        },
-        _ => (argc, argc),
+    if id == pulse.table.C_AUTH { return [(1, argc)] }
+    if id == pulse.table.C_ACL_SETUSER { return [(2, argc)] }
+    let r: Vec<(u64, u64)> = []
+    let hello = id == pulse.table.C_HELLO
+    if !hello && id != pulse.table.C_MIGRATE { return r }
+    let i: u64 = if hello { 2 } else { 6 }
+    while i < argc {
+        let a = p.arg(buf, i)
+        i += 1
+        // Behind KEYS come only keys.
+        if !hello && pulse.cmd.name_is(a, "KEYS") { break }
+        if hello && pulse.cmd.name_is(a, "SETNAME") { i += 1; continue }
+        let n: u64 = if hello && pulse.cmd.name_is(a, "AUTH") || !hello && pulse.cmd.name_is(a, "AUTH2") { 2 }
+            else if !hello && pulse.cmd.name_is(a, "AUTH") { 1 } else { 0 }
+        if n > 0 { r.push((i, i + n)) }
+        i += n
     }
+    r
 }
 
 priv fn is_secret(id: u64, p: pulse.resp.Parser, buf: [u8], i: u64) -> bool {
@@ -296,11 +305,16 @@ priv fn log_slow(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.P
     if ctx.stats.slow_len == 0 { return }
     let argc = p.argc()
     let shown = if argc > ctx.stats.slow_argc { ctx.stats.slow_argc - 1 } else { argc }
-    let (from, to) = secrets(id, p, buf)
+    let hidden = secrets(id, p, buf)
+    let at: u64 = 0
     let args: Vec<Vec<u8>> = Vec.with_capacity(shown + 1)
     for i in 0..shown {
         let a = p.arg(buf, i)
-        if i >= from && i < to || is_secret(id, p, buf, i) { args.push(b"(redacted)".to_vec()); continue }
+        let secret = is_secret(id, p, buf, i)
+        for (from, to) in hidden { if i >= from && i < to { secret = true } }
+        if secret { args.push(b"(redacted)".to_vec()); continue }
+        // While an XREAD waits, the last id of the stream stands where the client wrote `$$`.
+        if at < ses.dollars.len() && ses.dollars[at] == i { args.push(b"$".to_vec()); at += 1; continue }
         if a.len() <= ctx.stats.slow_text { args.push(a.to_vec()); continue }
         let b = std.bytes.Bytes.with_capacity(ctx.stats.slow_text + 32)
         b.push_bytes(a[0..ctx.stats.slow_text])

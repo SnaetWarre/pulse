@@ -244,14 +244,16 @@ fn doctor(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) 
         b.push_str(" sec). Worst all time event ${e.max}ms.\n")
     }
     b.push_str("\nI have a few advices for you:\n\n")
-    let us = ctx.stats.latency_ms * 1000
+    // Redis lets this wrap around too.
+    let us = ctx.stats.latency_ms.wrapping_mul(1000)
     let slow_us = ctx.config_i64(b"slowlog-log-slower-than")
-    if slow_us < 0 {
+    if !commands {
+    } else if slow_us < 0 {
         b.push_str("- There are latency issues with potentially slow commands you are using. Try to enable the Slow Log Redis feature using the command 'CONFIG SET slowlog-log-slower-than $us'. If the Slow log is disabled Redis is not able to log slow commands execution for you.\n")
     } else if slow_us.to_u64() > us {
         b.push_str("- Your current Slow Log configuration only logs events that are slower than your configured latency monitor threshold. Please use 'CONFIG SET slowlog-log-slower-than $us'.\n")
     }
-    b.push_str("- Check your Slow Log to understand what are the commands you are running which are too slow to execute. Please check https://redis.io/commands/slowlog for more information.\n")
+    if commands { b.push_str("- Check your Slow Log to understand what are the commands you are running which are too slow to execute. Please check https://redis.io/commands/slowlog for more information.\n") }
     if quick {
         b.push_str("- The system is slow to execute Redis code paths not containing system calls. This usually means the system does not provide Redis CPU time to run for long periods. You should try to:\n  1) Lower the system load.\n  2) Use a computer / VM just for Redis if you are running other software in the same system.\n  3) Check if you have a \"noisy neighbour\" problem.\n  4) Check with 'redis-cli --intrinsic-latency 100' what is the intrinsic latency in your system.\n  5) Check if the problem is allocator-related by recompiling Redis with MALLOC=libc, if you are using Jemalloc. However this may create fragmentation problems.\n")
     }
@@ -379,7 +381,8 @@ pub fn percentiles(text: [u8]) -> Result<Vec<str>, str> {
         let to = std.bytes.find_byte(text, from, text.len(), ' ')
         let .Some(x) = pulse.num.parse_double(text[from..to]) else { return .Err("Invalid latency-tracking-info-percentiles parameters") }
         if !(x >= 0.0 && x <= 100.0) { return .Err("latency-tracking-info-percentiles parameters should sit between [0.0,100.0]") }
-        r.push(pulse.num.format_double(x))
+        // With six decimals.
+        r.push(pulse.num.format_double((x * 1_000_000.0).round_ties_even() / 1_000_000.0))
         from = to + 1
     }
     .Ok(r)

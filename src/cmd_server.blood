@@ -936,11 +936,11 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         if argc < 4u64 || (argc - 2u64) % 2u64 != 0u64 {
             return pulse.cmd.reply_syntax(mut out)
         }
+        let seen: Vec<str> = []
         let i: u64 = 2
         while i < argc {
             let pname = p.arg(buf, i)
-            let pval = p.arg(buf, i + 1u64)
-            if config_canonical(ctx, pname) is .None {
+            let .Some(canonical) = config_canonical(ctx, pname) else {
                 let b = std.bytes.Bytes.new()
                 b.push_str("ERR Unknown option or number of arguments for CONFIG SET - '")
                 pulse.cmd.push_cstr(mut b, pname)
@@ -952,6 +952,17 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
             if pulse.cmd.name_is(pname, "dir") || pulse.cmd.name_is(pname, "dbfilename") {
                 return config_failed(mut out, pname, "can't set protected config")
             }
+            // No more than there are parameters, because an unknown name ends this.
+            for name in seen {
+                if name == canonical { return config_failed(mut out, pname, "duplicate parameter") }
+            }
+            seen.push(canonical)
+            i += 2
+        }
+        i = 2
+        while i < argc {
+            let pname = p.arg(buf, i)
+            let pval = p.arg(buf, i + 1)
             if pval.len() > 0 && pulse.ctx.bytes_to_str(pval).len == 0 {
                 return config_failed(mut out, pname, "Pulse accepts only UTF-8 text here")
             }

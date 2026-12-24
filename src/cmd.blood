@@ -504,7 +504,8 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
         let span = pulse.table.SPAN[id].to_u64()
         if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 {
             ses.last_cmd = id
-            if id != run.id { pulse.stats.turn(mut ctx, mut run, id, p.pos - p.start) }
+            // A large command doesn't hide behind small ones of the same kind.
+            if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
             let from = out.len()
             let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
             pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
@@ -514,6 +515,7 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
     pulse.stats.end(mut ctx, mut run)
     let act = run_checked(mut ctx, mut ses, p, buf, now, mut out, top)
     run.since = std.perf.now_ns()
+    if ctx.stats.fresh { ctx.stats.fresh = false; run.total = 0 }
     plain = is_plain(ctx, ses)
     act
 }
