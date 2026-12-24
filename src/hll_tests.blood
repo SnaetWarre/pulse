@@ -1,0 +1,67 @@
+namespace pulse.hll
+
+priv fn changed1(mut h: Vec<u8>, e: [u8]) -> bool {
+    if add(mut h, e) is .Some(c) { c } else { false }
+}
+
+test "hll empty and single add bytes" {
+    let h = create()
+    assert h.len() == 18u64
+    assert h[0] == 72u8 && h[4] == 1u8 && h[15] == 0x80u8
+    assert h[16] == 0x7fu8 && h[17] == 0xffu8
+    assert changed1(mut h, b"a")
+    assert h.len() == 21u64
+    // exact reference bytes for PFADD key a
+    assert h[16] == 0x71u8 && h[17] == 0xa6u8 && h[18] == 0x84u8
+    assert !changed1(mut h, b"a")
+    assert count(h) is .Some(1u64)
+    assert count_cached(mut h) is .Some(1u64)
+    assert h[8] == 1u8 && h[15] == 0u8
+    assert changed1(mut h, b"b")
+    assert h[15] == 0x80u8 && h[8] == 1u8
+    assert count(h) is .Some(2u64)
+}
+
+test "hll spills to dense and merges" {
+    let h = create()
+    let i: u64 = 0u64
+    while i < 3000u64 {
+        let s = "elem-$i"
+        let _ = changed1(mut h, std.bytes.of_str(s))
+        i += 1u64
+    }
+    assert h.len() == 12304u64
+    assert h[4] == 0u8
+    let c = count(h) ?? 0u64
+    assert c > 2900u64 && c < 3200u64
+
+    let a = create()
+    let b = create()
+    assert changed1(mut a, b"x")
+    assert changed1(mut b, b"y")
+    if merge_into(mut a, b) is .Some(tr) {
+        assert tr
+    } else {
+        assert false
+    }
+    assert count(a) is .Some(2u64)
+    assert a[15] == 0x80u8
+}
+
+test "hll rejects malformed input" {
+    assert !is_valid(b"hello")
+    assert !is_valid(b"HYLL\x01")
+    assert count(b"HYLL\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") is .None
+}
+
+test "hll malformed bodies do not trap" {
+    let d: Vec<u8> = Vec.with_capacity(20u64)
+    d.push_bytes(b"HYLL\x01")
+    let z: u64 = 0u64
+    while z < 11u64 { d.push_byte(0u8); z += 1u64 }
+    d.push_byte(0x7fu8) // truncated XZERO
+    assert count(d) is .Some(_)
+    let _ = add(mut d, b"x")
+    // sparse value that would exceed 32 forces dense when encoded
+    assert is_valid(d)
+}
