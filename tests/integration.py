@@ -3105,6 +3105,221 @@ def check_tools(pulse_path):
         PULSE_BIN = p
 
 
+
+@test(
+    "set_smove_expired_destination",
+    checks=("moves", "fillers", "alive"),
+    timeout=30,
+)
+def set_smove_expired_destination(ctx):
+    srv = ctx.start_target()
+    moves_ok = True
+    fillers_ok = True
+    with ctx.conn(srv) as c:
+        for order in (0, 1):
+            for fillers in (0, 1, 2):
+                expect_raw(c, ("FLUSHDB",), b"+OK\r\n")
+                if order == 0:
+                    expect_raw(c, ("SADDEX", "dst", "PX", "40", "MEMBERS", "1", "e"), b":1\r\n")
+                    for j in range(fillers):
+                        expect_raw(c, ("SET", f"f{j}", "v"), b"+OK\r\n")
+                    expect_raw(c, ("SADD", "src", "only"), b":1\r\n")
+                else:
+                    expect_raw(c, ("SADD", "src", "only"), b":1\r\n")
+                    for j in range(fillers):
+                        expect_raw(c, ("SET", f"f{j}", "v"), b"+OK\r\n")
+                    expect_raw(c, ("SADDEX", "dst", "PX", "40", "MEMBERS", "1", "e"), b":1\r\n")
+                time.sleep(0.08)
+                raw, _ = c.command("SMOVE", "src", "dst", "only")
+                if raw != b":1\r\n":
+                    moves_ok = False
+                _, sm = c.command("SMEMBERS", "dst")
+                if sm != (b"*", [(b"$", b"only")]):
+                    fillers_ok = False
+                if expect_raw(c, ("EXISTS", "src"), b":0\r\n") != b":0\r\n":
+                    fillers_ok = False
+                for j in range(fillers):
+                    raw, _ = c.command("GET", f"f{j}")
+                    if raw != reply_bulk(b"v"):
+                        fillers_ok = False
+                dbsize = parse_int_reply(expect_raw(c, ("DBSIZE",), reply_int(fillers + 1)))
+                if dbsize != fillers + 1:
+                    fillers_ok = False
+    ctx.check("moves", moves_ok, "SMOVE into an expired destination did not move")
+    ctx.check("fillers", fillers_ok, "keys around the expired destination changed")
+    ctx.check("alive", srv.proc.poll() is None and ping_ok(srv.host, srv.port), "server died")
+
+
+@test(
+    "set_member_expiry_aof_replay",
+    checks=("read_purge", "readd", "diffstore", "unionstore", "multi_db"),
+    pulse_only=True,
+    timeout=40,
+)
+def set_member_expiry_aof_replay(ctx):
+    path = os.path.join(ctx.tmpdir, "set-members.aof")
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        c.command("SADDEX", "k", "PX", "60", "MEMBERS", "1", "m")
+        c.command("SADD", "k", "stay")
+        c.command("SADDEX", "r", "PX", "60", "MEMBERS", "1", "e")
+        c.command("SADD", "da", "x", "y")
+        c.command("SADD", "db", "z")
+        c.command("SADDEX", "db", "PX", "60", "MEMBERS", "1", "x")
+        c.command("SADDEX", "ua", "PX", "60", "MEMBERS", "1", "q")
+        c.command("SADD", "ua", "w")
+        c.command("SADD", "ub", "q")
+        c.command("SELECT", "1")
+        c.command("SADDEX", "m1", "PX", "60", "MEMBERS", "1", "old")
+        c.command("SADD", "m1", "stay")
+        c.command("SELECT", "0")
+        time.sleep(0.14)
+        c.command("SISMEMBER", "k", "m")
+        c.command("SADD", "k", "m")
+        c.command("SISMEMBER", "r", "e")
+        c.command("SDIFFSTORE", "dd", "da", "db")
+        c.command("SUNIONSTORE", "ud", "ua", "ub")
+        c.command("SELECT", "1")
+        c.command("MULTI")
+        c.command("SISMEMBER", "m1", "old")
+        c.command("SADD", "m1", "new")
+        c.command("EXEC")
+        time.sleep(0.05)
+    srv.signal_and_wait(signal.SIGINT, 3.0)
+    srv2 = ctx.start_pulse(aof=path)
+    with ctx.conn(srv2) as c:
+        def smembers(key):
+            raw, parsed = c.command("SMEMBERS", key)
+            if parsed[0] != b"*" or parsed[1] is None:
+                raise AssertionError(f"SMEMBERS {key} reply {raw!r}")
+            return sorted(x[1] for x in parsed[1])
+
+        ctx.check("read_purge", smembers("r") == [], f"r={smembers('r')!r}")
+        ctx.check("readd", smembers("k") == [b"m", b"stay"], f"k={smembers('k')!r}")
+        ctx.check("diffstore", smembers("dd") == [b"x", b"y"], f"dd={smembers('dd')!r}")
+        raw, _ = c.command("STTL", "ud", "MEMBERS", "1", "q")
+        ctx.check("unionstore", smembers("ud") == [b"q", b"w"] and raw == b"*1\r\n:-1\r\n", f"ud={smembers('ud')!r} sttl={raw!r}")
+        expect_raw(c, ("SELECT", "1"), b"+OK\r\n")
+        ctx.check("multi_db", smembers("m1") == [b"new", b"stay"], f"m1={smembers('m1')!r}")
+
+
+@test(
+    "set_union_many_keys",
+    checks=("union", "card", "store", "expiry", "many keys"),
+    timeout=30,
+)
+def set_union_many_keys(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        expected = set()
+        for i in range(8):
+            members = [f"m{(i + j) % 20}" for j in range(5)]
+            expect_raw(c, ("SADD", f"u{i}", *members), b":5\r\n")
+            if i not in (3, 7):
+                expected.update(m.encode() for m in members)
+        c.command("DEL", "u3", "u7")
+        expect_raw(c, ("SADDEX", "e0", "EX", "100", "MEMBERS", "1", "m"), b":1\r\n")
+        expect_raw(c, ("SADDEX", "e1", "EX", "200", "MEMBERS", "1", "m"), b":1\r\n")
+        expected.add(b"m")
+        keys = [f"u{i}" for i in range(10)] + ["e0", "e1"]
+        _, got = c.command("SUNION", *keys)
+        got_set = set(x[1] for x in got[1])
+        ctx.check("union", got[0] == b"*" and got_set == expected, f"got={sorted(got_set)!r} want={sorted(expected)!r}")
+        raw, _ = c.command("SUNIONCARD", str(len(keys)), *keys)
+        raw3, _ = c.command("SUNIONCARD", str(len(keys)), *keys, "LIMIT", "3")
+        ctx.check("card", raw == reply_int(len(expected)) and raw3 == b":3\r\n", f"card={raw!r} limit3={raw3!r}")
+        raw, _ = c.command("SUNIONSTORE", "out", *keys)
+        _, sm = c.command("SMEMBERS", "out")
+        sttl, _ = c.command("STTL", "out", "MEMBERS", "1", "m")
+        ctx.check("store", raw == reply_int(len(expected)) and set(x[1] for x in sm[1]) == expected, f"store={raw!r} sm={sm!r}")
+        m = re.fullmatch(rb"\*1\r\n:(\d+)\r\n", sttl)
+        ctx.check("expiry", m is not None and 199 <= int(m.group(1)) <= 200, f"sttl={sttl!r}")
+        # One member with an expiry doesn't make the work members times keys.
+        for i in range(1000):
+            c.command("SADD", f"w{i}", *(f"w{i}:{j}" for j in range(100)))
+        c.command("SADDEX", "w0", "EX", "100", "MEMBERS", "1", "timed")
+        began = time.monotonic()
+        raw, _ = c.command("SUNIONSTORE", "out", *(f"w{i}" for i in range(1000)))
+        took = time.monotonic() - began
+        ctx.check("many keys", raw == b":100001\r\n" and took < 1.5, f"got={raw!r} took={took:.2f}")
+
+
+@test(
+    "sort_repeated_long_weight",
+    checks=("reply", "memory"),
+    timeout=30,
+)
+def sort_repeated_long_weight(ctx):
+    srv = ctx.start_pulse()
+
+    def peak_kb():
+        with open(f"/proc/{srv.proc.pid}/status", "r", encoding="ascii") as f:
+            return next(int(line.split()[1]) for line in f if line.startswith("VmHWM"))
+
+    with ctx.conn(srv) as c:
+        c.command("SET", "w_1", "x" * 1_000_000)
+        c.command("SET", "w_2", "x" * 999_999 + "a")
+        c.command("RPUSH", "l", *["1", "2"] * 200)
+        before = peak_kb()
+        _, got = c.command("SORT", "l", "BY", "w_*", "ALPHA")
+        ctx.check("reply", [x[1] for x in got[1]] == [b"2"] * 200 + [b"1"] * 200, f"got={got!r}"[:300])
+        grown = peak_kb() - before
+        ctx.check("memory", grown < 60_000, f"the peak grew by {grown} kB")
+
+
+@test(
+    "set_expiry_cost_growth",
+    checks=("sismember", "sadd", "scard"),
+    pulse_only=True,
+    timeout=60,
+)
+def set_expiry_cost_growth(ctx):
+    srv = ctx.start_pulse()
+    pid = srv.proc.pid
+
+    def cpu_ns():
+        with open(f"/proc/{pid}/schedstat", "r", encoding="ascii") as f:
+            return int(f.read().split()[0])
+
+    def batch_cost(c, args):
+        payload = resp(*args) * 1000
+        best = None
+        for _ in range(3):
+            before = cpu_ns()
+            c.send(payload)
+            for _ in range(1000):
+                c.read_reply_raw()
+            delta = cpu_ns() - before
+            if best is None or delta < best:
+                best = delta
+        if best < 1:
+            best = 1
+        return best
+
+    def measure(size):
+        key = f"e{size}"
+        with ctx.conn(srv) as c:
+            for start in range(0, size, 1000):
+                args = ["SADD", key] + [f"{key}:{j}" for j in range(start, start + 1000)]
+                c.command(*args)
+            args = ["SADDEX", key, "EX", "10000", "MEMBERS", "1000"]
+            args += [f"{key}:{j}" for j in range(1000)]
+            c.command(*args)
+            # Warm up this connection and the key.
+            c.command("SISMEMBER", key, f"{key}:5")
+            return {
+                "sismember": batch_cost(c, ["SISMEMBER", key, f"{key}:5"]),
+                "sadd": batch_cost(c, ["SADD", key, f"{key}:5"]),
+                "scard": batch_cost(c, ["SCARD", key]),
+            }
+
+    small = measure(10000)
+    large = measure(100000)
+    for op in ("sismember", "sadd", "scard"):
+        ratio = large[op] / small[op]
+        ctx.check(op, ratio < 3.0, f"{op} grew {ratio:.2f}x ({small[op]}ns -> {large[op]}ns)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Pulse integration tests")
     group = ap.add_mutually_exclusive_group(required=True)

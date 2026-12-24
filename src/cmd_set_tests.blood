@@ -1,0 +1,705 @@
+/// Tests for the set command family.
+namespace pulse.cmd_set
+
+priv fn fresh_db() -> pulse.db.Db {
+    pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+}
+
+priv fn rq(args: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec(mut db, p, req, now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+priv fn run_ctx(mut ctx: pulse.ctx.Ctx, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+priv fn expect_ctx(mut ctx: pulse.ctx.Ctx, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
+    let got = run_ctx(mut ctx, req, now)
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
+    let got = run(mut db, req, now)
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+priv fn starts(got: [u8], prefix: [u8]) -> bool {
+    if got.len() < prefix.len() { return false }
+    got[0..prefix.len()].eq(prefix)
+}
+
+priv fn contains(got: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > got.len() { return false }
+    let limit = got.len() - needle.len()
+    let i: u64 = 0
+    while i <= limit {
+        if got[i..i + needle.len()].eq(needle) { return true }
+        i += 1
+    }
+    false
+}
+
+test "sadd srem membership and integer order" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADD", "i", "10", "2", "-5", "0"]), 1000, b":4\r\n")
+    expect(mut db, rq(["OBJECT", "ENCODING", "i"]), 1000, b"$6\r\nintset\r\n")
+    expect(mut db, rq(["SMEMBERS", "i"]), 1000, b"*4\r\n$2\r\n-5\r\n$1\r\n0\r\n$1\r\n2\r\n$2\r\n10\r\n")
+    expect(mut db, rq(["SADD", "i", "2", "11"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SCARD", "i"]), 1000, b":5\r\n")
+    expect(mut db, rq(["SISMEMBER", "i", "11"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SISMEMBER", "i", "x"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SMISMEMBER", "i", "2", "x", "-5"]), 1000, b"*3\r\n:1\r\n:0\r\n:1\r\n")
+    expect(mut db, rq(["SREM", "i", "2", "missing", "2"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SMEMBERS", "i"]), 1000, b"*4\r\n$2\r\n-5\r\n$1\r\n0\r\n$2\r\n10\r\n$2\r\n11\r\n")
+    expect(mut db, rq(["SADD", "l", "c", "a", "b"]), 1000, b":3\r\n")
+    expect(mut db, rq(["OBJECT", "ENCODING", "l"]), 1000, b"$8\r\nlistpack\r\n")
+    expect(mut db, rq(["SMEMBERS", "l"]), 1000, b"*3\r\n$1\r\nc\r\n$1\r\na\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["SREM", "l", "c", "a", "b"]), 1000, b":3\r\n")
+    expect(mut db, rq(["EXISTS", "l"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SREM", "missing", "x"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SCARD", "missing"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SMEMBERS", "missing"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["SMISMEMBER", "missing", "a", "b"]), 1000, b"*2\r\n:0\r\n:0\r\n")
+    expect(mut db, b"*3\r\n$4\r\nSADD\r\n$3\r\nbin\r\n$4\r\na\x00b\xff\r\n", 1000, b":1\r\n")
+    expect(mut db, b"*3\r\n$9\r\nSISMEMBER\r\n$3\r\nbin\r\n$4\r\na\x00b\xff\r\n", 1000, b":1\r\n")
+}
+
+test "set encodings and config cache" {
+    let db = fresh_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    expect_ctx(mut ctx, rq(["SADD", "s", "a", "bb"]), 1000, b":2\r\n")
+    expect_ctx(mut ctx, rq(["OBJECT", "ENCODING", "s"]), 1000, b"$8\r\nlistpack\r\n")
+    expect_ctx(mut ctx, rq(["CONFIG", "SET", "set-max-listpack-value", "1"]), 1000, b"+OK\r\n")
+    expect_ctx(mut ctx, rq(["SADD", "s", "ccc"]), 1000, b":1\r\n")
+    expect_ctx(mut ctx, rq(["OBJECT", "ENCODING", "s"]), 1000, b"$9\r\nhashtable\r\n")
+    expect_ctx(mut ctx, rq(["CONFIG", "SET", "set-max-listpack-value", "64"]), 1000, b"+OK\r\n")
+    expect_ctx(mut ctx, rq(["SADD", "i", "1", "2"]), 1000, b":2\r\n")
+    expect_ctx(mut ctx, rq(["CONFIG", "SET", "set-max-intset-entries", "2"]), 1000, b"+OK\r\n")
+    expect_ctx(mut ctx, rq(["SADD", "i", "3"]), 1000, b":1\r\n")
+    expect_ctx(mut ctx, rq(["OBJECT", "ENCODING", "i"]), 1000, b"$9\r\nhashtable\r\n")
+    expect_ctx(mut ctx, rq(["CONFIG", "SET", "set-max-intset-entries", "512"]), 1000, b"+OK\r\n")
+    expect_ctx(mut ctx, rq(["SADD", "e", "a", "b"]), 1000, b":2\r\n")
+    expect_ctx(mut ctx, rq(["SADDEX", "e", "EX", "100", "MEMBERS", "1", "c"]), 1000, b":1\r\n")
+    expect_ctx(mut ctx, rq(["OBJECT", "ENCODING", "e"]), 1000, b"$10\r\nlistpackex\r\n")
+    expect_ctx(mut ctx, rq(["SPERSIST", "e", "MEMBERS", "1", "c"]), 1000, b"*1\r\n:1\r\n")
+    expect_ctx(mut ctx, rq(["OBJECT", "ENCODING", "e"]), 1000, b"$10\r\nlistpackex\r\n")
+    expect_ctx(mut ctx, rq(["CONFIG", "SET", "set-max-listpack-entries", "2"]), 1000, b"+OK\r\n")
+    expect_ctx(mut ctx, rq(["SADD", "e", "d"]), 1000, b":1\r\n")
+    expect_ctx(mut ctx, rq(["OBJECT", "ENCODING", "e"]), 1000, b"$9\r\nhashtable\r\n")
+    expect_ctx(mut ctx, rq(["CONFIG", "SET", "set-max-listpack-entries", "128"]), 1000, b"+OK\r\n")
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+test "spop and srandmember counts, randomness and journal" {
+    let db = fresh_db()
+    expect(mut db, rq(["SPOP", "missing"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["SPOP", "missing", "2"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["SRANDMEMBER", "missing"]), 1000, b"$-1\r\n")
+    expect(mut db, rq(["SRANDMEMBER", "missing", "-5"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["SADD", "s", "a", "b", "c"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SPOP", "s", "0"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["SPOP", "s", "-1"]), 1000, b"-ERR value is out of range, must be positive\r\n")
+    expect(mut db, rq(["SPOP", "s", "abc"]), 1000, b"-ERR value is out of range, must be positive\r\n")
+    expect(mut db, rq(["SPOP", "s", "1", "2"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SRANDMEMBER", "s", "-9223372036854775808"]), 1000, b"-ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807\r\n")
+    expect(mut db, rq(["SRANDMEMBER", "s", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    let neg = run(mut db, rq(["SRANDMEMBER", "s", "-5"]), 1000)
+    assert neg.len() == 39u64
+    assert std.bytes.eq(neg[0..4], b"*5\r\n")
+    let big = run(mut db, rq(["SRANDMEMBER", "s", "9223372036854775807"]), 1000)
+    assert std.bytes.eq(big[0..4], b"*3\r\n")
+    // SRANDMEMBER is random: repeated single picks in one persistent context see more than one member.
+    let rdb = fresh_db()
+    let rctx = pulse.cmd.lend(mut rdb, 1000)
+    let _ = run_ctx(mut rctx, rq(["SADD", "rs", "a", "b", "c"]), 1000)
+    let seen_a = false
+    let seen_b = false
+    let seen_c = false
+    let i: u64 = 0
+    while i < 80u64 {
+        let r = run_ctx(mut rctx, rq(["SRANDMEMBER", "rs"]), 1000)
+        if std.bytes.eq(r.view_of(), b"$1\r\na\r\n") { seen_a = true }
+        if std.bytes.eq(r.view_of(), b"$1\r\nb\r\n") { seen_b = true }
+        if std.bytes.eq(r.view_of(), b"$1\r\nc\r\n") { seen_c = true }
+        i += 1u64
+    }
+    pulse.cmd.give_back(mut rctx, mut rdb)
+    assert (seen_a || seen_b || seen_c)
+    assert (if seen_a { 1u64 } else { 0u64 } + (if seen_b { 1u64 } else { 0u64 }) + (if seen_c { 1u64 } else { 0u64 })) >= 2u64
+    // SPOP without count is random too.
+    let pdb = fresh_db()
+    let pctx = pulse.cmd.lend(mut pdb, 1000)
+    let pop_a = false
+    let pop_b = false
+    let pop_c = false
+    let pi: u64 = 0
+    while pi < 40u64 {
+        let _ = run_ctx(mut pctx, rq(["SADD", "rs", "a", "b", "c"]), 1000)
+        let r = run_ctx(mut pctx, rq(["SPOP", "rs"]), 1000)
+        if std.bytes.eq(r.view_of(), b"$1\r\na\r\n") { pop_a = true }
+        if std.bytes.eq(r.view_of(), b"$1\r\nb\r\n") { pop_b = true }
+        if std.bytes.eq(r.view_of(), b"$1\r\nc\r\n") { pop_c = true }
+        pi += 1u64
+    }
+    pulse.cmd.give_back(mut pctx, mut pdb)
+    assert (if pop_a { 1u64 } else { 0u64 } + (if pop_b { 1u64 } else { 0u64 }) + (if pop_c { 1u64 } else { 0u64 })) >= 2u64
+    // SPOP count takes distinct members and removes them.
+    let two = run(mut db, rq(["SPOP", "s", "2"]), 1000)
+    assert starts(two.view_of(), b"*2\r\n")
+    expect(mut db, rq(["SCARD", "s"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "p", "x", "y"]), 1000, b":2\r\n")
+    let both = run(mut db, rq(["SPOP", "p", "10"]), 1000)
+    assert starts(both.view_of(), b"*2\r\n")
+    expect(mut db, rq(["EXISTS", "p"]), 1000, b":0\r\n")
+    // Journal records SREM/DEL for SPOP.
+    let db2 = fresh_db()
+    db2.journaling = true
+    expect(mut db2, rq(["SADD", "j", "a", "b"]), 1000, b":2\r\n")
+    db2.journal.clear()
+    let popped = run(mut db2, rq(["SPOP", "j"]), 1000)
+    assert popped.len() == 7u64
+    assert contains(db2.journal.view_of(), b"$4\r\nSREM\r\n")
+    assert !contains(db2.journal.view_of(), b"SPOP")
+    let last = run(mut db2, rq(["SPOP", "j"]), 1000)
+    assert last.len() == 7u64
+    assert db2.journal.len() > 0u64
+    expect(mut db2, rq(["EXISTS", "j"]), 1000, b":0\r\n")
+}
+
+test "smove moves member and its expiry" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADD", "src", "a", "b"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SADD", "dst", "c"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "src", "EX", "100", "MEMBERS", "1", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SMOVE", "src", "dst", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SISMEMBER", "src", "a"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SISMEMBER", "dst", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "dst", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:100\r\n")
+    expect(mut db, rq(["SMOVE", "src", "dst", "missing"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SMOVE", "missing", "dst", "a"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SMOVE", "src", "src", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SMOVE", "dst", "dst", "missing"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SET", "str", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SMOVE", "src", "str", "b"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SMOVE", "src", "str", "missing"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SMOVE", "missing", "str", "a"]), 1000, b":0\r\n")
+    // A member from a set without expiry clears the destination TTL.
+    expect(mut db, rq(["SADD", "noexp", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SMOVE", "noexp", "dst", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "dst", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:-1\r\n")
+    // Moving the last member deletes the source.
+    expect(mut db, rq(["SMOVE", "noexp", "dst", "a"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "noexp"]), 1000, b":0\r\n")
+}
+
+test "sscan walks members matches and validates options" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADD", "s", "a", "b", "ab", "c"]), 1000, b":4\r\n")
+    // A small set comes whole, whatever COUNT says.
+    expect(mut db, rq(["SSCAN", "s", "0", "COUNT", "1"]), 1000, b"*2\r\n$1\r\n0\r\n*4\r\n$1\r\na\r\n$1\r\nb\r\n$2\r\nab\r\n$1\r\nc\r\n")
+    expect(mut db, rq(["SSCAN", "s", "0", "MATCH", "a*"]), 1000, b"*2\r\n$1\r\n0\r\n*2\r\n$1\r\na\r\n$2\r\nab\r\n")
+    expect(mut db, rq(["SSCAN", "s", "0", "NOVALUES"]), 1000, b"-ERR NOVALUES option can only be used in HSCAN\r\n")
+    expect(mut db, rq(["SSCAN", "missing", "0", "BOGUS"]), 1000, b"*2\r\n$1\r\n0\r\n*0\r\n")
+    expect(mut db, rq(["SSCAN", "missing", "0"]), 1000, b"*2\r\n$1\r\n0\r\n*0\r\n")
+    expect(mut db, rq(["SSCAN", "s", "abc"]), 1000, b"-ERR invalid cursor\r\n")
+    expect(mut db, rq(["SSCAN", "s", "0", "COUNT", "0"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SSCAN", "s", "0", "COUNT", "abc"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SSCAN", "s", "0", "BOGUS", "x"]), 1000, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["SSCAN", "s", "-9223372036854775809"]), 1000, b"*2\r\n$1\r\n0\r\n*4\r\n$1\r\na\r\n$1\r\nb\r\n$2\r\nab\r\n$1\r\nc\r\n")
+}
+
+test "set algebra, stores and destination overwrite" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADD", "s1", "1", "2", "3"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SADD", "s2", "2", "3", "4"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SINTER", "s1", "s2"]), 1000, b"*2\r\n$1\r\n2\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["SINTER", "s1", "missing"]), 1000, b"*0\r\n")
+    expect(mut db, rq(["SDIFF", "s1", "s2"]), 1000, b"*1\r\n$1\r\n1\r\n")
+    expect(mut db, rq(["SUNION", "s1", "s2"]), 1000, b"*4\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n$1\r\n4\r\n")
+    expect(mut db, rq(["SDIFF", "s1", "s1"]), 1000, b"*0\r\n")
+    // Many small later sets use the mask path for difference.
+    expect(mut db, rq(["SADD", "m1", "1", "2", "3", "4", "5"]), 1000, b":5\r\n")
+    expect(mut db, rq(["SADD", "m2", "1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "m3", "2"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SDIFF", "m1", "m2", "m3"]), 1000, b"*3\r\n$1\r\n3\r\n$1\r\n4\r\n$1\r\n5\r\n")
+    expect(mut db, rq(["SDIFFCARD", "3", "m1", "m2", "m3"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SDIFFSTORE", "md", "m1", "m2", "m3"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SMEMBERS", "md"]), 1000, b"*3\r\n$1\r\n3\r\n$1\r\n4\r\n$1\r\n5\r\n")
+    expect(mut db, rq(["SINTERSTORE", "d", "s1", "s2"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SMEMBERS", "d"]), 1000, b"*2\r\n$1\r\n2\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["SUNIONSTORE", "d", "s1", "s2"]), 1000, b":4\r\n")
+    expect(mut db, rq(["SMEMBERS", "d"]), 1000, b"*4\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n$1\r\n4\r\n")
+    expect(mut db, rq(["SDIFFSTORE", "d", "s1", "s1"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "d"]), 1000, b":0\r\n")
+    // Destination may be a source; duplicate source keys collapse.
+    expect(mut db, rq(["SINTERSTORE", "s1", "s1", "s1"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SINTER", "s1", "s1", "s1"]), 1000, b"*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["SDIFFSTORE", "s1", "s1", "s1"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "s1"]), 1000, b":0\r\n")
+    // Cardinality variants with limits.
+    expect(mut db, rq(["SADD", "a", "1", "2", "3"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SADD", "b", "2", "3", "4"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SINTERCARD", "2", "a", "b"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SINTERCARD", "2", "a", "b", "LIMIT", "1"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SDIFFCARD", "2", "a", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SUNIONCARD", "2", "a", "b"]), 1000, b":4\r\n")
+    expect(mut db, rq(["SUNIONCARD", "2", "a", "b", "APPROX", "LIMIT", "2"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SINTERCARD", "0", "a"]), 1000, b"-ERR numkeys should be greater than 0\r\n")
+    expect(mut db, rq(["SINTERCARD", "3", "a", "b"]), 1000, b"-ERR Number of keys can't be greater than number of args\r\n")
+    expect(mut db, rq(["SINTERCARD", "2", "a", "b", "LIMIT", "-1"]), 1000, b"-ERR LIMIT can't be negative\r\n")
+    expect(mut db, rq(["SDIFFCARD", "2", "a", "b", "APPROX"]), 1000, b"-ERR syntax error\r\n")
+    // Wrong type anywhere in the input list is an error, before writes.
+    expect(mut db, rq(["SET", "str", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SINTER", "a", "str"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SDIFFSTORE", "out", "a", "str"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["EXISTS", "out"]), 1000, b":0\r\n")
+}
+
+test "member expiry ttl persist and conditions" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADD", "s", "a", "b", "c"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SADDEX", "s", "EX", "10", "MEMBERS", "1", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "s", "MEMBERS", "2", "a", "b"]), 1000, b"*2\r\n:10\r\n:-1\r\n")
+    expect(mut db, rq(["SPTTL", "s", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:10000\r\n")
+    expect(mut db, rq(["SEXPIRETIME", "s", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:11\r\n")
+    expect(mut db, rq(["SPEXPIRETIME", "s", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:11000\r\n")
+    expect(mut db, rq(["STTL", "s", "MEMBERS", "2", "missing", "a"]), 1000, b"*2\r\n:-2\r\n:10\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "20", "NX", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "20", "XX", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["STTL", "s", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:20\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "5", "NX", "MEMBERS", "1", "b"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "30", "GT", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "10", "GT", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "2", "LT", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["STTL", "s", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:2\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "100", "GT", "MEMBERS", "1", "c"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "100", "LT", "MEMBERS", "1", "c"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "0", "MEMBERS", "1", "b"]), 1000, b"*1\r\n:2\r\n")
+    expect(mut db, rq(["STTL", "s", "MEMBERS", "1", "b"]), 1000, b"*1\r\n:-2\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "0", "NX", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:0\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "0", "LT", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:2\r\n")
+    expect(mut db, rq(["SCARD", "s"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "0", "LT", "MEMBERS", "1", "c"]), 1000, b"*1\r\n:2\r\n")
+    expect(mut db, rq(["EXISTS", "s"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SEXPIRE", "missing", "10", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:-2\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "10", "NX", "XX", "MEMBERS", "1", "a"]), 1000, b"-ERR Multiple condition flags specified\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "10", "NX", "NX", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:-2\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "10", "BOGUS", "MEMBERS", "1", "a"]), 1000, b"-ERR unknown argument: BOGUS\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "-1", "MEMBERS", "1", "a"]), 1000, b"-ERR invalid expire time, must be >= 0\r\n")
+    expect(mut db, rq(["SEXPIRE", "s", "10", "MEMBERS", "2", "a"]), 1000, b"-ERR wrong number of arguments\r\n")
+    // Absolute expiry variants.
+    expect(mut db, rq(["SADD", "abs", "a", "b"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SEXPIREAT", "abs", "2000", "MEMBERS", "2", "a", "b"]), 1000, b"*2\r\n:1\r\n:1\r\n")
+    expect(mut db, rq(["SPEXPIRETIME", "abs", "MEMBERS", "2", "a", "b"]), 1000, b"*2\r\n:2000000\r\n:2000000\r\n")
+    expect(mut db, rq(["SPEXPIREAT", "abs", "3000", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["SPEXPIRETIME", "abs", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:3000\r\n")
+    expect(mut db, rq(["SPEXPIRE", "abs", "500", "MEMBERS", "1", "b"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["SPTTL", "abs", "MEMBERS", "1", "b"]), 1000, b"*1\r\n:500\r\n")
+    // TTLs use seconds ceilings; absolute expiretime is floored.
+    expect(mut db, rq(["SADDEX", "t", "PX", "1500", "MEMBERS", "1", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "t", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:2\r\n")
+    expect(mut db, rq(["SPTTL", "t", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:1500\r\n")
+    expect(mut db, rq(["SPERSIST", "t", "MEMBERS", "2", "x", "x"]), 1000, b"*2\r\n:1\r\n:-1\r\n")
+    expect(mut db, rq(["STTL", "t", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:-1\r\n")
+    expect(mut db, rq(["SPERSIST", "missing", "MEMBERS", "2", "a", "b"]), 1000, b"*2\r\n:-2\r\n:-2\r\n")
+    // Lazy expiry removes members and drops the key when the last goes.
+    expect(mut db, rq(["SADDEX", "lazy", "PX", "100", "MEMBERS", "1", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "lazy", "MEMBERS", "1", "y"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SMEMBERS", "lazy"]), 1200, b"*1\r\n$1\r\ny\r\n")
+    expect(mut db, rq(["SCARD", "lazy"]), 1200, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "only", "PX", "100", "MEMBERS", "1", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SISMEMBER", "only", "x"]), 1200, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "only"]), 1200, b":0\r\n")
+    expect(mut db, rq(["SADDEX", "past", "EX", "0", "MEMBERS", "1", "x"]), 1000, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "past"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SADD", "past2", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "past2", "EX", "0", "MEMBERS", "1", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["EXISTS", "past2"]), 1000, b":0\r\n")
+}
+
+test "saddex options, conditions and deterministic journal" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADD", "m", "a"]), 1000, b":1\r\n")
+    // MNX/MXX gate the whole command.
+    expect(mut db, rq(["SADDEX", "m", "MNX", "EX", "100", "MEMBERS", "2", "a", "b"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SMEMBERS", "m"]), 1000, b"*1\r\n$1\r\na\r\n")
+    expect(mut db, rq(["SADDEX", "m", "MNX", "EX", "100", "MEMBERS", "2", "b", "c"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "m", "MEMBERS", "3", "a", "b", "c"]), 1000, b"*3\r\n:-1\r\n:100\r\n:100\r\n")
+    expect(mut db, rq(["SADDEX", "m", "MXX", "EX", "200", "MEMBERS", "2", "a", "zz"]), 1000, b":0\r\n")
+    expect(mut db, rq(["STTL", "m", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:-1\r\n")
+    expect(mut db, rq(["SADDEX", "m", "MXX", "EX", "200", "MEMBERS", "2", "a", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "m", "MEMBERS", "3", "a", "b", "c"]), 1000, b"*3\r\n:200\r\n:200\r\n:100\r\n")
+    expect(mut db, rq(["SADDEX", "m", "KEEPTTL", "MEMBERS", "1", "d"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "m", "KEEPTTL", "MEMBERS", "1", "d"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SADDEX", "m", "MEMBERS", "1", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "m", "MEMBERS", "1", "b"]), 1000, b"*1\r\n:-1\r\n")
+    expect(mut db, rq(["SADDEX", "m", "MEMBERS", "1", "b"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SADDEX", "m", "EX", "0", "MEMBERS", "1", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SISMEMBER", "m", "a"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SADDEX", "m", "EX", "0", "MEMBERS", "1", "new"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SISMEMBER", "m", "new"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SADDEX", "m", "EX", "-1", "MEMBERS", "1", "x"]), 1000, b"-ERR invalid expire time, must be >= 0\r\n")
+    expect(mut db, rq(["SADDEX", "m", "EX", "abc", "MEMBERS", "1", "x"]), 1000, b"-ERR value is not an integer or out of range\r\n")
+    expect(mut db, rq(["SADDEX", "m", "MNX", "MXX", "MEMBERS", "1", "x"]), 1000, b"-ERR Only one of MXX or MNX arguments can be specified\r\n")
+    expect(mut db, rq(["SADDEX", "m", "EX", "10", "PX", "10", "MEMBERS", "1", "x"]), 1000, b"-ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified\r\n")
+    expect(mut db, rq(["SADDEX", "m", "MEMBERS", "2", "x"]), 1000, b"-ERR wrong number of arguments\r\n")
+    expect(mut db, rq(["SADDEX", "m", "MEMBERS", "0", "x"]), 1000, b"-ERR invalid number of members\r\n")
+    expect(mut db, rq(["SADDEX", "m", "BOGUS", "MEMBERS", "1", "x"]), 1000, b"-ERR unknown argument: BOGUS\r\n")
+    // Relative expiries hit the journal as absolute PXAT with no conditions.
+    let db2 = fresh_db()
+    db2.journaling = true
+    expect(mut db2, rq(["SADD", "j", "a"]), 5000, b":1\r\n")
+    db2.journal.clear()
+    expect(mut db2, rq(["SADDEX", "j", "EX", "10", "MEMBERS", "1", "a"]), 5000, b":1\r\n")
+    assert std.bytes.eq(db2.journal.view_of(), b"*7\r\n$6\r\nSADDEX\r\n$1\r\nj\r\n$4\r\nPXAT\r\n$5\r\n15000\r\n$7\r\nMEMBERS\r\n$1\r\n1\r\n$1\r\na\r\n")
+    db2.journal.clear()
+    expect(mut db2, rq(["SEXPIRE", "j", "20", "MEMBERS", "1", "a"]), 5000, b"*1\r\n:1\r\n")
+    assert std.bytes.eq(db2.journal.view_of(), b"*6\r\n$10\r\nSPEXPIREAT\r\n$1\r\nj\r\n$5\r\n25000\r\n$7\r\nMEMBERS\r\n$1\r\n1\r\n$1\r\na\r\n")
+}
+
+test "stores and moves preserve member expiry" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADD", "a", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "a", "EX", "100", "MEMBERS", "1", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "b", "x", "y"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SADDEX", "b", "EX", "200", "MEMBERS", "2", "x", "y"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SINTERSTORE", "i1", "a", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "i1", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:100\r\n")
+    expect(mut db, rq(["SINTERSTORE", "i2", "b", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "i2", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:100\r\n")
+    expect(mut db, rq(["SUNIONSTORE", "u", "a", "b"]), 1000, b":2\r\n")
+    expect(mut db, rq(["STTL", "u", "MEMBERS", "2", "x", "y"]), 1000, b"*2\r\n:200\r\n:200\r\n")
+    expect(mut db, rq(["OBJECT", "ENCODING", "u"]), 1000, b"$10\r\nlistpackex\r\n")
+    expect(mut db, rq(["SDIFFSTORE", "d", "b", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "d", "MEMBERS", "1", "y"]), 1000, b"*1\r\n:200\r\n")
+    expect(mut db, rq(["SADD", "c", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SINTERSTORE", "i3", "a", "c"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "i3", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:100\r\n")
+    expect(mut db, rq(["SUNIONSTORE", "u2", "a", "c"]), 1000, b":1\r\n")
+    expect(mut db, rq(["STTL", "u2", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:100\r\n")
+}
+
+test "wrong types on every single key command" {
+    let db = fresh_db()
+    expect(mut db, rq(["SET", "str", "v"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["SMEMBERS", "str"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SCARD", "str"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SISMEMBER", "str", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SMISMEMBER", "str", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SADD", "str", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SADDEX", "str", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SREM", "str", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SPOP", "str"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SPOP", "str", "0"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SPOP", "str", "-1"]), 1000, b"-ERR value is out of range, must be positive\r\n")
+    expect(mut db, rq(["SRANDMEMBER", "str"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SRANDMEMBER", "str", "0"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SSCAN", "str", "0"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SMOVE", "str", "dst", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["STTL", "str", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SPTTL", "str", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SPERSIST", "str", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SEXPIRE", "str", "10", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SPEXPIREAT", "str", "10000", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SEXPIRETIME", "str", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SPEXPIRETIME", "str", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    // Type is checked before argument values for member TTL commands, but not for SSCAN/SADDEX.
+    expect(mut db, rq(["SEXPIRE", "str", "-1", "MEMBERS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["STTL", "str", "BOGUS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SPERSIST", "str", "BOGUS", "1", "a"]), 1000, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["SSCAN", "str", "-1"]), 1000, b"-ERR invalid cursor\r\n")
+    expect(mut db, rq(["SADDEX", "str", "EX", "-1", "MEMBERS", "1", "a"]), 1000, b"-ERR invalid expire time, must be >= 0\r\n")
+}
+
+priv fn expect_prefix(mut db: pulse.db.Db, req: Vec<u8>, now: i64, prefix: [u8], tail: [u8]) needs { std.test.Asserts } {
+    db.journal.clear()
+    let _ = run(mut db, req, now)
+    let j = db.journal.view_of()
+    assert j.len() == prefix.len() + tail.len()
+    assert j[0..prefix.len()].eq(prefix)
+    assert j[prefix.len()..j.len()].eq(tail)
+}
+
+test "smove expired destination keeps other keys" {
+    let order: u64 = 0
+    while order < 2u64 {
+        let fillers: u64 = 0
+        while fillers < 3u64 {
+            let db = fresh_db()
+            if order == 0u64 {
+                expect(mut db, rq(["SADDEX", "dst", "PX", "40", "MEMBERS", "1", "e"]), 1000, b":1\r\n")
+                let j: u64 = 0
+                while j < fillers {
+                    let kname = if j == 0u64 { "f0" } else if j == 1u64 { "f1" } else { "f2" }
+                    expect(mut db, rq(["SET", kname, "v"]), 1000, b"+OK\r\n")
+                    j += 1u64
+                }
+                expect(mut db, rq(["SADD", "src", "only"]), 1000, b":1\r\n")
+            } else {
+                expect(mut db, rq(["SADD", "src", "only"]), 1000, b":1\r\n")
+                let j: u64 = 0
+                while j < fillers {
+                    let kname = if j == 0u64 { "f0" } else if j == 1u64 { "f1" } else { "f2" }
+                    expect(mut db, rq(["SET", kname, "v"]), 1000, b"+OK\r\n")
+                    j += 1u64
+                }
+                expect(mut db, rq(["SADDEX", "dst", "PX", "40", "MEMBERS", "1", "e"]), 1000, b":1\r\n")
+            }
+            expect(mut db, rq(["SMOVE", "src", "dst", "only"]), 1200, b":1\r\n")
+            expect(mut db, rq(["SMEMBERS", "dst"]), 1200, b"*1\r\n$4\r\nonly\r\n")
+            expect(mut db, rq(["EXISTS", "src"]), 1200, b":0\r\n")
+            let j2: u64 = 0
+            while j2 < fillers {
+                let kname = if j2 == 0u64 { "f0" } else if j2 == 1u64 { "f1" } else { "f2" }
+                expect(mut db, rq(["GET", kname]), 1200, b"$1\r\nv\r\n")
+                j2 += 1u64
+            }
+            fillers += 1u64
+        }
+        order += 1u64
+    }
+}
+
+test "purge logging precedes reads and stores" {
+    let db = fresh_db()
+    db.journaling = true
+    expect(mut db, rq(["SADDEX", "k", "PX", "60", "MEMBERS", "1", "m"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "k", "stay"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "da", "x", "y"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SADD", "db", "z"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "db", "PX", "60", "MEMBERS", "1", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "ua", "PX", "60", "MEMBERS", "1", "q"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "ua", "w"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "ub", "q"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "only", "PX", "60", "MEMBERS", "1", "e"]), 1000, b":1\r\n")
+    db.journal.clear()
+    // Read command logs only the purged member it removed.
+    expect(mut db, rq(["SISMEMBER", "k", "m"]), 1200, b":0\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$4\r\nSREM\r\n$1\r\nk\r\n$1\r\nm\r\n")
+    // The purge is written ahead of the command's own record.
+    let req_diff = rq(["SDIFFSTORE", "dd", "da", "db"])
+    expect_prefix(mut db, req_diff, 1200, b"*3\r\n$4\r\nSREM\r\n$2\r\ndb\r\n$1\r\nx\r\n", req_diff.view_of())
+    expect(mut db, rq(["SMEMBERS", "dd"]), 1200, b"*2\r\n$1\r\nx\r\n$1\r\ny\r\n")
+    let req_union = rq(["SUNIONSTORE", "ud", "ua", "ub"])
+    expect_prefix(mut db, req_union, 1200, b"*3\r\n$4\r\nSREM\r\n$2\r\nua\r\n$1\r\nq\r\n", req_union.view_of())
+    expect(mut db, rq(["STTL", "ud", "MEMBERS", "1", "q"]), 1200, b"*1\r\n:-1\r\n")
+    // So does a set that goes with its last member.
+    db.journal.clear()
+    expect(mut db, rq(["SISMEMBER", "only", "e"]), 1200, b":0\r\n")
+    assert std.bytes.eq(db.journal.view_of(), b"*3\r\n$4\r\nSREM\r\n$4\r\nonly\r\n$1\r\ne\r\n")
+    expect(mut db, rq(["EXISTS", "only"]), 1200, b":0\r\n")
+}
+
+test "union over many sources and expiry" {
+    let db = fresh_db()
+    // Six non-missing sources plus two missing keys.
+    expect(mut db, rq(["SADD", "u0", "a", "b"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SADD", "u1", "b", "c"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SADD", "u2", "c", "d"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SADD", "u3", "d", "e"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SADD", "u4", "e", "f"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SADD", "u5", "f", "g"]), 1000, b":2\r\n")
+    expect(mut db, rq(["SUNION", "u0", "u1", "u2", "u3", "u4", "u5", "miss1", "miss2"]), 1000,
+        b"*7\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n$1\r\ne\r\n$1\r\nf\r\n$1\r\ng\r\n")
+    expect(mut db, rq(["SUNIONCARD", "8", "u0", "u1", "u2", "u3", "u4", "u5", "miss1", "miss2"]), 1000, b":7\r\n")
+    expect(mut db, rq(["SUNIONCARD", "8", "u0", "u1", "u2", "u3", "u4", "u5", "miss1", "miss2", "LIMIT", "3"]), 1000, b":3\r\n")
+    // Same member with different expiries in >4 sources keeps the largest expiry.
+    expect(mut db, rq(["SADDEX", "e0", "EX", "100", "MEMBERS", "1", "m"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADDEX", "e1", "EX", "200", "MEMBERS", "1", "m"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SUNIONSTORE", "out", "u0", "u1", "e0", "e1", "u2", "u3", "u4", "u5", "miss"]), 1000, b":8\r\n")
+    expect(mut db, rq(["STTL", "out", "MEMBERS", "1", "m"]), 1000, b"*1\r\n:200\r\n")
+    expect(mut db, rq(["SMEMBERS", "out"]), 1000, b"*8\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nm\r\n$1\r\nd\r\n$1\r\ne\r\n$1\r\nf\r\n$1\r\ng\r\n")
+}
+
+test "srandmember small count is distinct and uniform; huge negative is refused" {
+    let db = fresh_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let _ = run_ctx(mut ctx, rq(["SADD", "s", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]), 1000)
+    let counts: Vec<u64> = Vec.with_capacity(10u64)
+    let i: u64 = 0
+    while i < 10u64 { counts.push(0u64); i += 1u64 }
+    let it: u64 = 0
+    let all_distinct = true
+    while it < 1000u64 {
+        let got = run_ctx(mut ctx, rq(["SRANDMEMBER", "s", "2"]), 1000)
+        assert got.len() == 18u64
+        let c1 = got[8]
+        let c2 = got[15]
+        if c1 == c2 { all_distinct = false }
+        let i1 = (c1 - 97u8).to_u64()
+        let i2 = (c2 - 97u8).to_u64()
+        if i1 < 10u64 { counts[i1] += 1u64 }
+        if i2 < 10u64 { counts[i2] += 1u64 }
+        it += 1u64
+    }
+    let all_seen = true
+    let mut_skew = false
+    let k: u64 = 0
+    while k < 10u64 {
+        if counts[k] == 0u64 { all_seen = false }
+        if counts[k] < 120u64 || counts[k] > 280u64 { mut_skew = true }
+        k += 1u64
+    }
+    assert all_distinct
+    assert all_seen
+    assert !mut_skew
+    let huge = run_ctx(mut ctx, rq(["SRANDMEMBER", "s", "-300000000"]), 1000)
+    assert std.bytes.eq(huge.view_of(), b"-ERR value is out of range\r\n")
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+/// Adds the members `prefix`0 to `prefix`n-1 to `key`.
+priv fn fill(mut ctx: pulse.ctx.Ctx, key: str, prefix: str, from: u64, to: u64) needs { std.test.Asserts } {
+    let args: Vec<str> = ["SADD", key.clone()]
+    let names: Vec<str> = []
+    for i in from..to { names.push("$prefix$i") }
+    for n in names { args.push(n.clone()) }
+    let _ = run_ctx(mut ctx, rq(args), 1000)
+}
+
+test "every way to combine sets gives the same members" {
+    let db = fresh_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    // A hundred members against small sets, so that a difference gathers those first.
+    fill(mut ctx, "all", "m", 0, 100)
+    for i in 0..12u64 {
+        let key = "part$i"
+        fill(mut ctx, key, "m", i * 5, i * 5 + 7)
+    }
+    // Members 0 to 61 are in some part.
+    let parts = ["part0", "part1", "part2", "part3", "part4", "part5", "part6", "part7", "part8", "part9", "part10", "part11"]
+    let union: Vec<str> = ["SUNIONCARD", "12"]
+    let diff: Vec<str> = ["SDIFFCARD", "13", "all"]
+    let inter: Vec<str> = ["SINTERCARD", "3", "all", "part3", "part4"]
+    for k in parts { union.push(k.clone()); diff.push(k.clone()) }
+    expect_ctx(mut ctx, rq(union), 1000, b":62\r\n")
+    expect_ctx(mut ctx, rq(diff), 1000, b":38\r\n")
+    expect_ctx(mut ctx, rq(inter), 1000, b":2\r\n")
+    union.push("LIMIT")
+    union.push("20")
+    expect_ctx(mut ctx, rq(union), 1000, b":20\r\n")
+    expect_ctx(mut ctx, rq(["SDIFFCARD", "2", "all", "part0"]), 1000, b":93\r\n")
+    expect_ctx(mut ctx, rq(["SDIFFCARD", "2", "all", "all"]), 1000, b":0\r\n")
+    expect_ctx(mut ctx, rq(["SINTERCARD", "2", "all", "none"]), 1000, b":0\r\n")
+    expect_ctx(mut ctx, rq(["SINTER", "part4", "all", "part3"]), 1000, b"*2\r\n$3\r\nm20\r\n$3\r\nm21\r\n")
+    // The destination may be a source.
+    expect_ctx(mut ctx, rq(["SDIFFSTORE", "part3", "part3", "part4"]), 1000, b":5\r\n")
+    expect_ctx(mut ctx, rq(["SISMEMBER", "part3", "m21"]), 1000, b":0\r\n")
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+test "differences agree however they are worked out" {
+    let db = fresh_db()
+    // The first set has m0 to m299, and the others hold 100, 200 and 1 of those and much else.
+    for i in 0u64..900u64 {
+        if i < 300u64 { expect(mut db, rq(["SADD", "all", "m$i"]), 1000, b":1\r\n") }
+        if i < 100u64 { expect(mut db, rq(["SADD", "low", "m$i"]), 1000, b":1\r\n") }
+        if i >= 90u64 { expect(mut db, rq(["SADD", "wide", "m$i"]), 1000, b":1\r\n") }
+    }
+    expect(mut db, rq(["SADD", "one", "m5"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SDIFFCARD", "2", "all", "one"]), 1000, b":299\r\n")
+    expect(mut db, rq(["SDIFFCARD", "2", "all", "low"]), 1000, b":200\r\n")
+    expect(mut db, rq(["SDIFFCARD", "2", "all", "wide"]), 1000, b":90\r\n")
+    expect(mut db, rq(["SDIFFCARD", "3", "all", "low", "wide"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SDIFFCARD", "3", "all", "one", "wide", "LIMIT", "1000"]), 1000, b":89\r\n")
+    expect(mut db, rq(["SDIFFCARD", "3", "all", "one", "low", "LIMIT", "7"]), 1000, b":7\r\n")
+    expect(mut db, rq(["SDIFFCARD", "4", "all", "one", "low", "low", "LIMIT", "1000"]), 1000, b":200\r\n")
+    expect(mut db, rq(["SDIFFCARD", "5", "all", "none", "all", "one", "one"]), 1000, b":0\r\n")
+    // The sorted set commands, with sets and sorted sets among the sources.
+    expect(mut db, rq(["ZADD", "scored", "1", "m7", "2", "m8", "3", "other"]), 1000, b":3\r\n")
+    expect(mut db, rq(["ZDIFFSTORE", "o", "4", "all", "low", "one", "low"]), 1000, b":200\r\n")
+    expect(mut db, rq(["ZDIFFSTORE", "o", "3", "all", "scored", "scored"]), 1000, b":298\r\n")
+    expect(mut db, rq(["ZDIFFSTORE", "o", "3", "all", "low", "wide"]), 1000, b":0\r\n")
+    expect(mut db, rq(["ZDIFFSTORE", "o", "2", "all", "all"]), 1000, b":0\r\n")
+    expect(mut db, rq(["ZDIFF", "3", "scored", "all", "none", "WITHSCORES"]), 1000, b"*2\r\n$5\r\nother\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["ZINTERCARD", "4", "all", "low", "all", "low"]), 1000, b":100\r\n")
+    expect(mut db, rq(["ZINTERCARD", "3", "scored", "all", "scored"]), 1000, b":2\r\n")
+    expect(mut db, rq(["ZINTERCARD", "3", "all", "none", "all"]), 1000, b":0\r\n")
+}
+
+test "stored results keep the expiry that Redis gives them" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADD", "a", "x", "y", "z"]), 1000, b":3\r\n")
+    expect(mut db, rq(["SPEXPIREAT", "a", "8000", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["SADDEX", "b", "PXAT", "9000", "MEMBERS", "2", "x", "y"]), 1000, b":1\r\n")
+    let times = rq(["SPEXPIRETIME", "o", "MEMBERS", "3", "x", "y", "z"])
+    expect(mut db, rq(["SINTERSTORE", "o", "a", "b"]), 1000, b":2\r\n")
+    expect(mut db, times, 1000, b"*3\r\n:8000\r\n:9000\r\n:-2\r\n")
+    expect(mut db, rq(["SUNIONSTORE", "o", "a", "b"]), 1000, b":3\r\n")
+    expect(mut db, times, 1000, b"*3\r\n:9000\r\n:9000\r\n:-1\r\n")
+    expect(mut db, rq(["SDIFFSTORE", "o", "a", "none"]), 1000, b":3\r\n")
+    expect(mut db, times, 1000, b"*3\r\n:8000\r\n:-1\r\n:-1\r\n")
+    // The new key's members expire even when nobody asks.
+    db.tick(8500)
+    expect(mut db, rq(["SMEMBERS", "o"]), 1000, b"*2\r\n$1\r\nz\r\n$1\r\ny\r\n")
+}
+
+test "a set keeps its expiries through rename, copy and move" {
+    let db = fresh_db()
+    db.journaling = true
+    expect(mut db, rq(["SADDEX", "s", "PXAT", "2000", "MEMBERS", "2", "a", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "s", "c"]), 1000, b":1\r\n")
+    expect(mut db, rq(["RENAME", "s", "t"]), 1000, b"+OK\r\n")
+    expect(mut db, rq(["COPY", "t", "u"]), 1000, b":1\r\n")
+    expect(mut db, rq(["COPY", "t", "v", "DB", "3"]), 1000, b":1\r\n")
+    db.journal.clear()
+    db.tend(2000, 100)
+    assert contains(db.journal.view_of(), b"SREM\r\n$1\r\nt\r\n")
+    assert contains(db.journal.view_of(), b"SREM\r\n$1\r\nu\r\n")
+    assert contains(db.journal.view_of(), b"SREM\r\n$1\r\nv\r\n")
+    assert !db.expiring()
+    expect(mut db, rq(["SMEMBERS", "t"]), 2000, b"*1\r\n$1\r\nc\r\n")
+}
+
+test "sort and the sorted set commands see no expired members" {
+    let db = fresh_db()
+    expect(mut db, rq(["SADDEX", "s", "PXAT", "2000", "MEMBERS", "1", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SADD", "s", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["ZUNION", "1", "s"]), 1000, b"-ERR operation not supported on a set with member expirations\r\n")
+    expect(mut db, rq(["SORT", "s", "ALPHA"]), 1000, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["SORT", "s", "ALPHA"]), 2000, b"*1\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["ZUNION", "1", "s"]), 2000, b"*1\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["SADDEX", "gone", "PXAT", "2000", "MEMBERS", "1", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SORT", "gone", "ALPHA"]), 2000, b"*0\r\n")
+    // The last member expires as the command reads it.
+    expect(mut db, rq(["SADD", "t", "m"]), 1000, b":1\r\n")
+    for command in ["ZUNION 1 s", "ZINTER 2 s t", "ZDIFF 2 s t", "ZINTERCARD 2 s t", "ZUNIONSTORE d 1 s", "ZINTERSTORE d 2 t s", "ZDIFFSTORE d 1 s"] {
+        expect(mut db, rq(["DEL", "s"]), 2000, b":1\r\n")
+        expect(mut db, rq(["SADDEX", "s", "PXAT", "3000", "MEMBERS", "1", "a"]), 1000, b":1\r\n")
+        let words: Vec<str> = []
+        for word in command.split(" ") { words.push(word.clone()) }
+        let empty = if command.contains("CARD") || command.contains("STORE") { b":0\r\n" } else { b"*0\r\n" }
+        expect(mut db, rq(words), 3000, empty)
+        expect(mut db, rq(["SADD", "s", "again"]), 1000, b":1\r\n")
+    }
+}

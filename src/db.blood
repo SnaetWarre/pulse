@@ -13,12 +13,17 @@ pub struct List {
     pub bytes: u64 = 0
 }
 
-/// A hash: field to value, with an expiry per field where one is set.
+/// A hash: field to value, with an expiry per field where one is set. A set is one too: its
+/// members are the fields, and the values are empty.
 pub struct Hash {
     pub map: pulse.dict.Dict
     pub big: bool = false
     /// Whether a command ever set field expiries here, which shows in the encoding.
     pub timed: bool = false
+    /// Whether this is a set.
+    set: bool = false
+    /// Whether this is a set that only ever held integers, and few enough to be an intset.
+    pub ints: bool = false
     /// The key that owns this hash, so field expiry can journal and drop it.
     key: Vec<u8> = []
     /// Generation of the latest heap index entry for this hash.
@@ -26,13 +31,6 @@ pub struct Hash {
     /// No field expires before this time in milliseconds; 0 when none expires at all. Removing the
     /// field that set it leaves it too early, which costs one scan when that time comes.
     next_exp: i64 = 0
-}
-
-/// A set: the members are the keys of `map`, whose values are empty.
-pub struct Set {
-    pub map: pulse.dict.Dict
-    /// The encoding to report: 0 intset, 1 listpack, 2 hashtable. It only goes up.
-    pub enc: u8 = 0
 }
 
 /// A sorted set: `scores` maps a member to the 8 bytes of its score, `order` sorts them.
@@ -97,12 +95,16 @@ priv const LFU_NEW: u32 = 5
 priv const INDEX: u64 = 0xff_ffff_ffff
 priv const TAG: u64 = 0xffff_ff00_0000_0000
 
-/// A key that expired, or a hash whose `fields` did, waiting for a context to tell clients about it.
+/// What expired: a key, or fields of a hash or members of a set.
+@derive(Copy, Eq)
+pub enum Expired { Key, Field, Member }
+
+/// Something that expired, waiting for a context to tell clients about it.
 pub struct PendingExpire {
     pub db: u64
     pub key: Vec<u8> = []
-    pub fields: bool = false
-    /// Whether the hash went with its last field.
+    pub what: Expired
+    /// Whether the key went with its last field or member.
     pub emptied: bool = false
 }
 
@@ -174,8 +176,8 @@ pub struct Db {
     saved: Vec<Saved> = []
     /// The values of all databases, by type.
     pub lists: Pool<List> = Pool { at: [] }
+    /// Hashes and sets.
     pub hashes: Pool<Hash> = Pool { at: [] }
-    pub sets: Pool<Set> = Pool { at: [] }
     pub zsets: Pool<ZSet> = Pool { at: [] }
     pub streams: Pool<pulse.stream.Stream> = Pool { at: [] }
     /// Min-heap of hash field expiries for the active database: earliest expiry first.
@@ -217,8 +219,7 @@ priv fn release(mut db: Db, kind: Kind, id: u32) {
     match kind {
         .Str | .Array | .Json => {},
         .List => { db.lists.at[id] = List {}; db.lists.free.push(id) },
-        .Hash => { db.hashes.at[id] = Hash { map: pulse.dict.Dict.new(db.key) }; db.hashes.free.push(id) },
-        .Set => { db.sets.at[id] = Set { map: pulse.dict.Dict.new(db.key) }; db.sets.free.push(id) },
+        .Hash | .Set => { db.hashes.at[id] = Hash { map: pulse.dict.Dict.new(db.key) }; db.hashes.free.push(id) },
         .ZSet => { db.zsets.at[id] = empty_zset(db.key); db.zsets.free.push(id) },
         .Stream => { db.streams.at[id] = pulse.stream.Stream.new(db.key); db.streams.free.push(id) },
     }
@@ -235,7 +236,7 @@ priv fn new_value(mut db: Db, kind: Kind, k: [u8]) -> u32 {
         .Str | .Array | .Json => 0,
         .List => db.lists.put(List {}),
         .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), key: copy_bytes(k) }),
-        .Set => db.sets.put(Set { map: pulse.dict.Dict.new(key) }),
+        .Set => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), key: copy_bytes(k), set: true, ints: true }),
         .ZSet => db.zsets.put(empty_zset(key)),
         .Stream => db.streams.put(pulse.stream.Stream.new(key)),
     }
@@ -332,7 +333,6 @@ pub fn Db.flush(mut db: Db) {
 priv fn drop_pools(mut db: Db) {
     db.lists = Pool { at: [] }
     db.hashes = Pool { at: [] }
-    db.sets = Pool { at: [] }
     db.zsets = Pool { at: [] }
     db.streams = Pool { at: [] }
 }
@@ -554,7 +554,7 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
     let moved_id = e.id
     let _ = db.use_db(dest)
     add(mut db, move e)
-    if moved_kind == .Hash { hash_index(mut db, moved_id) }
+    if moved_kind == .Hash || moved_kind == .Set { hash_index(mut db, moved_id) }
     let _ = db.use_db(src)
     .Moved
 }
@@ -563,12 +563,12 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
 priv fn drop_expired(mut db: Db, k: [u8], i: u64) {
     journal_del(mut db, k)
     db.expired_keys += 1
-    if db.hooked { note_expired(mut db, k, false, false) }
+    if db.hooked { note_expired(mut db, k, .Key, false) }
     remove_at(mut db, i)
 }
 
-priv fn note_expired(mut db: Db, k: [u8], fields: bool, emptied: bool) {
-    db.pending_expired.push(PendingExpire { db: db.active, key: copy_bytes(k), fields, emptied })
+priv fn note_expired(mut db: Db, k: [u8], what: Expired, emptied: bool) {
+    db.pending_expired.push(PendingExpire { db: db.active, key: copy_bytes(k), what, emptied })
     db.news = true
 }
 
@@ -921,7 +921,7 @@ priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> Re
         e.blob = move nb
     } else {
         e.blob = copy_bytes(dst)
-        if e.kind == .Hash { db.hashes.at[e.id].key = copy_bytes(dst) }
+        if e.kind == .Hash || e.kind == .Set { db.hashes.at[e.id].key = copy_bytes(dst) }
     }
     e.hash = hash_of(db, dst)
     e.klen = dst.len().to_u32()
@@ -974,14 +974,13 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
     match kind {
         .Str | .Array | .Json => 0,
         .List => db.lists.put(db.lists.at[id].clone()),
-        .Hash => {
+        .Hash | .Set => {
             let h = db.hashes.at[id].clone()
             h.key = copy_bytes(k)
             let new = db.hashes.put(move h)
             hash_index(mut db, new)
             new
         },
-        .Set => db.sets.put(db.sets.at[id].clone()),
         .ZSet => db.zsets.put(db.zsets.at[id].clone()),
         .Stream => db.streams.put(db.streams.at[id].clone()),
     }
@@ -1018,7 +1017,7 @@ pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
 
 
 // ---------------------------------------------------------------------------
-// Hash field expiry index and tick.
+// Hash field and set member expiry: index and tick.
 
 priv fn heap_push(mut h: Vec<HashExpiry>, e: HashExpiry) {
     h.push(e)
@@ -1073,6 +1072,12 @@ priv fn hash_index_push(mut db: Db, id: u32, at: i64) {
     heap_push(mut db.hash_heap.at, HashExpiry { at, id, seq })
 }
 
+/// Puts `map` in hash or set `id` and indexes its expiries.
+pub fn Db.hash_fill(mut db: Db, id: u32, move map: pulse.dict.Dict) {
+    db.hashes.at[id].map = move map
+    hash_index(mut db, id)
+}
+
 /// Finds the earliest field expiry of hash `id` by looking at every field, and indexes it.
 priv fn hash_index(mut db: Db, id: u32) {
     if db.hashes.at[id].map.next_expiry() is .Some(at) { hash_index_push(mut db, id, at) }
@@ -1109,9 +1114,9 @@ pub fn Db.hash_has_expiries(db: Db, id: u32) -> bool {
     pulse.dict.Dict.has_expiries(db.hashes.at[id].map)
 }
 
-/// Appends `HDEL key field...` to the journal when journaling is on.
+/// Appends `HDEL key field...`, or `SREM` for a set, to the journal when journaling is on.
 /// Several requests when there are many, since replay limits the size of one.
-priv fn journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>) {
+pub fn Db.journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>, set: bool) {
     if !db.journaling || fields.len() == 0 { return }
     db.journal_here()
     let i: u64 = 0
@@ -1123,7 +1128,7 @@ priv fn journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>) {
             end += 1
         }
         pulse.resp.array(mut db.journal, 2u64 + end - i)
-        pulse.resp.bulk(mut db.journal, "HDEL")
+        pulse.resp.bulk(mut db.journal, if set { "SREM" } else { "HDEL" })
         pulse.resp.bulk(mut db.journal, key)
         for j in i..end { pulse.resp.bulk(mut db.journal, fields[j].view_of()) }
         i = end
@@ -1136,7 +1141,7 @@ priv fn drop_hash_if_empty(mut db: Db, id: u32, key: [u8]) -> bool {
     if db.hashes.at[id].map.len() != 0 { return false }
     let h = hash_of(db, key)
     if seek(db, key, h) is .Some(i) {
-        if db.entries[i].kind == .Hash && db.entries[i].id == id {
+        if (db.entries[i].kind == .Hash || db.entries[i].kind == .Set) && db.entries[i].id == id {
             remove_at(mut db, i)
             return true
         }
@@ -1154,7 +1159,7 @@ pub fn Db.hash_expire_fields(mut db: Db, id: u32, now: i64) -> Vec<Vec<u8>> {
     let _ = db.hashes.at[id].map.expire_collect(now, budget, mut fields)
     if fields.len() == 0 { hash_index(mut db, id); return fields }
     let key = copy_bytes(db.hashes.at[id].key)
-    journal_hash_del(mut db, key.view_of(), fields)
+    db.journal_hash_del(key.view_of(), fields, db.hashes.at[id].set)
     if !drop_hash_if_empty(mut db, id, key.view_of()) { hash_index(mut db, id) }
     fields
 }
@@ -1175,9 +1180,10 @@ pub fn Db.tick(mut db: Db, now: i64) {
             continue
         }
         left -= fields.len()
-        journal_hash_del(mut db, key.view_of(), fields)
+        let set = db.hashes.at[e.id].set
+        db.journal_hash_del(key.view_of(), fields, set)
         let emptied = drop_hash_if_empty(mut db, e.id, key.view_of())
-        if db.hooked { note_expired(mut db, key.view_of(), true, emptied) }
+        if db.hooked { note_expired(mut db, key.view_of(), if set { .Member } else { .Field }, emptied) }
         if !emptied { hash_index(mut db, e.id) }
     }
 }
@@ -1254,15 +1260,9 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64) -> Option<str> {
     if kind == .List {
         return .Some(if db.lists.at[db.entries[i].id].big { "quicklist" } else { "listpack" })
     }
-    if kind == .Hash {
+    if kind == .Hash || kind == .Set {
         let id = db.entries[i].id
-        return .Some(if db.hashes.at[id].big { "hashtable" } else if db.hashes.at[id].timed { "listpackex" } else { "listpack" })
-    }
-    if kind == .Set {
-        let enc = db.sets.at[db.entries[i].id].enc
-        if enc == 0u8 { return .Some("intset") }
-        if enc == 1u8 { return .Some("listpack") }
-        return .Some("hashtable")
+        return .Some(if db.hashes.at[id].ints { "intset" } else if db.hashes.at[id].big { "hashtable" } else if db.hashes.at[id].timed { "listpackex" } else { "listpack" })
     }
     if kind == .ZSet {
         return .Some(if db.zsets.at[db.entries[i].id].big { "btree" } else { "listpack" })

@@ -401,10 +401,11 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     }
 
     let (kind, id) = ctx.db.look_any(p.arg(buf, 1), now) ?? (pulse.db.Kind.List, NO_VALUE)
+    if kind == .Set && pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? is .None { id = NO_VALUE }
     let n: u64 = if id == NO_VALUE { 0 } else {
         match kind {
             .List => ctx.db.lists.at[id].items.len(),
-            .Set => ctx.db.sets.at[id].map.len(),
+            .Set => ctx.db.hashes.at[id].map.len(),
             .ZSet => ctx.db.zsets.at[id].order.len(),
             _ => fail pulse.db.WrongType {},
         }
@@ -427,7 +428,7 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         let e = if nosort && desc { n - 1 - j } else { j }
         let at = text.len()
         match kind {
-            .Set => text.push_bytes(ctx.db.sets.at[id].map.at(e).0),
+            .Set => text.push_bytes(ctx.db.hashes.at[id].map.at(e).0),
             .ZSet => if ctx.db.zsets.at[id].order.at(e) is .Some(pair) { text.push_bytes(pair.1) },
             _ => if ctx.db.lists.at[id].items.get(e) is .Some(item) { text.push_bytes(item.view_of()) },
         }
@@ -438,6 +439,8 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     if !nosort {
         // What the elements sort by, unless they sort by themselves.
         let weights: Vec<u8> = []
+        // Where the long weights are, by element: a list may repeat an element many times.
+        let long = pulse.dict.Dict.new(ctx.db.key)
         for j in 0..items.len() {
             let it = items[j]
             it.weight = it.at
@@ -446,13 +449,25 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
                 if !alpha { weights.clear() }
                 it.weight = weights.len()
                 it.weighted = false
-                if sort_lookup(mut ctx, pat, text[it.at..it.at + it.len], now, mut key) is .Some(v) {
+                it.weight_len = 0
+                let elem = text[it.at..it.at + it.len]
+                if long.len() > 0 && long.get(elem) is .Some(place) {
+                    it.weight = std.bytes.load_u64_le(place, 0)
+                    it.weight_len = std.bytes.load_u64_le(place, 8)
+                    it.weighted = true
+                } else if sort_lookup(mut ctx, pat, elem, now, mut key) is .Some(v) {
                     weights.push_bytes(v)
                     it.weighted = true
+                    it.weight_len = v.len()
+                    if alpha && v.len() >= 64 {
+                        let place: [u8; 16] = [0u8; 16]
+                        std.bytes.store_u64_le_slice(mut place, 0, it.weight)
+                        std.bytes.store_u64_le_slice(mut place, 8, it.weight_len)
+                        let _ = long.set(elem, place)
+                    }
                 }
-                it.weight_len = weights.len() - it.weight
             }
-            let w = if by is .Some(_) { weights.view_of()[it.weight..weights.len()] } else { text.view_of()[it.at..it.at + it.len] }
+            let w = if by is .Some(_) { weights.view_of()[it.weight..it.weight + it.weight_len] } else { text.view_of()[it.at..it.at + it.len] }
             if alpha {
                 it.rank = rank_of_text(w)
             } else if it.weighted {

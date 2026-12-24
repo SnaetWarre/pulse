@@ -17,7 +17,7 @@
 Pulse is a small in-memory data store that speaks the Redis protocol. It is written in [Blood](https://blood-lang.org), a new systems language from Anomaly.
 
 - **Works with Redis clients.** Pulse speaks RESP2 and RESP3, so `redis-cli`, `redis-benchmark` and ordinary client libraries can connect to it.
-- **Behaves like Redis 8.12.2.** It has [174 of its data commands](#commands), for strings, bitmaps, lists, hashes, sorted sets, streams and keys. We send the same bytes to both servers and compare the replies.
+- **Behaves like Redis 8.12.2.** It has [203 of its data commands](#commands), for strings, bitmaps, lists, hashes, sets, sorted sets, streams and keys. We send the same bytes to both servers and compare the replies.
 - **One thread, no locks.** One loop serves every client, through `io_uring` where Linux allows it and epoll where it does not. Each command runs to completion before the next one starts.
 - **Survives a restart if you ask.** `--aof <path>` writes every change to an append-only file and replays it on startup.
 - **Bounded input.** A request can't be larger than 64 MiB or carry more than 1,048,576 arguments. A malformed request gets an error and that connection closes.
@@ -69,7 +69,7 @@ At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack 
 
 ## Commands
 
-Pulse aims to match Redis 8.12.2. These groups are complete, with every option, except where the table says so. New commands of Redis 8, such as `INCREX`, `HIMPORT`, `LMOVEM` and `ZMOVE`, are included.
+Pulse aims to match Redis 8.12.2. These groups are complete, with every option, except where the table says so. New commands of Redis 8, such as `INCREX`, `HIMPORT`, `LMOVEM`, `SADDEX` and `ZMOVE`, are included.
 
 | Group | Commands | Same reply as Redis |
 |---|---:|---:|
@@ -77,11 +77,12 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Bitmaps | 8 | 90 of 90 |
 | Lists, with the blocking ones | 24 | 164 of 164 |
 | Hashes, with expiry per field | 29 | 272 of 272 |
+| Sets, with expiry per member | 29 | 262 of 262 |
 | Sorted sets | 38 | 352 of 352 |
 | Streams, with consumer groups | 20 | 256 of 256 |
-| Keys and expiry, without `DUMP`, `RESTORE` and `MIGRATE` | 29 | 258 of 282 |
+| Keys and expiry, without `DUMP`, `RESTORE` and `MIGRATE` | 29 | 262 of 282 |
 
-A case is one request or a short series, in RESP2 and RESP3. The 24 that differ need `DUMP`, `RESTORE`, `MIGRATE` or sets, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
+A case is one request or a short series, in RESP2 and RESP3. The 20 that differ need `DUMP`, `RESTORE` or `MIGRATE`, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
 
 These work, but we have not compared them with Redis in the same depth yet:
 
@@ -153,7 +154,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 
 ## Known limitations
 
-- Sets, geo commands, HyperLogLog, arrays, vector sets, Lua, `DUMP` and `RESTORE`, `ACL`, replication, clustering and TLS are not supported yet.
+- Geo commands, HyperLogLog, arrays, vector sets, Lua, `DUMP` and `RESTORE`, `ACL`, replication, clustering and TLS are not supported yet.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
 - The append-only file is never rewritten, so it only grows.
 - The key table never shrinks. After most keys are deleted, it keeps its memory until `FLUSHDB` or a restart.
