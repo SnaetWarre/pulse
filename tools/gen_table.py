@@ -633,7 +633,7 @@ def main():
     w("]")
     w("")
     path = os.path.join(ROOT, "src", "table.blood")
-    open(path, "w").write("\n".join(out) + "\n")
+    open(path, "w").write("\n".join(out).rstrip("\n") + "\n")
     print(f"wrote {path}: {len(entries)} commands, {len(specs)} key specs, {len(argdocs)} args")
 
 

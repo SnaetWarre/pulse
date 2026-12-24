@@ -923,6 +923,13 @@ priv fn append_block(mut s: Stream, id: Id, fields: [FieldArg]) {
     s.last = id
 }
 
+/// Drops the first `n` blocks. Their memory goes at once; their places in `blocks` go later.
+priv fn drop_front_blocks(mut s: Stream, n: u64) {
+    for i in s.block_head..s.block_head + n { s.blocks[i] = Block {} }
+    s.block_head += n
+    compact_block_head(mut s)
+}
+
 /// Drops leading physical blocks in one move when enough of the front is dead, keeping front
 /// removal amortized O(1).
 priv fn compact_block_head(mut s: Stream) {
@@ -943,8 +950,7 @@ priv fn compact_block_head(mut s: Stream) {
 /// Removes logical block `bi`, cheaply when it is the front block.
 priv fn remove_block_at(mut s: Stream, bi: u64) {
     if bi == 0 {
-        s.block_head += 1
-        compact_block_head(mut s)
+        drop_front_blocks(mut s, 1)
         return
     }
     let phys = s.block_head + bi
@@ -1564,8 +1570,7 @@ priv fn trim_exact(mut s: Stream, spec: TrimSpec, refs: RefPolicy) -> u64 {
             if last > last_removed { last_removed = last }
             if last > s.max_deleted { s.max_deleted = last }
             any_removed = true
-            s.block_head += 1
-            compact_block_head(mut s)
+            drop_front_blocks(mut s, 1)
             continue
         }
         let n = s.blocks[phys].ids.len()
@@ -1636,8 +1641,7 @@ priv fn trim_approx(mut s: Stream, spec: TrimSpec, refs: RefPolicy) -> u64 {
         bi += 1
     }
     s.count -= removed
-    s.block_head += i
-    compact_block_head(mut s)
+    drop_front_blocks(mut s, i)
     removed
 }
 

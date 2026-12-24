@@ -53,84 +53,63 @@ The same handler runs for a socket, `EXEC`, a script, replay and a replica link.
 
 ## How to add a command
 
-Every Redis 8.12.2 command and subcommand is already in `src/table.blood`, generated from the
-reference dumps by `tools/gen_table.py` (run `python3 tools/gen_table.py` after changing the dumps).
-Dispatch validates the command name, arity, subcommand, auth/loading flags and MULTI queueing from
-that table before it calls a family handler. You only write the handler and register it once in its
-family file; an unimplemented table command already replies
-`-ERR Pulse does not support '<name>' yet`.
-
-1. Pick the family file that owns the command (`cmd_string.blood`, `cmd_keys.blood`,
-   `cmd_list.blood`, `cmd_hash.blood`, `cmd_conn.blood`, `cmd_server.blood`). Add one arm to its
-   `dispatch` function. That arm is the command's single registration.
-
-2. Write the handler with the family convention. It receives the server context `ctx`, the client
-   session `ses`, the parsed request `p` over `buf`, the wall-clock milliseconds `now`, and the
-   reply buffer `out`. Use `p.argc()` and `p.arg(buf, i)` for argument views and reply through
-   `pulse.resp` with `ses.resp` so RESP2 and RESP3 both work. Never allocate a copy of an
-   argument unless you are storing it.
+`src/table.blood` holds every Redis 8.12.2 command and subcommand. `tools/gen_table.py` generates it from the reference's own dumps. `cmd.blood` has already checked the name, argument count, subcommand, login, loading state and MULTI before it calls `dispatch` in `cmd_<family>.blood`. That function matches on the command's number:
 
 ```blood
-// src/cmd_string.blood: register in dispatch
-if pulse.cmd.name_is(name, "STRLEN") {
-    return .Some(strlen(mut ctx, mut ses, p, buf, now, mut out));
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_STRLEN => strlen(mut ctx, mut ses, p, buf, now, mut out)?,
+        _ => return .None,
+    })
 }
 
-// The handler: STRLEN key
-fn strlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 2u64 {
-        pulse.cmd.reply_arity(mut out, "strlen")
-        return .Continue
-    }
-    let k = p.arg(buf, 1)
-    let v = try { ctx.db.get(k, now)? } catch {
-        pulse.db.WrongType { .. } => {
-            pulse.cmd.reply_wrongtype(mut out)
-            return .Continue
-        }
-    }
-    if v is .Some(d) {
-        pulse.resp.integer(mut out, d.len().to_i64())
-    } else {
-        pulse.resp.integer(mut out, 0)
-    }
+fn strlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let n: u64 = if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) { v.len() } else { 0 }
+    pulse.resp.integer(mut out, n.to_i64())
     .Continue
 }
 ```
 
-Write commands additionally call the change hooks; the default log form is the command as
-received, so `ctx.changed(key)` both records the change and marks watchers/blocked clients:
+- A subcommand has its own number: `C_OBJECT_ENCODING`, `C_CLIENT_NO_EVICT`. Returning `.None` replies that Pulse doesn't support the command yet.
+- Don't check the argument count again when the table's arity already covers it. Don't look at the command's name.
+- `WrongType` propagates with `?`. Dispatch drops whatever the handler wrote to `out` and replies `WRONGTYPE`. For any other error, `return pulse.cmd.fail_with(mut out, "ERR ...")` or one of the `reply_*` functions, before changing anything.
+- `p.arg(buf, i)` is a view. Copy it only to store it.
+
+### Values
+
+A key's value lives in the pool of its type: `ctx.db.lists`, `hashes`, `sets`, `zsets`, `streams`. A new type adds a pool and an arm in `release` and `new_value` in `db.blood`.
+
+- `ctx.db.look(k, .Set, now)?` finds a value and returns `Option<Found>`. Its `id` is the position in the pool: `ctx.db.sets.at[f.id].map`.
+- `ctx.db.make(k, .Set, now)?` also creates an empty value when there is no such key.
+- `ctx.db.replace(k, .Set)` drops what was there, for `STORE` commands.
+- `ctx.db.drop_found(f)` removes a key whose value became empty. An empty list, hash, set or sorted set never stays.
+- A `Found` is good until the keyspace changes. Creating or removing any other key can move entries, so look again after that; `id` stays right.
+
+### Changes
+
+After a change, in this order:
 
 ```blood
-ctx.db.set(k, v, 0)
-ctx.changed(k)                       // default propagation is the request as received
-// For a time- or randomness-dependent result, override the logged form instead:
-ctx.changed(k)
-ctx.prop_start()
-ctx.prop_array(3)
-ctx.prop_bulk("PEXPIREAT")
-ctx.prop_bulk(k)
-ctx.prop_i64(expire_at_ms)
+ctx.changed(k)                                   // logs the request, wakes blocked clients, marks watchers
+ctx.event(pulse.ctx.EV_SET, "sadd", k)           // keyspace event
+if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
 ```
 
-`ctx.db` is the active keyspace (the dispatch layer selects the session's database). Commands that
-must not block inside `EXEC` check `ses.in_exec`; blocking commands store `keys` as owned
-`Vec<Vec<u8>>`, set `ses.block_timeout_kind` (0 for a null array, 1 for a null bulk) and call
-`ctx.block(mut ses, move keys, deadline_ms)` (0 means no deadline). Dispatch captures the request
-for retry and the server retries the same handler when `changed` wakes the key. Avoid blocking work
-on the hot path: the hot commands (`GET SET INCR DECR LPUSH RPUSH LPOP RPOP`) also have a direct
-`u64` arm in `src/cmd.blood`'s `exec_ctx` which calls the same family handler; add an arm there
-only when that command must be that fast, and keep the family `dispatch` arm so `EXEC`, blocking
-retries, and `CLIENT REPLY` still reach it.
+The log gets the request as received. When the result depends on time, chance or the state of the key, log the outcome instead: `ctx.prop_start()`, `ctx.prop_array(3)`, `ctx.prop_bulk(...)`, `ctx.prop_i64(...)`. Several requests in a row are fine.
 
-Reply helpers in `src/resp.blood`: protocol-independent `array`, `bulk`, `integer`, `simple`,
-`error`; RESP3-aware `null`, `null_bulk_resp`, `null_array_resp`, `map(out, resp, pairs)`,
-`set(out, resp, n)`, `bool(out, resp, v)`, `double(out, resp, text)`, `push(out, resp, n)`,
-`verbatim(out, resp, b"txt", text)`, `big_number(out, resp, digits)`. `bulk_str` and `simple_str`
-encode an owned `str` without allocating a temporary `Vec<u8>`.
+Loading the log calls the same handler with `now` at 0 and `ctx.replay` true, and stops at an error reply. So a logged request never fails, never holds a relative time, and needs no other special case.
 
-3. Add unit tests beside the module in `<module>_tests.blood` (same namespace). A handler that
-   writes must also be accepted by `replay` if the command can appear in the AOF: check `ctx.replay`
-   and validate the journaled form before changing anything, marking `ctx.fail_replay()` when the
-   form is not accepted. Then run `blood check && blood lint && blood test`.
+### Blocking
+
+Try the command first. With nothing to return, and outside `ses.in_exec`, call `ctx.block(mut ses, move keys, deadline_ms)`, where 0 means no deadline, and return without a reply. `ses.block_timeout_kind` picks the reply for a timeout: 0 a null array, 1 a null bulk. The server runs the same request again when `ctx.changed` names one of the keys.
+
+### Replies
+
+`pulse.resp` has `array`, `bulk`, `integer`, `simple` and `error`, and functions that follow `ses.resp`: `null`, `null_bulk_resp`, `null_array_resp`, `map`, `set`, `bool`, `double`, `push`, `verbatim`, `big_number`.
+
+### Done means
+
+1. `blood check && blood lint && blood test && blood test --release`, and `tests/integration.py` with both `--network io_uring` and `--network epoll`.
+2. Every case of the family passes in `python3 tests/compat/run.py --pulse BIN --score --family F`, and a run with `--fuzz`.
+3. Unit tests beside the module in `cmd_<family>_tests.blood`. Plant a bug in each branch and see a test fail.
+4. The hot commands of the family are measured against the reference server, and the numbers are in the report.
