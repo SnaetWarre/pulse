@@ -846,7 +846,7 @@ test "every command name finds its own table entry, in any case" {
         // In a request, with other bytes on both sides and too few after it to read eight at once.
         for pad in 0..9 {
             let req = std.bytes.Bytes.new()
-            req.push_str("$x")
+            req.push_str("$$x")
             req.push_bytes(if pad % 2 == 0 { lower.view_of() } else { upper.view_of() })
             for _ in 0..pad { req.push_byte('T') }
             assert pulse.table.lookup_at(req.view_of(), 2, lower.len()) is .Some(i) && i == id
