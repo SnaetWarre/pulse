@@ -1,3 +1,4 @@
 .blood/
 /pulse
 __pycache__/
+/dump.rdb
