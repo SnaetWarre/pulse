@@ -97,3 +97,21 @@ test "extended precision incr" {
     assert parse_ext(b"0x1p2").is_some()
     assert parse_ext(b"0x1p16384").is_none()
 }
+
+test "doubles of more than 19 digits are refused when they don't fit" {
+    let ones = std.bytes.Bytes.new()
+    for _ in 0u64..310u64 { ones.push_byte('1') }
+    assert parse_double(ones.view_of()) is .None
+    assert parse_double(ones.view_of()[0u64..309u64]) is .Some(_)
+    let small = std.bytes.Bytes.new()
+    small.push_str("0.")
+    for _ in 0u64..400u64 { small.push_byte('1') }
+    assert (parse_double(small.view_of()) ?? 0.0) == 0.1111111111111111
+    small.push_str("e-400")
+    assert parse_double(small.view_of()) is .None
+    // Redis lets shorter numbers become infinite or zero.
+    assert parse_double(b"1e309") is .None
+    assert parse_double(b"1.5e309") is .Some(_)
+    assert parse_double(b"1e-342") is .Some(_)
+    assert parse_double(b"1e-343") is .None
+}

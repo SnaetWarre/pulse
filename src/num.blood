@@ -107,52 +107,48 @@ pub fn parse_double(d: [u8]) -> Option<f64> {
         if parse_hex_double(d, i + 2u64, neg) is .Some(v) { return .Some(v) }
         return .None
     }
-    // decimal: validate and find the exponent for the reference's range check.
-    let di: u64 = i
+    // Decimal: check the form, and count what the range check below needs.
     let digits: u64 = 0u64
-    let frac: u64 = 0u64
+    let significant: u64 = 0u64
+    let frac: i64 = 0i64
     let seen_dot: bool = false
     let mant_zero: bool = true
-    while di < n {
-        let c = d[di]
+    while i < n {
+        let c = d[i]
         if is_digit(c) {
             digits += 1u64
             if c != 48u8 { mant_zero = false }
-            if seen_dot { frac += 1u64 }
-            di += 1u64
+            if !mant_zero { significant += 1u64 }
+            if seen_dot { frac += 1i64 }
         } else if c == 46u8 && !seen_dot {
             seen_dot = true
-            di += 1u64
         } else {
             break
         }
+        i += 1u64
     }
     if digits == 0u64 { return .None }
-    let exp_field: i64 = 0i64
-    let end = di
-    if di < n && (d[di] == 101u8 || d[di] == 69u8) {
-        let j = di + 1u64
-        let eneg = j < n && d[j] == 45u8
-        if eneg || (j < n && d[j] == 43u8) { j += 1u64 }
-        if j >= n || !is_digit(d[j]) { return .None }
-        let ev: i64 = 0i64
-        while j < n && is_digit(d[j]) {
-            if ev < 1_000_000i64 { ev = ev * 10i64 + (d[j] - 48u8).to_i64() }
-            j += 1u64
+    let exp: i64 = 0i64
+    if i < n && (d[i] == 101u8 || d[i] == 69u8) {
+        i += 1u64
+        let exp_neg = i < n && d[i] == 45u8
+        if exp_neg || i < n && d[i] == 43u8 { i += 1u64 }
+        if i == n { return .None }
+        while i < n && is_digit(d[i]) {
+            if exp < 1_000_000i64 { exp = exp * 10i64 + (d[i] - 48u8).to_i64() }
+            i += 1u64
         }
-        exp_field = if eneg { 0i64 - ev } else { ev }
-        if end != di { return .None }
-        if j != n { return .None }
-    } else if end != n {
+        if exp_neg { exp = 0i64 - exp }
+    }
+    if i != n { return .None }
+    let v: f64 = try { std.num.parse_f64_bytes(d)? } catch { std.Malformed { .. } => return .None }
+    // Redis looks at the exponent of numbers that fit in 19 digits, so some of them become
+    // infinite or zero. It refuses that for longer numbers.
+    if significant > 19u64 {
+        if v == 1.0f64 / 0.0f64 || v == -1.0f64 / 0.0f64 || v == 0.0f64 { return .None }
+    } else if !mant_zero && (exp - frac < -342i64 || exp - frac > 308i64) {
         return .None
     }
-    if !mant_zero {
-        let e = exp_field - frac.to_i64()
-        if e < -342i64 || e > 308i64 { return .None }
-    }
-    // std's exact parser rounds every finite decimal correctly and returns inf/0 for the
-    // out-of-range values the reference lets through inside the exponent window.
-    let v: f64 = try { std.num.parse_f64_bytes(d)? } catch { std.Malformed { .. } => return .None }
     if v != v { return .None }
     if neg && v == 0.0 { return .Some(std.f64.from_bits(0x8000_0000_0000_0000u64)) }
     .Some(v)

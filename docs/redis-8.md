@@ -121,7 +121,7 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream and key commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog and key commands.
 
 - `DUMP`, `RESTORE`, `RESTORE-ASKING` and `MIGRATE` are missing.
 - `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
@@ -129,6 +129,10 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.
 - An expired hash field or set member that nobody has removed yet still counts in Redis for a moment, for instance in the replies of `HLEN`, `SCARD`, `HDEL` and `SREM`. Pulse removes it before the command runs, and sends the `hexpired` or `sexpired` event then. `ZUNION` and its relatives refuse a set with expiring members, and in that moment only Redis still does.
 - `OBJECT ENCODING` can differ after `SDIFFSTORE`.
+- `GEOSEARCH` and the `GEORADIUS` family find places that Redis misses: near the poles, on the other side of the 180th meridian, and at exactly longitude 180 or latitude 85.05112878.
+- Without `ASC`, `DESC` or `COUNT`, geo searches return places in the order of their geohash. Redis leaves the order open. Places at the same distance can also swap, and `COUNT` with `ANY` can pick other places.
+- The last digit of a distance stored with `STOREDIST` differs in about 1 of 700 cases.
+- `PFDEBUG SIMD` only replies. `PFCOUNT` of several large values takes about 1.5 times as long as in Redis, and `PFMERGE` of them about twice as long.
 - `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed.
 - `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.

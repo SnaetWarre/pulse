@@ -672,6 +672,28 @@ pub fn Db.get(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails {
     .Some(text(db, i))
 }
 
+/// The string at `k`, to change in place.
+pub fn Db.str_mut(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    if db.entries[i].kind != .Str { fail WrongType {} }
+    touch(mut db, i)
+    let klen = db.entries[i].klen.to_u64()
+    let blob = db.entries[i].blob.view_of_mut()
+    .Some(blob[klen..blob.len()])
+}
+
+/// Makes `v` the string at `k`, which keeps its expiry.
+pub fn Db.str_put(mut db: Db, k: [u8], v: [u8], now: i64) fails { WrongType } {
+    if Db.find(mut db, k, now) is .Some(i) {
+        if db.entries[i].kind != .Str { fail WrongType {} }
+        db.entries[i].blob.truncate(k.len())
+        db.entries[i].blob.push_bytes(v)
+        touch(mut db, i)
+        return
+    }
+    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
+}
+
 priv fn parse_strict_i64(s: [u8]) -> Option<i64> {
     let n = s.len()
     if n == 0 { return .None }
@@ -1254,7 +1276,8 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64) -> Option<str> {
     if kind == .Str {
         let v = text(db, i)
         if is_redis_int(v) { return .Some("int") }
-        if k.len() + v.len() <= 41u64 { return .Some("embstr") }
+        // Redis makes a HyperLogLog by appending, which gives a raw string whatever its length.
+        if k.len() + v.len() <= 41u64 && !pulse.hll.is_valid(v) { return .Some("embstr") }
         return .Some("raw")
     }
     if kind == .List {

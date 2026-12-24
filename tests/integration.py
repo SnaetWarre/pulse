@@ -9,6 +9,7 @@ Run against a Pulse binary:
 
 import argparse
 import concurrent.futures
+import math
 import os
 import random
 import re
@@ -3318,6 +3319,96 @@ def set_expiry_cost_growth(ctx):
     for op in ("sismember", "sadd", "scard"):
         ratio = large[op] / small[op]
         ctx.check(op, ratio < 3.0, f"{op} grew {ratio:.2f}x ({small[op]}ns -> {large[op]}ns)")
+
+
+@test(
+    "geo_search_finds_every_place",
+    checks=("radius", "box", "order", "store"),
+    pulse_only=True,
+    timeout=60,
+)
+def geo_search_finds_every_place(ctx):
+    """Compares searches with the distance to every place, also around the poles and over 180 degrees."""
+    earth = 6372797.560856
+    rng = random.Random(8)
+
+    def dist(a, b):
+        u = math.sin((math.radians(b[1]) - math.radians(a[1])) / 2)
+        v = math.sin((math.radians(b[0]) - math.radians(a[0])) / 2)
+        return 2 * earth * math.asin(math.sqrt(u * u + math.cos(math.radians(a[1])) * math.cos(math.radians(b[1])) * v * v))
+
+    def in_box(c, p, width, height):
+        if earth * abs(math.radians(p[1]) - math.radians(c[1])) > height / 2:
+            return False
+        return dist((c[0], p[1]), p) <= width / 2
+
+    srv = ctx.start_pulse()
+    with ctx.conn(srv) as c:
+        spots = [(rng.uniform(-180, 180), rng.uniform(-85, 85)) for _ in range(1500)]
+        spots += [((rng.uniform(178, 182) + 180) % 360 - 180, rng.uniform(-20, 20)) for _ in range(500)]
+        spots += [(rng.uniform(-180, 180), rng.uniform(80, 85)) for _ in range(500)]
+        args = ["GEOADD", "g"]
+        for i, (lon, lat) in enumerate(spots):
+            args += [repr(lon), repr(lat), f"p{i}"]
+        c.command(*args)
+        names = [f"p{i}".encode() for i in range(len(spots))]
+        _, got = c.command("GEOPOS", "g", *names)
+        at = {n: (float(p[1][0][1]), float(p[1][1][1])) for n, p in zip(names, got[1])}
+        bad = {"radius": [], "box": [], "order": [], "store": []}
+        for i in range(300):
+            lon, lat = rng.choice(spots) if i % 2 else (rng.uniform(-180, 180), rng.uniform(-85, 85))
+            center = (lon, lat)
+            size = 10 ** rng.uniform(3.5, 7.2)
+            where = ("FROMLONLAT", repr(lon), repr(lat))
+            want = {n for n, p in at.items() if dist(center, p) <= size}
+            _, got = c.command("GEOSEARCH", "g", *where, "BYRADIUS", repr(size), "m", "ASC")
+            found = [x[1] for x in got[1]]
+            if set(found) != want or len(found) != len(want):
+                bad["radius"].append((center, size, len(found), len(want)))
+            far = [dist(center, at[n]) for n in found]
+            if any(b < a - 1e-3 for a, b in zip(far, far[1:])):
+                bad["order"].append((center, size))
+            _, got = c.command("GEOSEARCH", "g", *where, "BYRADIUS", repr(size), "m", "ASC", "COUNT", "7")
+            if [dist(center, at[x[1]]) for x in got[1]] != far[:7]:
+                bad["order"].append((center, size, "count"))
+            raw, _ = c.command("GEOSEARCHSTORE", "out", "g", *where, "BYRADIUS", repr(size), "m")
+            if raw != reply_int(len(want)) or c.command("ZCARD", "out")[0] != raw:
+                bad["store"].append((center, size, raw))
+            high = min(size, 1.5e7)
+            want = {n for n, p in at.items() if in_box(center, p, size, high)}
+            _, got = c.command("GEOSEARCH", "g", *where, "BYBOX", repr(size), repr(high), "m")
+            if {x[1] for x in got[1]} != want:
+                bad["box"].append((center, size, high, len(got[1]), len(want)))
+        for name, wrong in bad.items():
+            ctx.check(name, not wrong, f"{len(wrong)} of 300 searches: {wrong[:3]!r}")
+
+
+@test(
+    "aof_hyperloglog_restart",
+    checks=("counts", "same_bytes"),
+    pulse_only=True,
+    timeout=40,
+)
+def aof_hyperloglog_restart(ctx):
+    path = os.path.join(ctx.tmpdir, "hll.aof")
+    srv = ctx.start_pulse(aof=path)
+    keys = ("small", "large", "both", "copy")
+    with ctx.conn(srv) as c:
+        for i in range(0, 20000, 500):
+            c.command("PFADD", "large", *(f"e{j}" for j in range(i, i + 500)))
+        c.command("PFADD", "small", *(f"s{j}" for j in range(100)))
+        c.command("PFMERGE", "both", "small", "large")
+        c.command("PFMERGE", "copy", "small")
+        counts = [int(c.command("PFCOUNT", k)[1][1]) for k in keys]
+        close = [abs(n - want) <= want * 0.03 for n, want in zip(counts, (100, 20000, 20100, 100))]
+        union = int(c.command("PFCOUNT", "small", "large")[1][1])
+        ctx.check("counts", all(close) and union == counts[2], f"counts={counts} union={union}")
+        before = [c.command("GET", k)[0] for k in keys]
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        after = [c.command("GET", k)[0] for k in keys]
+        ctx.check("same_bytes", after == before, f"differs: {[k for k, a, b in zip(keys, after, before) if a != b]}")
 
 
 def main():
