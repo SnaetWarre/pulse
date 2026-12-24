@@ -23,6 +23,8 @@ import time
 REDIS_SERVER = None
 REDIS_CLI = None
 PULSE_BIN = None
+# "io_uring" or "epoll": what Pulse must use. None lets it choose.
+NETWORK = None
 EXCLUDED_PORTS = set(range(6379, 6391))
 MAX_REQUEST = 64 * 1024 * 1024
 MAX_ARGS = 1024 * 1024
@@ -204,6 +206,8 @@ class ServerProc:
         ]
         if self.aof is not None:
             args += ["--aof", self.aof]
+        if NETWORK == "epoll":
+            args.append("--epoll")
         args += self.extra_args
         return args
 
@@ -256,6 +260,8 @@ class ServerProc:
                         )
                     m = pattern.search(self.stderr_text())
                     if m:
+                        if NETWORK and f"pulse: using {NETWORK}\n" not in self.stderr_text():
+                            raise RuntimeError(f"pulse is not using {NETWORK}: {self.stderr_text()}")
                         self.ready_line = m.group(0)
                         self.ready_port = int(m.group(1))
                         if self.port == 0:
@@ -1950,6 +1956,36 @@ def protocol_half_close(ctx):
         ctx.check("all_ran", raw == reply_bulk(b"1"), f"got {raw!r}")
 
 
+@test("protocol_read_ahead", checks=("load", "replies"))
+def protocol_read_ahead(ctx):
+    """Above 4096 keys, Pulse looks ahead in a pipeline. Requests it can't look into must still work."""
+    srv = ctx.start_target()
+    n = 6000
+    with ctx.conn(srv) as c:
+        c.send(b"".join(resp("SET", f"k{i}", f"v{i}") for i in range(n)))
+        raw = c.read_exact(5 * n)
+        ctx.check("load", raw == b"+OK\r\n" * n)
+        reqs, want = [], []
+        for i in range(0, 3000, 5):
+            many = [f"f{i}-{j}" for j in range(12)]
+            reqs += [
+                resp("GET", f"k{i}"), resp("GET", f"none{i}"), f"GET k{i + 1}\r\n".encode(), b"*0\r\n",
+                resp("PING"), resp("ECHO", "e" * 5000), resp("RPUSH", f"list{i}", *many), resp("DEL", f"k{i + 2}"),
+                resp("GET", f"k{i + 2}"), resp("SET", f"k{i + 3}", "new"), resp("GET", f"k{i + 3}"), resp("GET", ""),
+            ]
+            want += [
+                reply_bulk(f"v{i}".encode()), b"$-1\r\n", reply_bulk(f"v{i + 1}".encode()),
+                b"+PONG\r\n", reply_bulk(b"e" * 5000), b":12\r\n", b":1\r\n",
+                b"$-1\r\n", b"+OK\r\n", reply_bulk(b"new"), b"$-1\r\n",
+            ]
+        data, expect = b"".join(reqs), b"".join(want)
+        sender = threading.Thread(target=lambda: [c.send(data[i:i + 7001]) for i in range(0, len(data), 7001)])
+        sender.start()
+        got = c.read_exact(len(expect))
+        sender.join()
+        ctx.check("replies", got == expect)
+
+
 @test("memory_partial_request_after_pipeline", checks=("rss_bounded",), pulse_only=True)
 def memory_partial_request_after_pipeline(ctx):
     """The start of an unfinished request must not keep a large input buffer alive."""
@@ -2851,9 +2887,12 @@ def main():
     group = ap.add_mutually_exclusive_group(required=True)
     group.add_argument("--reference", action="store_true", help="run portable tests against redis-server")
     group.add_argument("--pulse", metavar="BINARY", help="run against this Pulse binary")
+    ap.add_argument("--network", choices=("io_uring", "epoll"), help="fail unless Pulse uses this")
     ap.add_argument("--only", metavar="TEXT", help="run only tests whose name contains this")
     ns = ap.parse_args()
 
+    global NETWORK
+    NETWORK = ns.network
     check_tools(None if ns.reference else ns.pulse)
     # Sanity check the test registry.
     names = [t.name for t in TESTS]

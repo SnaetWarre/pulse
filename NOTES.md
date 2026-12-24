@@ -4,7 +4,7 @@ What we learned building Pulse. Read this before writing code here. Don't guess 
 
 ## Toolchain
 
-- Blood 0.0.20 (`blood --version` prints `#46d1449e`), pinned by `toolchain` in `package.blood`.
+- Blood 0.0.21 (`blood --version` prints `#ecd70744`), pinned by `toolchain` in `package.blood`.
 - Blood needs Clang 16+ (`$BLOOD_CC` or `clang` on `PATH`) and an x86-64-v3 CPU. We used Clang 18.1.3 on Ubuntu 24.04.
 - Look things up offline: `blood guide list`, `blood guide std`, `blood show std.sys.Net` (definition and docs), `blood map --sig 'std.VecDeque*'` (signatures by name).
 - Run one `blood` command at a time per checkout. A second one cancels the first (`superseded`), so use separate clones to run them in parallel.
@@ -12,7 +12,7 @@ What we learned building Pulse. Read this before writing code here. Don't guess 
 
 ## Networking and concurrency work
 
-A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served 100 concurrent clients 200 random binary messages each with no wrong bytes, and stopped cleanly on SIGINT through `std.sys.Signals`. The release binary was 364 KB. Pulse uses the same design, so the keyspace needs no locks.
+A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served 100 concurrent clients 200 random binary messages each with no wrong bytes, and stopped cleanly on SIGINT through `std.sys.Signals`. The release binary was 364 KB. Pulse is also one thread, so the keyspace needs no locks. It now prefers `io_uring` and keeps epoll for when that is missing.
 
 ## Patterns that compile
 
@@ -20,9 +20,9 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - `let` is mutable. Parameters borrow unless marked `mut` or `move`, and the call repeats the marker: `f(mut x, move y)`. A method receiver needs no marker.
 - `let .Some(i) = f() else { return }`, `if f() is .Some(v) { .. }`, `f() ?? 0`.
 - Catch a struct error with `std.sys.IoError { kind, .. } => kind is .WouldBlock`.
-- Copy a slice into an owner: `k.to_vec()`. Compare slices: `a.eq(b)`. `[u8]` fills from `b"a\x00\xff"`.
+- Copy a slice into an owner: `k.to_vec()`, but not on a hot path (see Performance). Compare slices: `a.eq(b)`. `[u8]` fills from `b"a\x00\xff"`.
 - To fill a `Vec<u8>` struct field from a byte literal, bind it first: `let t: Vec<u8> = b"xy"`.
-- Untrusted keys go in `std.SecureMap` (keyed SipHash). Plain `Map` has no seed. Look up by slice without allocating: `m.index_of_slice_opt(k)`, then `m.values_view()[i]` or `let vs = m.values_view_mut()` and `vs[i].field.push(..)`.
+- Untrusted keys go in `std.SecureMap` (keyed SipHash). Plain `Map` has no seed. The keyspace has its own table in `src/db.blood`, for speed. It must keep hashing with `db.key`. Look up by slice without allocating: `m.index_of_slice_opt(k)`, then `m.values_view()[i]` or `let vs = m.values_view_mut()` and `vs[i].field.push(..)`.
 - `SecureMap` keeps insertion order until a `remove`, which moves the last entry into the hole.
 - Take a non-`Copy` value out of a slot: `let c = std.mem.take(mut slots[i])`, then `let .Some(k) = move c else { .. }`.
 - Raw descriptors are sealed (`fd.raw` is refused). Register with `std.sys.Poll.register_fd(mut poll, fd.borrow(), ..)`. To keep sockets in a table, store `std.os.into_raw(move fd)` (`i32`) and wrap it for one call: `let f = std.os.from_raw(raw)` .. `let _ = std.os.into_raw(move f)`.
@@ -55,9 +55,27 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - kqueue can report a read and a write for one socket in a single batch, where epoll merges them. The model found that Pulse could then send replies before logging them. `handle_client` now leaves a client alone until the next batch once it has replies queued.
 - `blood lint` also prints advice about the `verify` package's own source. Ignore findings that name `.blood/pkgs` or `verify.`.
 
+## Performance
+
+- **Measure CPU time, not only instructions.** Cutting 40% of the instructions saved about 10% of the time with 100,000 keys. The rest was waiting for memory.
+- `[u8].to_vec()` copies byte by byte. Use `Vec.with_capacity(n)` and `push_bytes`.
+- Blood has no prefetch call. `Db.warm` gets the same effect: short loops of reads that don't depend on each other, so the CPU can wait for 16 keys at once. End with `black_box()`, or the compiler may drop the reads.
+- Keep `Limits` and offsets in local `u64`s that are compared with the buffer length first. The compiler then drops most bounds checks. `@overflow(wrap)` made the parser slower, because it hid those facts.
+- A `match` pattern can be a `const` only if it is a literal, so `cmd.blood` writes out its command keys and a test checks them.
+- `--opt 3` and `--lto full` changed CPU time by 0 to 8%. `--pgo generate` did not link here.
+- `std.sys.Uring.open` returns `.None` on Linux 6.8 with Blood 0.0.20. Blood 0.0.21 fixes it.
+
+## io_uring
+
+- Close a socket only after its receive and its send have both completed. `RingConn` tracks this, and `finished` is the only test for closing.
+- `push_send` takes the buffer. Pulse runs no commands for that client until it comes back, so there is never a second unsent buffer to keep in order.
+- `push_timeout` also completes when a later operation does. Pulse keeps timers to 100 ms, so an outdated one does no harm and needs no cancelling.
+- Receive buffers are shared: 128 of 16 KiB. When they run out, a receive ends with `ENOBUFS`. Pulse gives every buffer back and only then starts receives again, at the end of the turn.
+- Sends are queued only after the log is written, as in the epoll loop.
+
 ## Compiler limits and workarounds
 
-- **No in-place change of an enum payload.** `match v { .Str(s) => s.push_byte(x) }` is refused with `cannot_mutate_immutable_borrow: pattern binding in match holds a copy of the scrutinee`. Workaround: `pulse.db.Entry` is a struct with a `kind` and one field per kind, where lists and hashes are 0- or 1-element `Vec`s.
+- **No in-place change of an enum payload.** `match v { .Str(s) => s.push_byte(x) }` is refused with `cannot_mutate_immutable_borrow: pattern binding in match holds a copy of the scrutinee`. Workaround: `pulse.db.Entry` is a struct with a `kind`, a `blob` for the key and a string value, and a 0- or 1-element `Vec` for a list or hash.
 
   ```blood
   enum V { Str(Vec<u8>) }

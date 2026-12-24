@@ -1,0 +1,310 @@
+/// The io_uring server. It runs the same connection code as the epoll loop in server.blood, but
+/// the kernel receives and sends for it, so many clients share one system call.
+namespace pulse.server
+
+/// What a completion belongs to, kept above the socket number in its `user_data`.
+priv const OP_ACCEPT: u64 = 0
+priv const OP_RECV: u64 = 1
+priv const OP_SEND: u64 = 2
+priv const OP_CANCEL: u64 = 3
+priv const OP_SIGNAL: u64 = 4
+priv const OP_TIMEOUT: u64 = 5
+priv const FD_MASK: u64 = 0xffff_ffff
+/// The queue holds 512 operations and one client queues at most two at a time.
+priv const QUEUE_FULL: u32 = 480
+priv const ENOBUFS: i32 = 105
+priv const ECANCELED: i32 = 125
+
+priv fn op_data(op: u64, fd: i32) -> u64 {
+    (op << 32) | fd.to_u64()
+}
+
+/// A client and the operations the kernel holds for it. The socket stays open until both finish.
+priv struct RingConn {
+    c: Conn
+    receiving: bool = false
+    cancelling: bool = false
+    /// The ring owns the replies being sent. No commands run meanwhile, so `c.outbox` stays empty.
+    sending: bool = false
+    /// Where in those replies the send started.
+    sent_from: u64 = 0
+}
+
+/// Serves until SIGINT or SIGTERM. Returns false if this kernel can't run it, before serving anyone.
+priv fn serve_uring(
+    cfg: Config,
+    listener: std.os.Fd,
+    sig: std.sys.SignalWatcher,
+    mut db: pulse.db.Db,
+    mut aof: Option<pulse.aof.Aof>,
+    port: u16,
+) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(lnat) = std.sys.Net.native_fd(listener) else { return false }
+    let .Some(sig_fd) = std.sys.Signals.poll_fd(sig) else { return false }
+    let sig_raw = std.os.BorrowedFd.raw_fd(sig_fd)
+    let .Some(ring) = std.sys.Uring.open(lnat) else { return false }
+
+    let conns: Vec<RingConn> = Vec.with_capacity(64)
+    defer close_ring_conns(mut conns)
+    // Defers run last to first: the ring lets go of the sockets before they close.
+    defer std.sys.Uring.close(move ring)
+    if !push_signal(mut ring, sig_raw) || !ring.push_accept(lnat, op_data(OP_ACCEPT, 0)) {
+        return false
+    }
+    std.sys.Stdio.eprintln("pulse: using io_uring\npulse: ready on ${cfg.host.text()}:$port")
+
+    let lim = Limits {}
+    let client_count: u64 = 0
+    // Clients with something to send, receive or close, once this turn's changes are in the AOF.
+    let touched: Vec<i32> = Vec.with_capacity(256)
+    let accepting = true
+    let accept_failed = false
+    let watching_signals = true
+    let timer_set = false
+    let start_ns = std.sys.Clock.now()
+    let next_sweep = start_ns + SWEEP_NS
+    let next_sync = start_ns + SYNC_NS
+    let stopped = false
+
+    while !stopped {
+        let wait_for: u32 = if touched.len() > 0 { 0 } else { 1 }
+        if !timer_set {
+            match next_timeout(aof.is_some(), db.volatile, accept_failed, next_sweep, next_sync, std.sys.Clock.now()) {
+                .None => {},
+                .Some(0) => wait_for = 0,
+                // A completion can come before the timer starts and make something due earlier. The cap
+                // keeps that at most one sweep late.
+                .Some(delay) => if ring.push_timeout(if delay < SWEEP_NS { delay } else { SWEEP_NS }, op_data(OP_TIMEOUT, 0)) { timer_set = true } else { wait_for = 0 },
+            }
+        }
+        let rc = ring.submit_and_wait(wait_for)
+        if rc < 0 && rc != -std.os.EINTR && rc != -std.os.EBUSY && rc != -std.os.EAGAIN {
+            fail std.sys.io_of(-rc, "io_uring")
+        }
+        let now_ns = std.sys.Clock.now()
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+
+        if now_ns >= next_sweep {
+            if db.volatile > 0 {
+                let _ = db.sweep(now_ms, 20000)
+            }
+            next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
+            accept_failed = false
+        }
+
+        loop {
+            let done = ring.pop_cqe()
+            if !done.ok {
+                break
+            }
+            let op = done.user_data >> 32
+            let idx = done.user_data & FD_MASK
+            let more = (done.flags & std.sys.URING_CQE_F_MORE) != 0
+            if op == OP_RECV {
+                on_recv(mut ring, mut conns[idx], done, more, mut db, now_ms, lim)
+                queue_send(mut touched, mut conns[idx].c)
+            } else if op == OP_SEND {
+                on_send(mut ring, mut conns[idx], done.res, mut db, now_ms, lim)
+                queue_send(mut touched, mut conns[idx].c)
+            } else if op == OP_ACCEPT {
+                accepting = false
+                if done.res < 0 {
+                    accept_failed = true
+                } else if client_count >= MAX_CLIENTS {
+                    reject_client(done.res)
+                } else {
+                    let fd = done.res
+                    tune(ring, fd)
+                    while conns.len() <= fd.to_u64() {
+                        conns.push(RingConn { c: conn_dead() })
+                    }
+                    conns[fd.to_u64()] = RingConn { c: conn_new(fd) }
+                    client_count += 1
+                    queue_send(mut touched, mut conns[fd.to_u64()].c)
+                }
+            } else if op == OP_SIGNAL {
+                watching_signals = more
+                if std.sys.Signals.try_recv(sig)? is .Some(_) {
+                    stopped = true
+                }
+            } else if op == OP_TIMEOUT {
+                timer_set = false
+            }
+        }
+
+        if aof.is_some() {
+            append_aof(mut aof, mut db)?
+            if now_ns >= next_sync {
+                sync_aof(mut aof)?
+                next_sync = advance(next_sync, now_ns, SYNC_NS)
+            }
+        }
+        if stopped {
+            break
+        }
+
+        let left: u64 = 0
+        for i in 0..touched.len() {
+            let fd = touched[i]
+            let idx = fd.to_u64()
+            if ring.sq_pending_count() >= QUEUE_FULL {
+                let _ = ring.submit_and_wait(0)
+            }
+            if !settle_client(mut ring, mut conns[idx], lim) {
+                touched[left] = fd
+                left += 1
+                continue
+            }
+            conns[idx].c.queued = false
+            if finished(conns[idx]) {
+                close_raw(fd)
+                conns[idx] = RingConn { c: conn_dead() }
+                client_count -= 1
+            }
+        }
+        touched.truncate(left)
+        if !accepting && !accept_failed {
+            accepting = ring.push_accept(lnat, op_data(OP_ACCEPT, 0))
+            accept_failed = !accepting
+        }
+        if !watching_signals {
+            watching_signals = push_signal(mut ring, sig_raw)
+        }
+    }
+
+    if aof.is_some() {
+        sync_aof(mut aof)?
+    }
+    for i in 0..conns.len() {
+        if conns[i].c.fd >= 0 && !conns[i].sending {
+            let _ = flush(mut conns[i].c, lim)
+        }
+    }
+    true
+}
+
+priv fn on_recv(mut ring: std.sys.Uring, mut r: RingConn, done: std.sys.UringCqe, more: bool, mut db: pulse.db.Db, now: i64, lim: Limits) {
+    if !more {
+        r.receiving = false
+        r.cancelling = false
+    }
+    if (done.flags & std.sys.URING_CQE_F_BUFFER) != 0 {
+        let buf = (done.flags >> 16).to_u16()
+        if done.res > 0 && !r.c.closing {
+            ring.copy_buf_into(buf, done.res.to_u32(), mut r.c.inbox)
+        }
+        ring.recycle_buf(buf)
+    }
+    if done.res == 0 {
+        r.c.eof = true
+    } else if done.res < 0 {
+        // Out of buffers or cancelled: settle_client receives again if it should.
+        if done.res != -ENOBUFS && done.res != -ECANCELED && done.res != -std.os.EINTR && done.res != -std.os.EAGAIN {
+            drop_client(mut r)
+        }
+        return
+    }
+    run_client(mut r, mut db, now, lim)
+}
+
+priv fn on_send(mut ring: std.sys.Uring, mut r: RingConn, res: i32, mut db: pulse.db.Db, now: i64, lim: Limits) {
+    let buf = ring.take_send_buf()
+    r.sending = false
+    if res <= 0 {
+        drop_client(mut r)
+        return
+    }
+    let at = r.sent_from + res.to_u64()
+    if at < buf.len() {
+        r.c.outbox = move buf
+        r.c.out_at = at
+        return
+    }
+    if buf.cap() <= lim.output {
+        buf.clear()
+        r.c.outbox = move buf
+    }
+    r.c.paused = false
+    run_client(mut r, mut db, now, lim)
+}
+
+/// The connection is broken, so nobody will read its replies.
+priv fn drop_client(mut r: RingConn) {
+    r.c.closing = true
+    r.c.outbox = std.bytes.Bytes.new()
+    r.c.out_at = 0
+}
+
+priv fn run_client(mut r: RingConn, mut db: pulse.db.Db, now: i64, lim: Limits) {
+    // Unsent replies from a short send must go first, or they could grow without limit.
+    if r.sending || r.c.paused || r.c.closing || r.c.out_at > 0 {
+        return
+    }
+    process(mut r.c, mut db, now, lim)
+    if r.c.eof && !r.c.paused {
+        r.c.closing = true
+    }
+}
+
+/// Queues what the client needs next. Returns false if the ring had no room, to try again next turn.
+priv fn settle_client(mut ring: std.sys.Uring, mut r: RingConn, lim: Limits) -> bool needs { std.sys.Net } {
+    let fd = r.c.fd
+    let f = std.os.from_raw(fd)
+    let ok = true
+    if std.sys.Net.native_fd(f) is .Some(nat) {
+        if !r.sending && unsent(r.c) > 0 {
+            let from = r.c.out_at
+            let out = std.mem.replace(mut r.c.outbox, std.bytes.Bytes.new())
+            match ring.push_send(nat, move out, from, op_data(OP_SEND, fd)) {
+                .Queued => {
+                    r.sending = true
+                    r.sent_from = from
+                    r.c.out_at = 0
+                },
+                .Empty { buf } | .Full { buf } => {
+                    r.c.outbox = move buf
+                    ok = false
+                },
+            }
+        }
+        let busy = r.sending || r.c.paused
+        let want = !r.c.closing && !r.c.eof && (!busy || r.c.inbox.len() < lim.input)
+        if want && !r.receiving {
+            if ring.push_recv_mshot(nat, op_data(OP_RECV, fd)) { r.receiving = true } else { ok = false }
+        } else if !want && r.receiving && !r.cancelling {
+            if ring.push_cancel_recv(op_data(OP_RECV, fd), op_data(OP_CANCEL, fd)) { r.cancelling = true } else { ok = false }
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn finished(r: RingConn) -> bool {
+    r.c.closing && !r.sending && !r.receiving && unsent(r.c) == 0
+}
+
+priv fn push_signal(mut ring: std.sys.Uring, raw: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(raw)
+    let ok = false
+    if std.sys.Net.native_fd(f) is .Some(nat) {
+        ok = ring.push_poll_mshot(nat, op_data(OP_SIGNAL, 0))
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn tune(ring: std.sys.Uring, fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    if std.sys.Net.native_fd(f) is .Some(nat) {
+        ring.tune_tcp(nat)
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn close_ring_conns(mut conns: Vec<RingConn>) needs { std.sys.Net } {
+    for i in 0..conns.len() {
+        if conns[i].c.fd >= 0 {
+            close_raw(conns[i].c.fd)
+        }
+    }
+}

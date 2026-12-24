@@ -17,7 +17,7 @@ jobs:
       - name: Install Blood and Redis
         run: |
           curl -fsSLO https://github.com/anomalyco/blood/raw/d6cd9adce8456e9d58f76d82a2e7a7ff00c560d9/tools/install/install.sh
-          sh install.sh --version 0.0.20
+          sh install.sh --version 0.0.21
           rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           sudo apt-get update -q
@@ -29,4 +29,5 @@ jobs:
       - run: blood test
       - run: blood test --release
       - run: blood build pulse.main -o pulse
-      - run: python3 tests/integration.py --pulse ./pulse
+      - run: python3 tests/integration.py --pulse ./pulse --network io_uring
+      - run: python3 tests/integration.py --pulse ./pulse --network epoll

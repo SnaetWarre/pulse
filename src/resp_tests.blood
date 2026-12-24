@@ -178,6 +178,55 @@ test "finish and compact with a partial request pending" {
     assert gone2 == buf.len() && p.start == 0u64 && p.pos == 0u64
 }
 
+test "two digit bulk lengths and fallback cases" {
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_bytes(b"*2\r\n$16\r\n0123456789abcdef\r\n$64\r\n")
+    for i in 0..64u64 { body.push_byte(97u8) }
+    body.push_bytes(b"\r\n")
+    let p = Parser.new()
+    let view = body.view_of()
+    assert p.next(view) is .Ready
+    assert p.argc() == 2u64
+    assert p.arg(view, 0u64).eq(b"0123456789abcdef")
+    assert p.arg(view, 1u64).len() == 64u64
+    p.finish()
+
+    let three = std.bytes.Bytes.with_capacity(128u64)
+    three.push_bytes(b"*1\r\n$100\r\n")
+    for i in 0..100u64 { three.push_byte(98u8) }
+    three.push_bytes(b"\r\n")
+    let q = Parser.new()
+    let tview = three.view_of()
+    assert q.next(tview) is .Ready
+    assert q.argc() == 1u64
+    assert q.arg(tview, 0u64).len() == 100u64
+    q.finish()
+
+    assert bad_is(b"*1\r\n$01\r\nx\r\n", "Protocol error: invalid bulk length")
+    assert bad_is(b"*1\r\n$1x\r\nx\r\n", "Protocol error: invalid bulk length")
+}
+
+test "two digit request split at every byte" {
+    let src: Vec<u8> = b"*2\r\n$16\r\n0123456789abcdef\r\n$64\r\n"
+    let tail: Vec<u8> = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n"
+    let p = Parser.new()
+    let buf = std.bytes.Bytes.with_capacity(src.len() + tail.len())
+    for i in 0..src.len() + tail.len() {
+        if i < src.len() { buf.push_byte(src[i]) } else { buf.push_byte(tail[i - src.len()]) }
+        let view = buf.view_of()
+        let step = p.next(view)
+        if i + 1u64 < src.len() + tail.len() {
+            assert step is .Need
+            let gone = p.compact()
+            if gone > 0u64 { buf.consume(gone) }
+        } else {
+            assert step is .Ready
+            assert p.arg(view, 0u64).eq(b"0123456789abcdef")
+            assert p.arg(view, 1u64).len() == 64u64
+        }
+    }
+}
+
 test "multibulk length boundaries" {
     let p = Parser.new()
     assert p.next(b"*1048576\r\n") is .Need

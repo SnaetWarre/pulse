@@ -626,3 +626,77 @@ test "seeded random run against model recounts volatile" (seed: u64) {
         check_model(mut db, m, keys)
     }
 }
+
+priv fn roll(mut state: u64, n: u64) -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    state % n
+}
+
+/// Key `n`: some are empty, hold zero bytes, or are a prefix of another.
+priv fn odd_key(n: u64) -> Vec<u8> {
+    let k: Vec<u8> = []
+    for _i in 0..n % 5 { k.push(0) }
+    if n >= 5 { k.push_u64(n / 5) }
+    k
+}
+
+test "random changes leave the same keys as a plain map" (seed: u64) {
+    let db = Db.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let want: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let ends: Map<Vec<u8>, i64> = Map.new()
+    let rng = seed | 1
+    let now: i64 = 1000
+    for round in 0..60u64 {
+        // Rounds alternate between growing and shrinking.
+        let adds: u64 = if round % 2 == 0 { 8 } else { 2 }
+        for _step in 0..200u64 {
+            let k = odd_key(roll(mut rng, 900))
+            if roll(mut rng, 10) < adds {
+                let v: Vec<u8> = []
+                for _i in 0..roll(mut rng, 4) * roll(mut rng, 60) { v.push(roll(mut rng, 256).to_u8()) }
+                let end: i64 = if roll(mut rng, 4) == 0 { now + 1 + roll(mut rng, 40).to_i64() } else { 0 }
+                db.set(k, v, end)
+                let _ = want.insert(k.clone(), move v)
+                let _ = ends.insert(move k, end)
+            } else {
+                let gone = want.remove(k)
+                let _ = ends.remove(k)
+                assert db.remove(k, now) == (gone is .Some(_))
+            }
+        }
+        now += 10
+        let _ = db.sweep(now, 100_000)
+        let volatile: u64 = 0
+        for n in 0..900u64 {
+            let k = odd_key(n)
+            let end = ends.get(k) ?? 0
+            if end != 0 && end <= now {
+                let _ = want.remove(k)
+                let _ = ends.remove(k)
+            } else if end != 0 {
+                volatile += 1
+            }
+            let got = db.get(k, 0)?
+            if want.contains(k) {
+                let w: Vec<u8> = want.get(k)?
+                assert got is .Some(g) && g.eq(w.view_of())
+            } else {
+                assert got is .None
+            }
+        }
+        assert db.len() == want.len() && db.volatile == volatile
+    }
+}
+
+test "warm counts whole requests and changes nothing" {
+    let db = Db.new(std.crypto.SipKey.from_bytes([3; 16]))
+    for n in 0..5000u64 { db.set(odd_key(n), odd_key(n + 1), 0) }
+    let buf: Vec<u8> = b"*2\r\n$3\r\nGET\r\n$1\r\n7\r\n*1\r\n$4\r\nPING\r\n*2\r\n$3\r\nGET\r\n$0\r\n\r\n*2\r\n$3\r\nGE"
+    assert db.warm(buf, 0) == 3
+    assert db.warm(buf, buf.len()) == 0
+    assert db.warm(b"PING\r\n", 0) == 0
+    assert db.len() == 5000
+    for n in 0..5000u64 { assert db.get(odd_key(n), 10)? is .Some(v) && v.eq(odd_key(n + 1)) }
+}

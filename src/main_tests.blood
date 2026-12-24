@@ -7,6 +7,7 @@ test "parse_args defaults" {
             assert cfg.host == std.sys.Ipv4Addr.LOCALHOST
             assert cfg.port == 6379
             assert cfg.aof is .None
+            assert !cfg.epoll
         },
         _ => assert false,
     }
@@ -66,6 +67,11 @@ test "parse_args aof and flags" {
                 assert false
             }
         },
+        _ => assert false,
+    }
+    let epoll: Vec<str> = ["--epoll", "--port", "0"]
+    match parse_args(epoll) {
+        .Run(cfg) => assert cfg.epoll && cfg.port == 0,
         _ => assert false,
     }
     let help: Vec<str> = ["--help"]

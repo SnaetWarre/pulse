@@ -818,3 +818,30 @@ test "replaying a journal reproduces contents" {
     assert replay_all(mut dst2, with_flush.view_of())
     expect(mut dst2, rq(["DBSIZE"]), later, b":0\r\n")
 }
+
+test "command constants match their names" {
+    assert name_key("GET") == GET && name_key("get") == GET
+    assert name_key("SET") == SET && name_key("set") == SET
+    assert name_key("DEL") == DEL && name_key("del") == DEL
+    assert name_key("TTL") == TTL && name_key("ttl") == TTL
+    assert name_key("PING") == PING && name_key("ping") == PING
+    assert name_key("ECHO") == ECHO && name_key("echo") == ECHO
+    assert name_key("QUIT") == QUIT && name_key("quit") == QUIT
+    assert name_key("INCR") == INCR && name_key("incr") == INCR
+    assert name_key("DECR") == DECR && name_key("decr") == DECR
+    assert name_key("LPOP") == LPOP && name_key("lpop") == LPOP
+    assert name_key("RPOP") == RPOP && name_key("rpop") == RPOP
+    assert name_key("HSET") == HSET && name_key("hset") == HSET
+    assert name_key("HGET") == HGET && name_key("hget") == HGET
+    assert name_key("HDEL") == HDEL && name_key("hdel") == HDEL
+    assert name_key("POST") == POST && name_key("post") == POST
+    assert name_key("LPUSH") == LPUSH && name_key("lpush") == LPUSH
+    assert name_key("RPUSH") == RPUSH && name_key("rpush") == RPUSH
+    assert name_key("EXPIRE") == EXPIRE && name_key("expire") == EXPIRE
+    assert name_key("EXISTS") == EXISTS && name_key("exists") == EXISTS
+    assert name_key("DBSIZE") == DBSIZE && name_key("dbsize") == DBSIZE
+    assert name_key("LRANGE") == LRANGE && name_key("lrange") == LRANGE
+    assert name_key("PERSIST") == PERSIST && name_key("persist") == PERSIST
+    assert name_key("FLUSHDB") == FLUSHDB && name_key("flushdb") == FLUSHDB
+    assert name_key("HGETALL") == HGETALL && name_key("hgetall") == HGETALL
+}

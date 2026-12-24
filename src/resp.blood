@@ -33,7 +33,7 @@ pub struct Parser {
     left: u64 = 0
     /// Length of the argument whose `$` line has been read, else `.None`.
     bulk: Option<u64> = .None
-    /// Arguments so far, with offsets relative to `start`.
+    /// Arguments so far, with offsets into the buffer view.
     args: Vec<std.bytes.Span> = []
 }
 
@@ -130,8 +130,90 @@ priv fn expected_dollar(got: u8) -> str {
     b.to_str() ?? "Protocol error: expected '$', got '?'"
 }
 
+@derive(Copy)
+priv enum Fast {
+    Done
+    Miss
+}
+
+/// One pass over a complete multibulk request with at most nine arguments.
+/// Anything else, including a request split across reads, falls back to the general parser for
+/// the exact reply.
+@inline
+priv fn fast_multibulk(mut p: Parser, buf: [u8]) -> Fast {
+    let n: u64 = buf.len()
+    let start: u64 = p.pos
+    if n - start < 4u64 { return .Miss }
+    let c1 = buf[start + 1u64]
+    if c1 < 49u8 || c1 > 57u8 { return .Miss }
+    if buf[start + 2u64] != 13u8 || buf[start + 3u64] != 10u8 { return .Miss }
+    let argc: u64 = (c1 - 48u8).to_u64()
+    if n < 5u64 { return .Miss }
+    let header_limit: u64 = n - 5u64
+    let data_limit: u64 = n - 2u64
+    let i: u64 = start + 4u64
+    let k: u64 = 0u64
+    while k < argc {
+        if i > header_limit || buf[i] != 36u8 { return .Miss }
+        let w: u32 = std.bytes.load_u32_le(buf, i + 1u64)
+        let d0: u32 = w & 0xFFu32
+        if d0 < 48u32 || d0 > 57u32 { return .Miss }
+        let len: u64 = 0u64
+        let data_start: u64 = 0u64
+        if ((w >> 8u32) & 0xFFu32) == 13u32 {
+            if ((w >> 16u32) & 0xFFu32) != 10u32 { return .Miss }
+            len = (d0 - 48u32).to_u64()
+            data_start = i + 4u64
+        } else {
+            let d1: u32 = (w >> 8u32) & 0xFFu32
+            if d0 == 48u32 || d1 < 48u32 || d1 > 57u32 { return .Miss }
+            len = (d0 - 48u32).to_u64() * 10u64 + (d1 - 48u32).to_u64()
+            data_start = i + 5u64
+            if (w >> 16u32) != 0x0A0Du32 {
+                // Eight digits are enough for any length `max` allows.
+                let j: u64 = i + 3u64
+                while j < n && j < i + 9u64 && buf[j] >= 48u8 && buf[j] <= 57u8 {
+                    len = len * 10u64 + (buf[j] - 48u8).to_u64()
+                    j += 1u64
+                }
+                if j > data_limit || buf[j] != 13u8 || buf[j + 1u64] != 10u8 { return .Miss }
+                data_start = j + 2u64
+            }
+        }
+        let data_end: u64 = data_start + len
+        if data_end > data_limit || buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 { return .Miss }
+        p.args.push(std.bytes.Span {
+            off: data_start.to_u32(),
+            len: len.to_u32(),
+        })
+        i = data_end + 2u64
+        k += 1u64
+    }
+    if i - start > p.max { return .Miss }
+    p.pos = i
+    .Done
+}
+
 /// Parses on from `pos`. Empty requests (`*0`, `*-1`, a blank line) are skipped, as Redis does.
 pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
+    if p.left == 0u64 && p.args.len() == 0u64 && p.bulk is .None {
+        let pos = p.pos
+        if pos < buf.len() && buf[pos] == 42u8 {
+            if fast_multibulk(mut p, buf) is .Done { return .Ready }
+            p.args.clear()
+        }
+    }
+    slow_next(mut p, buf)
+}
+
+/// Parses the request at `pos` if it is a whole array of at most nine arguments. A quick look for
+/// `Db.warm`, which may skip anything else.
+pub fn Parser.whole(mut p: Parser, buf: [u8]) -> bool {
+    p.pos < buf.len() && buf[p.pos] == 42u8 && fast_multibulk(mut p, buf) is .Done
+}
+
+@cold
+priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
     loop {
         if p.left > 0u64 {
             if p.bulk is .Some(len) {
@@ -142,8 +224,7 @@ pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
                 if buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 {
                     return .Bad("Protocol error: expected CRLF after bulk")
                 }
-                let off: u64 = p.pos - p.start
-                p.args.push(std.bytes.Span { off: off.to_u32(), len: len.to_u32() })
+                p.args.push(std.bytes.Span { off: p.pos.to_u32(), len: len.to_u32() })
                 p.pos = data_end + 2u64
                 p.bulk = .None
                 p.left -= 1u64
@@ -219,7 +300,7 @@ pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
                                 }
                                 let abs: u64 = p.pos + s
                                 p.args.push(std.bytes.Span {
-                                    off: (abs - p.start).to_u32(),
+                                    off: abs.to_u32(),
                                     len: (i - s).to_u32(),
                                 })
                             }
@@ -242,7 +323,7 @@ pub fn Parser.argc(p: Parser) -> u64 { p.args.len() }
 /// Argument `i` of the ready request, viewed in `buf`.
 pub fn Parser.arg(p: Parser, buf: [u8], i: u64) -> [u8] from { buf } {
     let s = p.args[i]
-    let from = p.start + s.off.to_u64()
+    let from = s.off.to_u64()
     buf[from..from + s.len.to_u64()]
 }
 
@@ -256,61 +337,107 @@ pub fn Parser.finish(mut p: Parser) {
 /// its buffer (`Bytes.consume`).
 pub fn Parser.compact(mut p: Parser) -> u64 {
     let gone = p.start
+    // Without this, every read of a request with a million arguments would walk all of them.
+    if gone == 0 { return 0 }
     p.pos -= gone
     p.start = 0
+    let i: u64 = 0u64
+    while i < p.args.len() {
+        let s = p.args[i]
+        p.args[i] = std.bytes.Span {
+            off: (s.off.to_u64() - gone).to_u32(),
+            len: s.len,
+        }
+        i += 1u64
+    }
     gone
 }
 
 /// `+text\r\n`. `text` must hold no CR or LF.
-pub fn simple(mut out: std.bytes.Bytes, text: str) {
+@inline(always)
+pub fn simple(mut out: std.bytes.Bytes, text: [u8]) {
+    if text.len == 2u64 && text[0] == 79u8 && text[1] == 75u8 {
+        out.push_bytes(b"+OK\r\n")
+        return
+    }
+    if text.len == 4u64 && text[0] == 80u8 && text[1] == 79u8 && text[2] == 78u8 && text[3] == 71u8 {
+        out.push_bytes(b"+PONG\r\n")
+        return
+    }
     out.push_byte(43u8)
-    out.push_str(text)
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    out.push_bytes(text)
+    out.push_u16_le(0x0a0du16)
 }
 
 /// `-text\r\n`, where `text` starts with its error code. CR and LF in `text` become spaces.
 pub fn error(mut out: std.bytes.Bytes, text: [u8]) {
     out.push_byte(45u8)
-    let i: u64 = 0u64
-    while i < text.len() {
+    let n: u64 = text.len
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
         let c = text[i]
-        if c == 13u8 || c == 10u8 { out.push_byte(32u8) } else { out.push_byte(c) }
+        if c == 13u8 || c == 10u8 {
+            if i > start { out.push_bytes(text[start..i]) }
+            out.push_byte(32u8)
+            start = i + 1u64
+        }
         i += 1u64
     }
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    if start < n { out.push_bytes(text[start..n]) }
+    out.push_u16_le(0x0a0du16)
+}
+
+@inline(always)
+priv fn push_dec(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10u64 {
+        out.push_byte(48u8 + n.to_u8())
+        return
+    }
+    if n < 100u64 {
+        let q: u64 = n / 10u64
+        let pair: u16 = (48u64 + q + ((48u64 + n - q * 10u64) << 8)).to_u16()
+        out.push_u16_le(pair)
+        return
+    }
+    out.push_u64(n)
 }
 
 /// `:n\r\n`
+@inline(always)
 pub fn integer(mut out: std.bytes.Bytes, n: i64) {
     out.push_byte(58u8)
-    out.push_i64(n)
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    if n >= 0i64 {
+        push_dec(mut out, n.to_u64())
+    } else {
+        out.push_byte(45u8)
+        push_dec(mut out, std.i64.unsigned_abs(n))
+    }
+    out.push_u16_le(0x0a0du16)
 }
 
 /// `$len\r\ndata\r\n`
+@inline(always)
 pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {
     out.push_byte(36u8)
-    out.push_u64(data.len())
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    push_dec(mut out, data.len())
+    out.push_u16_le(0x0a0du16)
     out.push_bytes(data)
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    out.push_u16_le(0x0a0du16)
 }
 
 /// `$-1\r\n`
+@inline(always)
 pub fn null_bulk(mut out: std.bytes.Bytes) { out.push_bytes(b"$-1\r\n") }
 
 /// `*-1\r\n`
+@inline(always)
 pub fn null_array(mut out: std.bytes.Bytes) { out.push_bytes(b"*-1\r\n") }
 
 /// `*n\r\n`; the caller then writes `n` replies.
+@inline(always)
 pub fn array(mut out: std.bytes.Bytes, n: u64) {
     out.push_byte(42u8)
-    out.push_u64(n)
-    out.push_byte(13u8)
-    out.push_byte(10u8)
+    push_dec(mut out, n)
+    out.push_u16_le(0x0a0du16)
 }
