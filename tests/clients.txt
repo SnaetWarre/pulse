@@ -950,7 +950,7 @@ a CLIENT GETREDIR
 a RESET
 a CLIENT TRACKINGINFO
 
-# Publish by hand, subscribers.
+# Only the client redirected to hears of it.
 b SUBSCRIBE __redis__:invalidate
 d SUBSCRIBE __redis__:invalidate
 d PSUBSCRIBE *

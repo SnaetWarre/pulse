@@ -890,6 +890,7 @@ priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
     // What expired between two commands is nobody's doing.
     ctx.actor = 0
     ctx.drain_expired()
+    if ctx.track.grew() { pulse.track.make_room(mut ctx) }
     if ctx.pause_until_ms != 0 && ctx.pause_until_ms <= now_ms {
         ctx.end_pause()
         // Before anyone's time is up, the keys that came during the pause go to those who wait for them.
@@ -1009,7 +1010,8 @@ priv fn deliver(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>
 
 /// Sees to a client that just got something it didn't ask for now.
 priv fn pushed(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, lim: Limits) {
-    if unsent(c) + c.in_flight > lim.behind { drop_client(mut c) }
+    // As in Redis, only subscribers have a limit. Any other client may be reading a large reply.
+    if unsent(c) + c.in_flight > lim.behind && ctx.is_subscriber(c.session.slot) { drop_client(mut c) }
     if c.sending || c.write_wanted { record(mut c, mut ctx, false) }
     queue_send(mut list, mut c)
 }

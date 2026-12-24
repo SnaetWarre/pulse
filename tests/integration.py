@@ -1503,7 +1503,7 @@ def run_client_script(srv, lines, wait):
             if data:
                 # Client numbers differ, and so do idle times by some milliseconds.
                 data = re.sub(rb"(\r\nid\r\n):\d+", rb"\1:N", data)
-                for number in numbers.values():
+                for number in numbers.values() if re.search(rb"redirect|redir-broken", data) or "GETREDIR" in line else ():
                     data = data.replace(b":%s\r\n" % number.encode(), b":N\r\n")
                 got[name] = re.sub(rb":[3-9]\d\d\r\n:1\r\n$", rb":IDLE\r\n:1\r\n", data)
         return got
@@ -1772,6 +1772,28 @@ def client_registry(ctx):
         left.append(tracking_stats(a)[2])
         topics = [a.command("PUBSUB", *q)[0] for q in (("CHANNELS",), ("SHARDCHANNELS",), ("NUMPAT",))]
         ctx.check("empty", left == [1, 0, 0, 0, 0, 0] and topics == [b"*0\r\n", b"*0\r\n", b":0\r\n"], f"{left} {topics}")
+
+
+@test("tracker_behind", checks=("whole", "after"), timeout=60)
+def tracker_behind(ctx):
+    """A client that reads a large reply slowly keeps its connection when a key it tracks changes."""
+    srv = ctx.start_target()
+    size = 40 << 20
+    for mode in ((), ("BCAST",)):
+        with ctx.conn(srv) as a, ctx.conn(srv, timeout=20) as slow:
+            a.command("SET", "large", b"x" * size)
+            slow.command("HELLO", "3")
+            slow.command("CLIENT", "TRACKING", "ON", *mode)
+            slow.command("GET", "k")
+            slow.send(resp("GET", "large"))
+            time.sleep(0.3)
+            a.command("SET", "k", "1")
+            head = b"$%d\r\n" % size
+            got = slow.read_exact(len(head) + size + 2)
+            ctx.check("whole", got == head + b"x" * size + b"\r\n", f"{mode} {got[:40]!r}")
+            want = b">2\r\n$10\r\ninvalidate\r\n*1\r\n$1\r\nk\r\n"
+            got = slow.read_exact(len(want))
+            ctx.check("after", got == want, f"{mode} {got!r}")
 
 
 @test("subscriber_behind", checks=("in_order", "dropped", "alive"), pulse_only=True, timeout=60)

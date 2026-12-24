@@ -47,6 +47,8 @@ pub struct Table {
     pub items: u64 = 0
     /// `tracking-table-max-keys`, 0 for no limit.
     pub max_keys: u64 = 1000000
+    /// Keys that came into `readers` since `make_room` last ran.
+    added: u64 = 0
     audiences: std.SecureMap<Vec<u8>, Audience>
     /// The lengths of the prefixes in `audiences`, and how many have each.
     lengths: Vec<(u64, u64)> = []
@@ -82,6 +84,14 @@ pub fn Table.prefixes(t: Table) -> u64 { t.audiences.len() }
 /// Whether a change of some key matters to anyone.
 @inline(always)
 pub fn Table.active(t: Table) -> bool { t.readers.len() + t.audiences.len() > 0 }
+
+/// Whether `make_room` has something to do.
+@inline(always)
+pub fn Table.grew(t: Table) -> bool { t.added > 0 || t.too_full() }
+
+/// Whether `readers` holds more keys than it may.
+@inline(always)
+fn Table.too_full(t: Table) -> bool { t.max_keys != 0 && t.readers.len() > t.max_keys }
 
 /// Where `sid` is in a list ordered by id, or belongs.
 priv fn place(who: Vec<Who>, sid: u64) -> u64 {
@@ -168,6 +178,7 @@ pub fn remember(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Pa
         let .Some(t) = ctx.track.readers.index_of_slice_opt(name) else {
             ctx.track.readers.insert(name.to_vec(), [who])
             ctx.track.items += 1
+            ctx.track.added += 1
             continue
         }
         let here = ctx.track.readers.values_view_mut()
@@ -176,15 +187,22 @@ pub fn remember(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Pa
         here[t].insert(at, who) ?? ()
         ctx.track.items += 1
     }
-    make_room(mut ctx)
 }
 
+/// The least that `make_room` forgets at once, if there is that much too much.
+priv const ROOM_STEP: u64 = 2000
+
 /// Forgets random keys while there are more than `max_keys`. Their readers hear of it as of a change.
+/// The server does this once in a turn. A step forgets more than was added since the last one, so the
+/// table shrinks to a lower limit without holding everyone up.
 pub fn make_room(mut ctx: pulse.ctx.Ctx) {
-    while ctx.track.max_keys != 0 && ctx.track.readers.len() > ctx.track.max_keys {
+    let left = ctx.track.added + ROOM_STEP
+    ctx.track.added = 0
+    while left > 0 && ctx.track.too_full() {
         let i = ctx.rand() % ctx.track.readers.len()
         let name = ctx.track.readers.keys_view()[i].clone()
         forget(mut ctx, name.view_of(), 0)
+        left -= 1
     }
 }
 

@@ -124,7 +124,8 @@ Messages, expired-key events and waiting clients are served between two commands
 Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub and `CLIENT` commands.
 
 - `MIGRATE` is missing.
-- After `CONFIG SET tracking-table-max-keys` lowers the limit, clients hear about the keys that no longer fit at once. In Redis that happens with the next command.
+- When `CLIENT TRACKING` remembers more than `tracking-table-max-keys` keys, Pulse forgets some at the start of a turn of its event loop, and Redis before the next command. A client with `NOLOOP` always hears of that in Pulse. In Redis it doesn't when its own command came next.
+- A hash field that expired but is still there is removed by any hash command in Pulse, and tracking clients hear of the key then. In Redis some commands leave it, and clients hear of it when the server cleans up.
 - After `FLUSHALL` or `FLUSHDB`, Redis can reply one turn of its event loop later. Messages of `CLIENT TRACKING` in `BCAST` mode, which come at the end of a turn, can then come before the reply instead of after it.
 - `CLIENT LIST` gives the sizes of Pulse's own buffers. The fields that describe memory Pulse doesn't have (`argv-mem`, `multi-mem`, `oll`, `omem`) are 0, and `avg-pipeline-len-sum` counts commands that ran.
 - A pause ends on time in Pulse, and up to 0.1 seconds late in Redis. A key or hash field that expires during a pause is still counted by `DBSIZE` and `HLEN` in Redis, and no longer in Pulse once a command touched it. Its event comes after the pause in both.
