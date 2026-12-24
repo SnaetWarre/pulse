@@ -112,8 +112,8 @@ priv fn serve_uring(
                 accepting = false
                 if done.res < 0 {
                     accept_failed = true
-                } else if client_count >= ctx.max_clients {
-                    reject_client(done.res)
+                } else if refusal(mut ctx, done.res, client_count) is .Some(why) {
+                    reject_client(done.res, why)
                 } else {
                     let fd = done.res
                     tune(ring, fd)

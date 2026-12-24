@@ -86,3 +86,10 @@ test "the words of a line" {
     assert shown(b"it''") == "it"
     assert shown(b"'\\'' x") == "'|x"
 }
+
+test "options: a path seen from a directory" {
+    assert pulse.config.absolute("./", "/a/b") == "/a/b"
+    assert pulse.config.absolute("../c//d/.", "/a/b") == "/a/c/d"
+    assert pulse.config.absolute("/x/../../y", "/a") == "/y"
+    assert pulse.config.absolute("..", "/a") == "/"
+}

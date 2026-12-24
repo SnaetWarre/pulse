@@ -158,7 +158,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let laddr = make_laddr(ctx.host, port)
     ctx.config_file = if cfg.file.len == 0 || cfg.file.starts_with("/") { cfg.file.clone() } else { "${ctx.process.dir}/${cfg.file}" }
     let _ = ctx.config_set(b"dir", ctx.process.dir.clone())
-    for (name, value) in cfg.values { let _ = ctx.config_set(std.bytes.of_str(name), value) }
+    for (name, value) in cfg.values {
+        let _ = ctx.config_set(std.bytes.of_str(name), if name == "dir" { pulse.config.absolute(value, ctx.process.dir) } else { value.clone() })
+    }
     let _ = ctx.config_set(b"bind", ctx.host.clone())
     let _ = ctx.config_set(b"port", "$port")
     let _ = ctx.config_set(b"databases", "${cfg.databases}")
@@ -238,8 +240,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
                             break
                         },
                         .Client(fd) => {
-                            if client_count >= ctx.max_clients {
-                                reject_client(fd)
+                            if refusal(mut ctx, fd, client_count) is .Some(why) {
+                                reject_client(fd, why)
                             } else {
                                 let ok = try {
                                     std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: fd.to_u64() }, std.sys.Interest.of(.Readable))?
@@ -682,10 +684,20 @@ priv fn close_registered(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll
     close_raw(fd)
 }
 
-priv fn reject_client(fd: i32) needs { std.sys.Net } {
+priv const PROTECTED: str = "-DENIED Redis is running in protected mode because protected mode is enabled and no password is set for the default user. In this mode only clients on the same machine can connect. To allow others, set a password with 'requirepass', or turn this off with 'protected-mode no'. Without a password anyone who reaches the port can read and delete everything.\r\n"
+
+/// Why a client that just connected can't stay, or nothing.
+priv fn refusal(mut ctx: pulse.ctx.Ctx, fd: i32, clients: u64) -> Option<str> needs { std.os.Libc } {
+    let full = clients >= ctx.max_clients
+    if !full && (ctx.password_set || sock_text(fd, false, "127.").starts_with("127.") || (ctx.config_get(b"protected-mode") ?? "yes") == "no") { return .None }
+    ctx.refused += 1
+    .Some(if full { "-ERR max number of clients reached\r\n" } else { PROTECTED })
+}
+
+priv fn reject_client(fd: i32, why: str) needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     let _ = try {
-        std.sys.Net.send(f, b"-ERR max number of clients reached\r\n")?
+        std.sys.Net.send(f, std.bytes.of_str(why))?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -1035,7 +1047,7 @@ priv fn deliver(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>
 
 /// Sees to a client that just got something it didn't ask for now.
 priv fn pushed(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, lim: Limits) {
-    // As in Redis, only subscribers and clients with MONITOR have a limit. Any other client may be reading a large reply.
+    // Only subscribers and clients with MONITOR have a limit. Any other client may be reading a large reply.
     if unsent(c) + c.in_flight > lim.behind && (c.session.monitor || ctx.is_subscriber(c.session.slot)) { drop_client(mut c) }
     if c.sending || c.write_wanted { record(mut c, mut ctx, false) }
     queue_send(mut list, mut c)

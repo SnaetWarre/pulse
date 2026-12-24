@@ -73,7 +73,7 @@ It refuses a setting that asks for something it can't do yet, such as `appendonl
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
 > [!CAUTION]
-> Pulse has no password and no TLS. Anyone who can reach the port can read and delete everything, so keep it on `127.0.0.1` or a network you trust.
+> Pulse has no TLS, and no password unless you set `--requirepass`. Without a password it accepts only clients on the same machine, as Redis does. `--protected-mode no` turns that off, and then anyone who can reach the port can read and delete everything.
 
 ## Commands
 
@@ -175,7 +175,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - A client that sends commands without reading the replies can queue at least 32 MiB of commands. After that, Pulse stops reading from it until it catches up.
 - The commands queued by `MULTI` have no size limit.
 - The append-only file does not mark where a transaction starts and ends. If a crash cuts off the end of the file inside one, the restart brings back the first part of that transaction.
-- A subscriber that falls more than 32 MiB behind is disconnected.
+- A subscriber, or a client with `MONITOR`, that falls more than 32 MiB behind is disconnected.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
 - When the number of keys outgrows the key table, Pulse rebuilds it in one go. At about 1.5 million keys that stopped every client for about 0.13 seconds in our test. Redis spreads this work out.

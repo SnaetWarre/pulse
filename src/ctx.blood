@@ -384,6 +384,8 @@ pub struct Ctx {
     pub loading: bool = false
     pub shutdown: bool = false
     pub requirepass: str = ""
+    /// Clients that connected and could not stay.
+    pub refused: u64 = 0
     pub override: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Keyspace events emitted since the last drain.
     pub event_count: u64 = 0

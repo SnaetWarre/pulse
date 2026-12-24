@@ -24,10 +24,14 @@ pub struct Hotkeys {
     all: Tally = Tally {}
     pub counted: Tally = Tally {}
     keys: Option<std.SecureMap<Vec<u8>, Tally>> = .None
+    /// How long the names in `keys` are together.
+    held: u64 = 0
 }
 
 /// More keys than this are not remembered at once. Then those that took least are forgotten.
 const MOST_KEYS: u64 = 8192
+/// The same for the length of their names together. A name of more than an eighth of this is not remembered.
+const MOST_BYTES: u64 = 8_388_608
 
 const HELP: [str; 24] = [
     "HOTKEYS <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
@@ -162,20 +166,30 @@ pub fn note(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], id: u64, us
             let all = m.values_view_mut()
             all[at] = Tally { us: all[at].us + share.us, bytes: all[at].bytes + share.bytes }
         } else {
-            if m.len() >= MOST_KEYS { thin(mut m, ctx.db.key) }
+            if key.len() > MOST_BYTES / 8 { continue }
+            if m.len() >= MOST_KEYS || ctx.hot.held + key.len() > MOST_BYTES { ctx.hot.held = thin(mut m, ctx.db.key) }
             m.insert(key.to_vec(), share)
+            ctx.hot.held += key.len()
         }
     }
     ctx.hot.keys = .Some(m)
 }
 
-/// Keeps the quarter that took most time and the quarter with most traffic.
-fn thin(mut m: std.SecureMap<Vec<u8>, Tally>, key: std.crypto.SipKey) {
+/// Keeps up to a quarter that took most time and a quarter with most traffic. Gives the length of their names.
+fn thin(mut m: std.SecureMap<Vec<u8>, Tally>, key: std.crypto.SipKey) -> u64 {
+    let held: u64 = 0
     let kept = std.SecureMap.with_key<Vec<u8>, Tally>(key)
     for net in [false, true] {
-        for (k, t) in top(m, net, MOST_KEYS / 4) { kept.insert(k.clone(), t) }
+        let most = held + MOST_BYTES / 4
+        for (k, t) in top(m, net, MOST_KEYS / 4) {
+            if held + k.len() > most { break }
+            if kept.index_of_slice_opt(k.view_of()) is .Some(_) { continue }
+            kept.insert(k.clone(), t)
+            held += k.len()
+        }
     }
     let _ = std.mem.replace(mut m, kept)
+    held
 }
 
 /// The `n` keys that took most, first the one with the most.

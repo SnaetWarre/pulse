@@ -201,14 +201,15 @@ priv fn finish(mut ctx: pulse.ctx.Ctx, mut run: Run, ses: pulse.ctx.Session, p: 
 
 /// Counts command `id`, which took `ns`. If it blocks it counts when its wait ends.
 pub fn ran_alone(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, ns: u64, reply: [u8]) {
+    let waited = ctx.clients[ses.slot].spent > 0
     let all = ns + ctx.clients[ses.slot].spent
     ctx.clients[ses.slot].spent = if ses.blocked { all } else { 0 }
     if ses.blocked { return }
     count(mut ctx, id, 1, all)
     if reply.len() > 0 && reply[0] == '-' { count_failure(mut ctx, id, reply) }
     let us = all / 1000
-    // A wait that ends with nothing took no time.
-    if ctx.hot.active && ns > 0 { pulse.hotkeys.note(mut ctx, p, buf, id, us, p.pos - p.start + reply.len()) }
+    // As in Redis, a command that had to wait doesn't count here.
+    if ctx.hot.active && !waited { pulse.hotkeys.note(mut ctx, p, buf, id, us, p.pos - p.start + reply.len()) }
     if ctx.stats.slow_us >= 0 && us >= ctx.stats.slow_us.to_u64() && pulse.table.FLAGS[id] & pulse.table.FLAG_SKIP_SLOWLOG == 0 {
         log_slow(mut ctx, ses, p, buf, id, us)
     }

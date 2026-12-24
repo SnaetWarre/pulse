@@ -1791,6 +1791,11 @@ def hotkeys(ctx):
                      "START METRICS 2 net CPU COUNT 3", "START", "RESET"):
             both("start", "HOTKEYS", *args.split(" "))
         for c in conns:
+            with Conn(*c.sock.getpeername()) as waiting:
+                waiting.send(resp("BLPOP", "waited", "0"))
+                wait_until(lambda: b"blocked_clients:1" in c.command("INFO", "clients")[1][1])
+                c.command("RPUSH", "waited", "1")
+                waiting.read_reply_raw()
             for command in ("SET a 1", "GET a", "MSET a 1 b 22 c 333", "MGET a a b", "LPUSH l 1 2 3", "LPUSH a 1", "GET", "PING", "DEL c nokey", "SET big " + "x" * 200):
                 c.command(*command.split(" "))
         ours, theirs = (report(c) for c in conns)
@@ -1832,7 +1837,7 @@ def startup_settings(ctx):
     got = []
     for binary in (program[0], REDIS_SERVER):
         port = free_port()
-        proc = subprocess.Popen([binary, path, "--port", str(port), "--bind", "127.0.0.1", "--slowlog-max-len", "9", "--notify-keyspace-events", "KEA", "--dir", ctx.tmpdir],
+        proc = subprocess.Popen([binary, path, "--port", str(port), "--bind", "127.0.0.1", "--slowlog-max-len", "9", "--notify-keyspace-events", "KEA", "--dir", "./", "--hz", "0", "--replicaof", "no", "one"],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ctx.tmpdir)
         try:
             wait_until(lambda: raw_answers("127.0.0.1", port))
@@ -1882,12 +1887,69 @@ def startup_settings(ctx):
                      "CONFIG SET enable-debug-command no", "CONFIG SET client-output-buffer-limit normal", "CONFIG SET notify-keyspace-events xKEg", "CONFIG GET notify-keyspace-events"):
             ours, theirs = (c.command(*args.split(" "))[0] for c in conns)
             ctx.check("names", ours == theirs, f"{args}: {ours} {theirs}")
-        for args in ("DEBUG", "DEBUG X", "DEBUG SLEEP 0.001", "DEBUG ERROR hi", "DEBUG POPULATE 3 p 10", "GET p:2", "DEBUG PROTOCOL map", "DEBUG SET-ACTIVE-EXPIRE 0"):
+        for args in ("DEBUG", "DEBUG X", "DEBUG SLEEP 0.001", "DEBUG ERROR hi", "DEBUG POPULATE 3 p 10", "GET p:2", "DEBUG PROTOCOL map", "DEBUG QUICKLIST-PACKED-THRESHOLD 4gb", "DEBUG REPLYBUFFER PEAK-RESET-TIME 1", "WATCH w:0", "DEBUG POPULATE 1 w", "MULTI", "EXEC", "CONFIG SET hz 1000", "CONFIG GET hz", "DEBUG SET-ACTIVE-EXPIRE 0"):
             ours, theirs = (c.command(*args.split(" "))[0] for c in conns)
             ctx.check("debug", ours == theirs, f"{args}: {ours} {theirs}")
     finally:
         for c in conns:
             c.close()
+
+
+def own_address():
+    """An address of this machine that is not the loopback one, or None."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        try:
+            u.connect(("192.0.2.1", 9))  # Sends nothing.
+            address = u.getsockname()[0]
+        except OSError:
+            return None
+    return None if address.startswith("127.") else address
+
+
+@test("protected_mode", checks=("option_wins", "denied", "allowed", "counted"), timeout=30)
+def protected_mode(ctx):
+    """Without a password only clients of this machine get in, compared with Redis."""
+    address = own_address()
+    conf = os.path.join(ctx.tmpdir, "bind.conf")
+    with open(conf, "w") as f:
+        f.write("bind 0.0.0.0\n")
+    ours = PULSE_BIN or REDIS_SERVER
+    for binary in (ours, REDIS_SERVER):
+        host = "--host" if binary == PULSE_BIN else "--bind"
+        for extra in ([], [host, "127.0.0.1"]):
+            port = free_port()
+            proc = subprocess.Popen([binary, conf, "--port", str(port), "--maxclients", "2", "--dir", ctx.tmpdir] + extra,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ctx.tmpdir)
+            c = None
+            try:
+                wait_until(lambda: raw_answers("127.0.0.1", port))
+                c = Conn("127.0.0.1", port)
+                if extra:
+                    ctx.check("option_wins", not (address and raw_answers(address, port)), "listens on 127.0.0.1 only")
+                    continue
+                if address:
+                    with Conn(address, port) as far:
+                        ctx.check("denied", far.read_reply_raw()[0].startswith(b"-DENIED Redis is running in protected mode"), "no password")
+                    c.command("CONFIG", "SET", "protected-mode", "no")
+                    with Conn(address, port) as far:
+                        ctx.check("allowed", far.command("PING")[0] == b"+PONG\r\n", "protected-mode no")
+                    c.command("CONFIG", "SET", "protected-mode", "yes", "requirepass", "x")
+                    with Conn(address, port) as far:
+                        ctx.check("allowed", far.command("PING")[0].startswith(b"-NOAUTH"), "a password")
+                    c.command("CONFIG", "SET", "requirepass", "")
+                refused = lambda: int(re.search(rb"rejected_connections:(\d+)", c.command("INFO", "stats")[1][1])[1])
+                wait_until(lambda: c.command("INFO", "clients")[1][1].count(b"connected_clients:1\r") == 1)
+                before = refused()
+                ctx.check("counted", before == (1 if address else 0), f"{before}")
+                with Conn("127.0.0.1", port) as second, Conn("127.0.0.1", port) as third:
+                    ctx.check("counted", third.read_reply_raw()[0] == b"-ERR max number of clients reached\r\n" and refused() == before + 1, "maxclients")
+                c.command("CONFIG", "RESETSTAT")
+                ctx.check("counted", refused() == 0, "RESETSTAT")
+            finally:
+                if c:
+                    c.close()
+                proc.kill()
+                proc.wait()
 
 
 def raw_answers(host, port):

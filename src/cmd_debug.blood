@@ -168,11 +168,11 @@ fn debug(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     } else if argc == 3 && pulse.cmd.name_is(sub, "SET-ACTIVE-EXPIRE") {
         ctx.sweeping = (pulse.cmd.parse_int(p.arg(buf, 2)) ?? 0) != 0
     } else if argc == 3 && (pulse.cmd.name_is(sub, "PAUSE-CRON") || pulse.cmd.name_is(sub, "DICT-RESIZING"))
-        || argc == 4 && pulse.cmd.name_is(sub, "REPLYBUFFER") && pulse.cmd.name_is(p.arg(buf, 2), "RESIZING") {
+        || argc == 4 && pulse.cmd.name_is(sub, "REPLYBUFFER") && (pulse.cmd.name_is(p.arg(buf, 2), "RESIZING") || pulse.cmd.name_is(p.arg(buf, 2), "PEAK-RESET-TIME")) {
         // Pulse has nothing that these change.
     } else if argc == 3 && pulse.cmd.name_is(sub, "QUICKLIST-PACKED-THRESHOLD") {
         let size = pulse.config.parse_memory_bytes(p.arg(buf, 2)) ?? std.u64.MAX
-        if size > 4_294_967_296 { return .Some(pulse.cmd.fail_with(mut out, "ERR argument must be a memory value bigger than 1 and smaller than 4gb")) }
+        if size >= 4_294_967_296 { return .Some(pulse.cmd.fail_with(mut out, "ERR argument must be a memory value bigger than 1 and smaller than 4gb")) }
     } else if argc >= 3 && argc <= 5 && pulse.cmd.name_is(sub, "POPULATE") {
         return .Some(populate(mut ctx, p, buf, now, mut out))
     } else if argc == 3 && pulse.cmd.name_is(sub, "PROTOCOL") {
@@ -206,6 +206,7 @@ fn populate(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, m
             while val.len() < size.to_u64() { val.push_byte(0) }
         }
         ctx.db.set(key.view_of(), val.view_of(), 0)
+        if ctx.db.hooked { ctx.wake(ctx.db.active, key.view_of()) }
         ctx.prop_array(3)
         ctx.prop_bulk("SET")
         ctx.prop_bulk(key.view_of())

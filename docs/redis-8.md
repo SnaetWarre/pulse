@@ -142,10 +142,14 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - Pulse listens on one IPv4 address, 127.0.0.1 unless told otherwise, and `CONFIG SET` can't change `port` or `bind` while it runs. It takes at most 16,384 databases.
 - At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `aclfile`, `unixsocket`, `tls-port`, `user`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default. `CONFIG REWRITE` is missing.
 - `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
+- With `protected-mode`, clients from other machines get a shorter `DENIED` message.
+- `--port 0` picks a free port. Redis refuses to start.
+- Redis checks a few values more at startup: `array-slice-size`, `proc-title-template` and `locale-collate`.
+- A client with `MONITOR` that falls more than 32 MiB behind is disconnected, as a subscriber is. Redis has no limit for it by default.
 - `MODULE LIST` names `vectorset`, as Redis does, but Pulse can't load modules.
 - `LOLWUT` draws its own picture.
 - `INFO` has the fields of Redis. Those about things that Pulse doesn't have are 0, `avg_ttl` and `subexpiry` too, and the CPU time is up to 0.1 seconds old. The section `memory` still has made-up numbers, and `keysizes` and `streams` are empty.
-- `HOTKEYS` counts a command inside `MULTI` with its own size. Redis counts it with the size of `EXEC` and of all replies so far. Pulse remembers up to 8,192 keys and then forgets those that took least. Of `SORT` with `STORE` it counts the first key only.
+- `HOTKEYS` counts a command inside `MULTI` with its own size. Redis counts it with the size of `EXEC` and of all replies so far. `HOTKEYS START` with a wrong list of metrics can get another error. Pulse remembers up to 8,192 keys and 8 MiB of names, no name over 1 MiB, and then forgets those that took least. Of `SORT` with `STORE` it counts the first key only.
 - `AUTH` with a wrong password and a user name always gets a reply. Redis 8.12.2 sends none when the client sent more commands in the same write, and doesn't count the call.
 - `PUBSUB CHANNELS` lists the channels in another order, which Redis leaves open. So do `UNSUBSCRIBE` and its relatives without arguments.
 - `DUMP` gives the same value, but not always the same bytes. Compression can pick other matches, and large hashes, sets and streams can be cut or ordered differently. Redis can `RESTORE` what Pulse dumps, and the other way round, including streams from older Redis versions.
