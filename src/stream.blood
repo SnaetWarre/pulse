@@ -1,0 +1,2450 @@
+/// Redis 8.12.2 streams: entries in blocks of flat bytes, consumer groups, pending lists,
+/// trimming and idempotent producers. Nothing here does I/O or reads a clock; every operation
+/// that depends on time takes `now` as wall-clock milliseconds.
+///
+/// Reference details verified against Redis 8.12.2 and encoded here:
+/// - Entries live in sorted blocks of at most 100 entries or about 4 KiB; field names repeat
+///   only once per block; `max-deleted-entry-id` advances on XDEL/XDELEX/XACKDEL, never on
+///   trimming (XTRIM and XADD's trim options), and trimming still invalidates group lag.
+/// - `KEEPREF` leaves dangling PEL rows, `DELREF` removes them from every group, and `ACKED`
+///   removes only entries delivered past and not pending in every group; with no groups every
+///   entry is ACKED. XACKDEL only processes IDs pending in the named group and returns -1 for
+///   the rest; XDELEX DELREF clears dangling references even for missing stream entries.
+/// - XNACK makes entries unowned (`""`), delivery time 0, idle -1, and returns them to a FIFO
+///   NACKed head zone for XREADGROUP CLAIM; SILENT decrements the delivery counter (floor 0),
+///   FAIL keeps it, FATAL sets i64::MAX, and RETRYCOUNT overrides. FORCE creates an unowned
+///   entry only for an existing stream entry.
+/// - XREADGROUP CLAIM orders NACKed entries FIFO, then other idle entries by descending idle
+///   time, and extends each claimed reply with [id, fields, old idle, old count]. History reads
+///   keep dangling payloads as nil; XCLAIM/XAUTOCLAIM drop dangling PEL rows instead.
+/// - IDMP/IDMPAUTO work only with auto IDs; duplicates return the original ID without
+///   appending, trimming, or advancing the ID, and do not refresh FIFO maxsize recency.
+///   Automatic iids are order-independent over field-value pairs but count repeats. Expiry is
+///   compared at whole-second granularity (an iid is retained through added_sec + duration and
+///   dropped once now_sec - added_sec exceeds duration), and XCFGSET always clears the map.
+namespace pulse.stream
+
+/// Up to this many entries go in one block before a new one starts, like Redis's macro node.
+pub const MAX_BLOCK_ENTRIES: u64 = 100
+/// A block starts a new one once its entry bytes reach this size. One entry may exceed it.
+pub const MAX_BLOCK_BYTES: u64 = 4096
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Id {
+    pub ms: u64
+    pub seq: u64
+}
+
+pub fn Id.new(ms: u64, seq: u64) -> Id { Id { ms, seq } }
+
+/// The minimum ID, `0-0`.
+pub fn Id.min() -> Id { Id { ms: 0, seq: 0 } }
+
+/// The maximum ID, `18446744073709551615-18446744073709551615`.
+pub fn Id.max() -> Id { Id { ms: 18446744073709551615, seq: 18446744073709551615 } }
+
+pub fn Id.is_zero(id: Id) -> bool { id.ms == 0 && id.seq == 0 }
+
+/// The next ID in 128-bit order, carrying from `seq` into `ms`. `.None` at the maximum.
+pub fn Id.increment(id: Id) -> Option<Id> {
+    if id.seq < 18446744073709551615 { return .Some(Id { ms: id.ms, seq: id.seq + 1 }) }
+    if id.ms < 18446744073709551615 { return .Some(Id { ms: id.ms + 1, seq: 0 }) }
+    .None
+}
+
+/// The previous ID in 128-bit order, borrowing from `ms` into `seq`. `.None` at `0-0`.
+pub fn Id.decrement(id: Id) -> Option<Id> {
+    if id.seq > 0 { return .Some(Id { ms: id.ms, seq: id.seq - 1 }) }
+    if id.ms > 0 { return .Some(Id { ms: id.ms - 1, seq: 18446744073709551615 }) }
+    .None
+}
+
+/// Appends `ms-seq` in decimal to a reply buffer.
+pub fn Id.write(id: Id, mut out: std.bytes.Bytes) {
+    out.push_u64(id.ms)
+    out.push_byte(45)
+    out.push_u64(id.seq)
+}
+
+/// `ms-seq` as owned text. The longest ID is 41 bytes, so it heap-allocates.
+pub fn Id.to_str(id: Id) -> str {
+    let out = std.bytes.Bytes.with_capacity(42)
+    id.write(mut out)
+    out.to_str() ?? "0-0"
+}
+
+/// Advances or borrows a byte cursor over an unsigned decimal, skipping leading whitespace and
+/// accepting one leading `+`. Returns the value and the byte after the last digit.
+priv fn scan_u64(s: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let c = s[i]
+        if c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13 { i += 1 } else { break }
+    }
+    if i < n && s[i] == 43 { i += 1 }
+    if i >= n { return .None }
+    let first = s[i]
+    if first < 48 || first > 57 { return .None }
+    let acc: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c < 48 || c > 57 { break }
+        let d = (c - 48).to_u64()
+        if acc > (18446744073709551615 - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    .Some((acc, i))
+}
+
+/// Parses a full stream ID or an incomplete `ms` (sequence 0), with Redis's tolerant number
+/// parsing (leading spaces and a leading `+` are accepted). No trailing bytes are allowed.
+pub fn Id.parse(s: [u8]) -> Option<Id> {
+    let (ms, at) = scan_u64(s, 0) ?? return .None
+    if at == s.len() { return .Some(Id { ms, seq: 0 }) }
+    if s[at] != 45 { return .None }
+    let (seq, end) = scan_u64(s, at + 1) ?? return .None
+    if end != s.len() { return .None }
+    .Some(Id { ms, seq })
+}
+
+/// Parses a complete ID or an incomplete `ms`; an incomplete ID gets sequence 0 for a start
+/// bound and the maximum sequence for an end bound.
+pub fn Id.parse_incomplete(s: [u8], end: bool) -> Option<Id> {
+    let (ms, at) = scan_u64(s, 0) ?? return .None
+    if at == s.len() {
+        return .Some(Id { ms, seq: if end { 18446744073709551615 } else { 0 } })
+    }
+    if s[at] != 45 { return .None }
+    let (seq, stop) = scan_u64(s, at + 1) ?? return .None
+    if stop != s.len() { return .None }
+    .Some(Id { ms, seq })
+}
+
+/// The stream ID is not in `[-|+|ms|ms-seq|ms-*]` form.
+@derive(Copy)
+pub struct InvalidId {}
+
+/// A range start was `(` followed by the maximum ID, which has no successor.
+@derive(Copy)
+pub struct InvalidStartId {}
+
+/// A range end was `(` followed by `0-0`, which has no predecessor.
+@derive(Copy)
+pub struct InvalidEndId {}
+
+/// Parses `-`, `+`, `ms`, `ms-seq`, or `(id` into an inclusive ID bound. `(` moves the bound
+/// one step inwards (up for a start, down for an end); `-` is `0-0` and `+` is the maximum ID.
+pub fn Id.parse_bound(s: [u8], is_end: bool) -> Id fails { InvalidId, InvalidStartId, InvalidEndId } {
+    if s.len() == 1 && s[0] == 45 { return Id.min() }
+    if s.len() == 1 && s[0] == 43 { return Id.max() }
+    if s.len() > 0 && s[0] == 40 {
+        let .Some(raw) = Id.parse_incomplete(s[1..], is_end) else { fail InvalidId {} }
+        if is_end {
+            let .Some(v) = raw.decrement() else { fail InvalidEndId {} }
+            return v
+        }
+        let .Some(v) = raw.increment() else { fail InvalidStartId {} }
+        return v
+    }
+    let .Some(v) = Id.parse_incomplete(s, is_end) else { fail InvalidId {} }
+    v
+}
+
+/// An XADD ID selector: `*`, `ms-*`, or an explicit ID.
+@derive(Copy)
+pub enum IdMode {
+    Auto
+    AutoSeq { ms: u64 }
+    Explicit { id: Id }
+}
+
+/// Parses the XADD ID selector. `ms-*` accepts an unsigned millisecond part before `-*`.
+pub fn parse_add_mode(s: [u8]) -> IdMode fails { InvalidId } {
+    if s.len() == 1 && s[0] == 42 { return .Auto }
+    if s.len() >= 3 && s[s.len() - 2] == 45 && s[s.len() - 1] == 42 {
+        let pref = s[0..s.len() - 2]
+        let (ms, at) = scan_u64(pref, 0) ?? fail InvalidId {}
+        if at != pref.len() { fail InvalidId {} }
+        return .AutoSeq { ms }
+    }
+    let .Some(id) = Id.parse_incomplete(s, false) else { fail InvalidId {} }
+    .Explicit { id }
+}
+
+/// The XADD ID is `0-0`.
+@derive(Copy)
+pub struct MustBeGreaterThanZero {}
+
+/// The XADD ID is equal to or smaller than the stream's last generated ID.
+@derive(Copy)
+pub struct EqualOrSmaller {}
+
+/// No ID larger than the stream's last generated ID can be generated.
+@derive(Copy)
+pub struct Exhausted {}
+
+/// Resolves an XADD ID selector against the stream's last ID and `now` milliseconds. `Auto`
+/// uses `max(now_ms, last.ms)`, carrying into the next millisecond when the sequence is full.
+pub fn Id.resolve_add(mode: IdMode, last: Id, now: i64) -> Id fails { MustBeGreaterThanZero, EqualOrSmaller, Exhausted } {
+    let now_ms: u64 = if now <= 0 { 0 } else { now.to_u64() }
+    match mode {
+        .Auto => {
+            if last.is_max() { fail Exhausted {} }
+            if last.ms >= now_ms {
+                let .Some(v) = last.increment() else { fail Exhausted {} }
+                return v
+            }
+            Id { ms: now_ms, seq: 0 }
+        },
+        .AutoSeq { ms } => {
+            if last.is_max() { fail Exhausted {} }
+            if ms < last.ms { fail EqualOrSmaller {} }
+            if ms == last.ms {
+                if last.seq == 18446744073709551615 { fail EqualOrSmaller {} }
+                return Id { ms, seq: last.seq + 1 }
+            }
+            Id { ms, seq: 0 }
+        },
+        .Explicit { id } => {
+            if id.is_zero() { fail MustBeGreaterThanZero {} }
+            if last.ms == 18446744073709551615 && last.seq == 18446744073709551615 { fail Exhausted {} }
+            if id <= last { fail EqualOrSmaller {} }
+            id
+        },
+    }
+}
+
+pub fn Id.is_max(id: Id) -> bool { id.ms == 18446744073709551615 && id.seq == 18446744073709551615 }
+
+/// A field-value pair passed into `Stream.add`. The slices are borrowed for the call only.
+@derive(Copy)
+pub struct FieldArg {
+    pub name: [u8]
+    pub value: [u8]
+}
+
+/// An owned field-value pair returned by the owned read helpers.
+pub struct Field {
+    pub name: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// One owned stream entry.
+pub struct Entry {
+    pub id: Id
+    pub fields: Vec<Field>
+}
+
+/// A borrowed view of one entry inside a block. Live only while the stream is borrowed; the
+/// callback form of the range and read helpers passes it without copying field bytes.
+pub struct EntryView {
+    pub id: Id
+    pub names: [u8]
+    pub name_ends: [u32]
+    pub data: [u8]
+    pub off: u64
+}
+
+priv fn name_slice(names: [u8], ends: [u32], idx: u64) -> [u8] from { names } {
+    if idx >= ends.len() { return names[0..0] }
+    let end = ends[idx].to_u64()
+    let start: u64 = if idx == 0 { 0 } else { ends[idx - 1].to_u64() }
+    if end > names.len() || start > end { return names[0..0] }
+    names[start..end]
+}
+
+/// Encodes an unsigned LEB128 varint.
+priv fn put_varint(mut v: Vec<u8>, x: u64) {
+    let y = x
+    while y >= 128 {
+        v.push_byte(((y & 127) | 128).to_u8())
+        y = y >> 7
+    }
+    v.push_byte(y.to_u8())
+}
+
+/// Decodes an unsigned LEB128 varint at `at`, returning the value and the next offset.
+priv fn get_varint(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let n = data.len()
+    let pos = at
+    let shift: u64 = 0
+    let val: u64 = 0
+    while pos < n && shift < 64 {
+        let byte = data[pos]
+        pos += 1
+        let low = (byte & 127).to_u64()
+        if shift == 63 && low > 1 { return .None }
+        val |= low << shift
+        if byte & 128 == 0 { return .Some((val, pos)) }
+        shift += 7
+    }
+    .None
+}
+
+/// Number of fields in this entry.
+pub fn EntryView.field_count(v: EntryView) -> u64 {
+    let (n, _) = get_varint(v.data, v.off) ?? return 0
+    n
+}
+
+/// Calls `f(name, value)` for each field in order, without copying field bytes.
+pub fn EntryView.for_each_field(v: EntryView, f: |[u8], [u8]| -> ()) {
+    let (n, start) = get_varint(v.data, v.off) ?? return
+    let pos = start
+    let i: u64 = 0
+    while i < n {
+        let (idx, p1) = get_varint(v.data, pos) ?? return
+        let (vlen, p2) = get_varint(v.data, p1) ?? return
+        if idx >= v.name_ends.len() || p2 > v.data.len() || vlen > v.data.len() - p2 { return }
+        let name = name_slice(v.names, v.name_ends, idx)
+        f(name, v.data[p2..p2 + vlen])
+        pos = p2 + vlen
+        i += 1
+    }
+}
+
+/// One block of entries: IDs and offsets in flat vectors, and field bytes in one buffer.
+/// Field names repeat only once in `names`; entries refer to them by index.
+priv struct Block {
+    ids: Vec<Id> = []
+    /// Offset into `data`, with bit 31 set while the slot is deleted.
+    offsets: Vec<u32> = []
+    data: Vec<u8> = []
+    names: Vec<u8> = []
+    name_ends: Vec<u32> = []
+    alive: u64 = 0
+    first: Id = Id { ms: 0, seq: 0 }
+    last: Id = Id { ms: 0, seq: 0 }
+}
+
+priv const DEAD: u32 = 0x8000_0000
+priv const OFFSET_MASK: u32 = 0x7fff_ffff
+
+priv fn Block.is_alive(b: Block, slot: u64) -> bool {
+    b.offsets[slot] & DEAD == 0
+}
+
+priv fn Block.find_or_add_name(mut b: Block, name: [u8]) -> u64 {
+    let n = b.name_ends.len()
+    let i: u64 = 0
+    while i < n {
+        let start: u64 = if i == 0 { 0 } else { b.name_ends[i - 1].to_u64() }
+        let end = b.name_ends[i].to_u64()
+        if end <= b.names.len() && start <= end && b.names[start..end].eq(name) { return i }
+        i += 1
+    }
+    b.names.push_bytes(name)
+    b.name_ends.push(b.names.len().to_u32())
+    n
+}
+
+/// Adds a serialized entry to the end of a block, interning field names in the block table.
+priv fn Block.append(mut b: Block, id: Id, fields: [FieldArg]) {
+    let off = b.data.len().to_u32()
+    b.ids.push(id)
+    b.offsets.push(off)
+    if b.alive == 0 { b.first = id }
+    b.last = id
+    b.alive += 1
+    put_varint(mut b.data, fields.len())
+    let i: u64 = 0
+    while i < fields.len() {
+        let f = fields[i]
+        let idx = Block.find_or_add_name(mut b, f.name)
+        put_varint(mut b.data, idx)
+        put_varint(mut b.data, f.value.len())
+        b.data.push_bytes(f.value)
+        i += 1
+    }
+}
+
+priv fn Block.view_at(b: Block, slot: u64) -> EntryView from { b } {
+    let off = (b.offsets[slot] & OFFSET_MASK).to_u64()
+    EntryView {
+        id: b.ids[slot],
+        names: b.names.view_of(),
+        name_ends: b.name_ends.view_of(),
+        data: b.data.view_of(),
+        off,
+    }
+}
+
+/// Length in bytes of the serialized entry at `off`.
+priv fn entry_end(data: [u8], off: u64) -> u64 {
+    let (n, start) = get_varint(data, off) ?? return data.len()
+    let pos = start
+    let i: u64 = 0
+    while i < n {
+        let (_idx, p1) = get_varint(data, pos) ?? return data.len()
+        let (vlen, p2) = get_varint(data, p1) ?? return data.len()
+        if p2 > data.len() || vlen > data.len() - p2 { return data.len() }
+        pos = p2 + vlen
+        i += 1
+    }
+    pos
+}
+
+/// Rebuilds a block without its deleted slots, reclaiming their bytes. Field names stay in the
+/// block's name table (they are small and shared by the live entries).
+priv fn compact_block(mut b: Block) {
+    if b.alive == b.ids.len() { return }
+    let new_ids: Vec<Id> = Vec.with_capacity(b.alive)
+    let new_offs: Vec<u32> = Vec.with_capacity(b.alive)
+    let new_data: Vec<u8> = Vec.with_capacity(b.data.len())
+    let n = b.ids.len()
+    let i: u64 = 0
+    while i < n {
+        if b.is_alive(i) {
+            let off = (b.offsets[i] & OFFSET_MASK).to_u64()
+            let end = entry_end(b.data.view_of(), off)
+            new_ids.push(b.ids[i])
+            new_offs.push(new_data.len().to_u32())
+            new_data.push_bytes(b.data.view_of()[off..end])
+        }
+        i += 1
+    }
+    b.ids = move new_ids
+    b.offsets = move new_offs
+    b.data = move new_data
+}
+
+priv fn Block.mark_dead(mut b: Block, slot: u64) {
+    if !Block.is_alive(b, slot) { return }
+    let id = b.ids[slot]
+    b.offsets[slot] = b.offsets[slot] | DEAD
+    b.alive -= 1
+    if b.alive == 0 { return }
+    if id == b.first {
+        let i: u64 = 0
+        while i < b.ids.len() {
+            if b.is_alive(i) { b.first = b.ids[i]; break }
+            i += 1
+        }
+    }
+    if id == b.last {
+        let i = b.ids.len()
+        while i > 0 {
+            i -= 1
+            if b.is_alive(i) { b.last = b.ids[i]; break }
+        }
+    }
+}
+
+/// Reference policies for deleting or trimming entries that consumer groups still reference.
+@derive(Copy, Eq, Show)
+pub enum RefPolicy {
+    /// Delete/trim regardless of groups; leave dangling PEL references.
+    KeepRef
+    /// Delete/trim and remove references from every group's PEL.
+    DelRef
+    /// Delete/trim only entries read and acknowledged by every group.
+    Acked
+}
+
+/// Trimming strategy: keep at most `max` entries, or remove entries with ID below `min`.
+@derive(Copy)
+pub enum TrimKind {
+    MaxLen { max: u64 }
+    MinId { min: Id }
+}
+
+/// A trim request. `approx` trims whole blocks; `limit == 0` means no examination budget
+/// (the command layer supplies Redis's default when it needs one).
+@derive(Copy)
+pub struct TrimSpec {
+    pub kind: TrimKind
+    pub approx: bool
+    pub limit: u64 = 0
+}
+
+/// Idempotent producer mode for `Stream.add`.
+@derive(Copy, Eq)
+pub enum IdmpKind {
+    Off
+    Manual
+    Auto
+}
+
+/// `Off`, `Manual` (pid and iid supplied), or `Auto` (pid supplied, iid derived from fields).
+@derive(Copy)
+pub struct IdmpArg {
+    pub kind: IdmpKind
+    pub pid: [u8]
+    pub iid: [u8]
+}
+
+pub fn IdmpArg.none() -> IdmpArg { IdmpArg { kind: .Off, pid: [], iid: [] } }
+
+/// Options for appending an entry: trimming, reference policy, and idempotency.
+pub struct AddOpts {
+    pub trim: Option<TrimSpec>
+    pub refs: RefPolicy
+    pub idmp: IdmpArg
+}
+
+pub fn AddOpts.new() -> AddOpts { AddOpts { trim: .None, refs: .KeepRef, idmp: IdmpArg.none() } }
+
+/// The producer ID for IDMP was empty.
+@derive(Copy)
+pub struct EmptyProducerId {}
+
+/// The idempotent ID for IDMP was empty.
+@derive(Copy)
+pub struct EmptyIdempotentId {}
+
+/// IDMP/IDMPAUTO was used with an explicit or `ms-*` ID instead of `*`.
+@derive(Copy)
+pub struct IdmpNeedsAutoId {}
+
+/// A stream key is required but does not exist.
+@derive(Copy)
+pub struct NoSuchKey {}
+
+/// A consumer group with that name does not exist for this stream.
+@derive(Copy)
+pub struct NoSuchGroup {}
+
+/// A consumer group with that name already exists.
+@derive(Copy)
+pub struct GroupExists {}
+
+/// The entry ID is not in the stream (XIDMPRECORD).
+@derive(Copy)
+pub struct NoSuchEntry {}
+
+/// An idempotent ID already maps to a different stream ID.
+@derive(Copy)
+pub struct IidConflict {}
+
+priv fn copy_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    out.push_bytes(s)
+    out
+}
+
+/// A stream key's value: entries, ID bookkeeping, groups, and the IDMP configuration.
+pub struct Stream {
+    priv key: std.crypto.SipKey
+    priv blocks: Vec<Block> = []
+    priv count: u64 = 0
+    priv last: Id = Id { ms: 0, seq: 0 }
+    priv max_deleted: Id = Id { ms: 0, seq: 0 }
+    priv added: u64 = 0
+    priv groups: Vec<Group> = []
+    priv group_index: std.SecureMap<Vec<u8>, u64>
+    priv group_free: Vec<u64> = []
+    priv idmp_duration: u64 = 100
+    priv idmp_maxsize: u64 = 100
+    priv producers: std.SecureMap<Vec<u8>, Producer>
+    priv iids_tracked: u64 = 0
+    priv iids_added: u64 = 0
+    priv iids_duplicates: u64 = 0
+}
+
+pub fn Stream.new(key: std.crypto.SipKey) -> Stream {
+    Stream {
+        key,
+        group_index: std.SecureMap.with_key<Vec<u8>, u64>(key),
+        producers: std.SecureMap.with_key<Vec<u8>, Producer>(key),
+    }
+}
+
+/// Number of live entries.
+pub fn Stream.len(s: Stream) -> u64 { s.count }
+
+pub fn Stream.is_empty(s: Stream) -> bool { s.count == 0 }
+
+/// Number of blocks (the stream's equivalent of radix-tree keys).
+pub fn Stream.block_count(s: Stream) -> u64 { s.blocks.len() }
+
+/// Last generated ID (the `last-generated-id` field, which survives trimming all entries).
+pub fn Stream.last_id(s: Stream) -> Id { s.last }
+
+/// Largest ID ever deleted from this stream.
+pub fn Stream.max_deleted_id(s: Stream) -> Id { s.max_deleted }
+
+/// Lifetime count of successful appends (IDMP duplicates do not count).
+pub fn Stream.entries_added(s: Stream) -> u64 { s.added }
+
+/// First live entry's ID, or `.None` when the stream is empty.
+pub fn Stream.first_id(s: Stream) -> Option<Id> {
+    if s.count == 0 { return .None }
+    .Some(s.blocks[0].first)
+}
+
+/// Last live entry's ID, or `.None` when the stream is empty.
+pub fn Stream.last_entry_id(s: Stream) -> Option<Id> {
+    if s.count == 0 { return .None }
+    .Some(s.blocks[s.blocks.len() - 1].last)
+}
+
+/// Approximate allocated bytes for MEMORY USAGE: block buffers and per-entry vectors, plus
+/// fixed block structs. Groups and group metadata add a small estimate per pending entry.
+pub fn Stream.bytes_used(s: Stream) -> u64 {
+    let total = s.blocks.cap() * std.mem.size_of<Block>()
+    let i: u64 = 0
+    while i < s.blocks.len() {
+        let b = s.blocks[i]
+        total += b.ids.cap() * std.mem.size_of<Id>() + b.offsets.cap() * 4
+        total += b.data.cap() + b.names.cap() + b.name_ends.cap() * 4
+        i += 1
+    }
+    let gi: u64 = 0
+    while gi < s.groups.len() {
+        let g = s.groups[gi]
+        if g.alive {
+            total += g.pel.len() * 64 + g.nacked.cap() * 16 + g.consumers.cap() * 64
+            total += g.name.cap()
+        }
+        gi += 1
+    }
+    total
+}
+
+@derive(Copy)
+pub struct Pending {
+    /// Index of the owning consumer, or NO_CONSUMER when released by XNACK.
+    pub owner: u64
+    /// Delivery timestamp in ms, or 0 for a NACKed entry.
+    pub delivery_time: i64
+    /// Delivery counter (i64; XNACK FATAL sets it to i64::MAX).
+    pub count: i64
+}
+
+pub const NO_CONSUMER: u64 = 18446744073709551615
+
+priv struct Consumer {
+    name: Vec<u8> = []
+    alive: bool = false
+    seen: i64 = 0
+    /// Last successful delivery/claim, or 0 if never active.
+    active: i64 = 0
+    /// IDs this consumer owns, ordered by ID (the value is unused).
+    pending: std.BTreeMap<Id, u8> = std.BTreeMap.new<Id, u8>()
+}
+
+priv struct Group {
+    alive: bool = false
+    name: Vec<u8> = []
+    last_delivered: Id = Id { ms: 0, seq: 0 }
+    /// Logical read counter, -1 when unknown/unset.
+    entries_read: i64 = -1
+    /// Whether lag can be computed (cleared when an entry after last-delivered is deleted).
+    lag_valid: bool = true
+    /// Pending entries ordered by ID.
+    pel: std.BTreeMap<Id, Pending> = std.BTreeMap.new<Id, Pending>()
+    /// FIFO order of NACKed entries (head is delivered first by XREADGROUP CLAIM).
+    nacked: Vec<Id> = []
+    nacked_count: u64 = 0
+    consumers: Vec<Consumer> = []
+    consumer_index: std.SecureMap<Vec<u8>, u64>
+    consumer_free: Vec<u64> = []
+}
+
+priv struct IdmpRecord {
+    iid: Vec<u8>
+    stream_id: Id
+    at_ms: i64
+}
+
+priv struct Producer {
+    /// Records in insertion order (oldest first) for FIFO eviction and expiry.
+    records: std.VecDeque<IdmpRecord> = std.VecDeque.new<IdmpRecord>()
+    /// iid -> stream ID for O(1) duplicate lookup.
+    index: std.SecureMap<Vec<u8>, Id>
+}
+
+priv fn new_group(key: std.crypto.SipKey, name: [u8], last: Id, entries_read: i64, lag_valid: bool) -> Group {
+    Group {
+        alive: true,
+        name: copy_bytes(name),
+        last_delivered: last,
+        entries_read,
+        lag_valid,
+        consumer_index: std.SecureMap.with_key<Vec<u8>, u64>(key),
+    }
+}
+
+priv fn new_producer(key: std.crypto.SipKey) -> Producer {
+    Producer { index: std.SecureMap.with_key<Vec<u8>, Id>(key) }
+}
+
+/// Locates the block and slot of a live entry. Returns `.None` for a deleted or absent ID.
+priv fn find_loc(s: Stream, id: Id) -> Option<(u64, u64)> {
+    let nblocks = s.blocks.len()
+    if nblocks == 0 { return .None }
+    let a: u64 = 0
+    let b: u64 = nblocks
+    while a < b {
+        let m = a + (b - a) / 2
+        if s.blocks[m].first <= id { a = m + 1 } else { b = m }
+    }
+    if a == 0 { return .None }
+    let bi = a - 1
+    let block = s.blocks[bi]
+    if id < block.first || id > block.last { return .None }
+    let n = block.ids.len()
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let m = lo + (hi - lo) / 2
+        if block.ids[m] < id { lo = m + 1 } else { hi = m }
+    }
+    if lo >= n || block.ids[lo] != id || !block.is_alive(lo) { return .None }
+    .Some((bi, lo))
+}
+
+/// Whether a live entry with `id` exists.
+pub fn Stream.contains(s: Stream, id: Id) -> bool {
+    find_loc(s, id) is .Some(_)
+}
+
+/// Borrowed view of an entry, or `.None` when it does not exist.
+pub fn Stream.entry(s: Stream, id: Id) -> Option<EntryView> from { s } {
+    let .Some(loc) = find_loc(s, id) else { return .None }
+    .Some(s.blocks[loc.0].view_at(loc.1))
+}
+
+/// Borrowed view of the first live entry.
+pub fn Stream.first_entry(s: Stream) -> Option<EntryView> from { s } {
+    if s.count == 0 { return .None }
+    let block = s.blocks[0]
+    let target = block.first
+    let i: u64 = 0
+    while i < block.ids.len() {
+        if block.is_alive(i) && block.ids[i] == target { return .Some(s.blocks[0].view_at(i)) }
+        i += 1
+    }
+    .None
+}
+
+/// Borrowed view of the last live entry.
+pub fn Stream.last_entry(s: Stream) -> Option<EntryView> from { s } {
+    if s.count == 0 { return .None }
+    let block = s.blocks[s.blocks.len() - 1]
+    let target = block.last
+    let i = block.ids.len()
+    while i > 0 {
+        i -= 1
+        if block.is_alive(i) && block.ids[i] == target { return .Some(s.blocks[s.blocks.len() - 1].view_at(i)) }
+    }
+    .None
+}
+
+/// First block whose last live ID is at least `lo`, for forward range scans.
+priv fn first_block_at_or_after(s: Stream, lo: Id) -> u64 {
+    let a: u64 = 0
+    let b: u64 = s.blocks.len()
+    while a < b {
+        let m = a + (b - a) / 2
+        if s.blocks[m].last < lo { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+/// Number of blocks whose first live ID is at most `hi`; the last such block is hi's candidate.
+priv fn blocks_up_to(s: Stream, hi: Id) -> u64 {
+    let a: u64 = 0
+    let b: u64 = s.blocks.len()
+    while a < b {
+        let m = a + (b - a) / 2
+        if s.blocks[m].first <= hi { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+/// Visits every live entry with `lo <= id <= hi`, forwards or backwards, stopping after `count`
+/// entries (`count == 0` means no limit). The callback gets a zero-copy view into the block.
+pub fn Stream.for_each_entry(s: Stream, lo: Id, hi: Id, reverse: bool, count: u64, f: |EntryView| -> ()) {
+    if lo > hi || s.count == 0 || s.blocks.len() == 0 { return }
+    let left = count
+    if !reverse {
+        let bi = first_block_at_or_after(s, lo)
+        while bi < s.blocks.len() {
+            let block = s.blocks[bi]
+            if block.first > hi { return }
+            let j: u64 = 0
+            let n = block.ids.len()
+            while j < n {
+                if block.is_alive(j) {
+                    let id = block.ids[j]
+                    if id > hi { return }
+                    if id >= lo {
+                        f(block.view_at(j))
+                        if count != 0 {
+                            left -= 1
+                            if left == 0 { return }
+                        }
+                    }
+                }
+                j += 1
+            }
+            bi += 1
+        }
+        return
+    }
+    let bi = blocks_up_to(s, hi)
+    while bi > 0 {
+        bi -= 1
+        let block = s.blocks[bi]
+        if block.last < lo { return }
+        let j = block.ids.len()
+        while j > 0 {
+            j -= 1
+            if block.is_alive(j) {
+                let id = block.ids[j]
+                if id < lo { return }
+                if id <= hi {
+                    f(block.view_at(j))
+                    if count != 0 {
+                        left -= 1
+                        if left == 0 { return }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn owned_entry(v: EntryView) -> Entry {
+    let fields: Vec<Field> = []
+    v.for_each_field(|name: [u8], value: [u8]| {
+        fields.push(Field { name: name.to_vec(), value: value.to_vec() })
+    })
+    Entry { id: v.id, fields: move fields }
+}
+
+/// Owned range helper built on `for_each_entry`.
+pub fn Stream.range(s: Stream, lo: Id, hi: Id, reverse: bool, count: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    s.for_each_entry(lo, hi, reverse, count, |v: EntryView| {
+        out.push(owned_entry(v))
+    })
+    out
+}
+
+/// XREAD helper: entries strictly after `after`, oldest first, up to `count` (0 = no limit).
+pub fn Stream.for_each_after(s: Stream, after: Id, count: u64, f: |EntryView| -> ()) {
+    let .Some(lo) = after.increment() else { return }
+    s.for_each_entry(lo, Id.max(), false, count, f)
+}
+
+/// Owned XREAD helper.
+pub fn Stream.read_after(s: Stream, after: Id, count: u64) -> Vec<Entry> {
+    let .Some(lo) = after.increment() else { return [] }
+    s.range(lo, Id.max(), false, count)
+}
+
+priv fn varint_size(x: u64) -> u64 {
+    if x < 128 { 1 } else if x < 16384 { 2 } else if x < 2097152 { 3 } else if x < 268435456 { 4 } else { 5 }
+}
+
+/// An upper bound on the serialized bytes an entry can add, treating every field name as new
+/// and every name index as a 5-byte varint. Used to skip the exact name-table scan in the common
+/// case where the block is clearly below 4 KiB.
+priv fn upper_entry_bytes(fields: [FieldArg]) -> u64 {
+    let est: u64 = varint_size(fields.len())
+    let fi: u64 = 0
+    while fi < fields.len() {
+        let f = fields[fi]
+        est += 5 + varint_size(f.value.len()) + f.value.len() + f.name.len() + 4
+        fi += 1
+    }
+    est
+}
+
+/// Estimate the serialized bytes an entry will add to a block, including any new field names.
+priv fn estimate_entry_bytes(b: Block, fields: [FieldArg]) -> u64 {
+    let names_n = b.name_ends.len()
+    let est: u64 = varint_size(fields.len())
+    let fi: u64 = 0
+    while fi < fields.len() {
+        let f = fields[fi]
+        let idx = names_n
+        let ni: u64 = 0
+        while ni < names_n {
+            let start: u64 = if ni == 0 { 0 } else { b.name_ends[ni - 1].to_u64() }
+            let end = b.name_ends[ni].to_u64()
+            if end <= b.names.len() && start <= end && b.names[start..end].eq(f.name) {
+                idx = ni
+                break
+            }
+            ni += 1
+        }
+        est += varint_size(idx) + varint_size(f.value.len()) + f.value.len()
+        if idx == names_n { est += f.name.len() + 4 }
+        fi += 1
+    }
+    est
+}
+
+priv fn append_block(mut s: Stream, id: Id, fields: [FieldArg]) {
+    let need_new = if s.blocks.len() == 0 {
+        true
+    } else {
+        let b = s.blocks[s.blocks.len() - 1]
+        if b.ids.len() >= MAX_BLOCK_ENTRIES {
+            true
+        } else if b.alive == 0 {
+            false
+        } else {
+            let base = b.data.len() + b.names.len()
+            if base + upper_entry_bytes(fields) <= MAX_BLOCK_BYTES {
+                false
+            } else {
+                base + estimate_entry_bytes(b, fields) > MAX_BLOCK_BYTES
+            }
+        }
+    }
+    if need_new { s.blocks.push(Block {}) }
+    let bi = s.blocks.len() - 1
+    s.blocks[bi].append(id, fields)
+    s.count += 1
+    s.added += 1
+    s.last = id
+}
+
+/// Removes a live slot, updates bookkeeping, and removes or compacts its block.
+priv fn delete_slot(mut s: Stream, bi: u64, slot: u64) {
+    let id = s.blocks[bi].ids[slot]
+    s.blocks[bi].mark_dead(slot)
+    s.count -= 1
+    if id > s.max_deleted { s.max_deleted = id }
+    invalidate_lag_after_delete(mut s, id)
+    if s.blocks[bi].alive == 0 {
+        let _ = try { s.blocks.remove(bi)? } catch { std.NotFound { .. } => return }
+    } else if s.blocks[bi].ids.len() >= s.blocks[bi].alive * 2 {
+        compact_block(mut s.blocks[bi])
+    }
+}
+
+/// Internal: removes one live entry by ID. Groups' PEL refs are left alone (KEEPREF).
+priv fn delete_id(mut s: Stream, id: Id) -> bool {
+    let .Some(loc) = find_loc(s, id) else { return false }
+    delete_slot(mut s, loc.0, loc.1)
+    true
+}
+
+/// Legacy XDEL: deletes the listed IDs, leaving PEL references dangling. Returns how many live
+/// entries were removed (a repeated ID counts once).
+pub fn Stream.del(mut s: Stream, ids: [Id]) -> u64 {
+    let removed: u64 = 0
+    for i in 0..ids.len() {
+        if delete_id(mut s, ids[i]) { removed += 1 }
+    }
+    removed
+}
+
+/// Truncates or deletes a stream's ID bookkeeping (XSETID). `entries_added` and `max_deleted`
+/// omitted leave the current value in place.
+@derive(Copy)
+pub struct SetIdTooSmallMaxDeleted {}
+@derive(Copy)
+pub struct SetIdTooSmallTop {}
+@derive(Copy)
+pub struct SetIdEntriesTooSmall {}
+@derive(Copy)
+pub struct SetIdMaxDeletedAboveLast {}
+
+pub fn Stream.set_id(mut s: Stream, last: Id, entries_added: Option<u64>, max_deleted: Option<Id>) -> () fails { SetIdTooSmallMaxDeleted, SetIdTooSmallTop, SetIdEntriesTooSmall, SetIdMaxDeletedAboveLast } {
+    if last < s.max_deleted { fail SetIdTooSmallMaxDeleted {} }
+    if last < s.last { fail SetIdTooSmallTop {} }
+    if entries_added is .Some(n) {
+        let v = entries_added ?? 0
+        if v < s.count { fail SetIdEntriesTooSmall {} }
+        s.added = v
+    }
+    if max_deleted is .Some(md) {
+        let v = max_deleted ?? Id.min()
+        if v > last { fail SetIdMaxDeletedAboveLast {} }
+        s.max_deleted = v
+    }
+    s.last = last
+}
+
+/// The slot of a live consumer group, or `.None`.
+priv fn group_slot(s: Stream, name: [u8]) -> Option<u64> {
+    let .Some(slot) = s.group_index.index_of_slice_opt(name) else { return .None }
+    if slot >= s.groups.len() || !s.groups[slot].alive { return .None }
+    .Some(slot)
+}
+
+pub fn Stream.group_exists(s: Stream, name: [u8]) -> bool { group_slot(s, name) is .Some(_) }
+
+/// Last delivered ID of a group; `.None` if the group does not exist.
+pub fn Stream.group_last_id(s: Stream, name: [u8]) -> Option<Id> {
+    let .Some(slot) = group_slot(s, name) else { return .None }
+    .Some(s.groups[slot].last_delivered)
+}
+
+/// Whether `last` is one of the IDs for which lag is computable without an explicit counter:
+/// zero, the first live entry, or the last generated ID.
+priv fn lag_special(s: Stream, last: Id) -> bool {
+    if last.is_zero() { return true }
+    if last == s.last { return true }
+    if s.count > 0 && last == s.blocks[0].first { return true }
+    false
+}
+
+priv fn clamp_entries_read(s: Stream, value: i64) -> i64 {
+    if value < 0 { return -1 }
+    let v = value.to_u64()
+    let c = if v > s.added { s.added } else { v }
+    if c > 9223372036854775807 { 9223372036854775807 } else { c.to_i64() }
+}
+
+/// Creates a consumer group at `last` (already resolved from `$` by the caller).
+/// `entries_read` of `.None` or `.Some(-1)` leaves the logical read counter unknown; larger
+/// values are clamped to `entries_added` as the reference does.
+pub fn Stream.group_create(mut s: Stream, name: [u8], last: Id, entries_read: Option<i64>) -> () fails { GroupExists } {
+    if group_slot(s, name) is .Some(_) { fail GroupExists {} }
+    let er = if entries_read is .Some(_) {
+        let v = entries_read ?? -1
+        if v < 0 { -1 } else { clamp_entries_read(s, v) }
+    } else {
+        -1
+    }
+    let valid = if er >= 0 { true } else { lag_special(s, last) }
+    let g = new_group(s.key, name, last, er, valid)
+    let slot: u64 = 0
+    if s.group_free.len() > 0 {
+        slot = s.group_free.pop() ?? 0
+        s.groups[slot] = move g
+    } else {
+        slot = s.groups.len()
+        s.groups.push(move g)
+    }
+    s.group_index.insert(copy_bytes(name), slot)
+}
+
+/// Sets a group's last delivered ID and optional logical read counter (XGROUP SETID). Omitting
+/// `entries_read` or passing -1 makes it unknown again.
+pub fn Stream.group_setid(mut s: Stream, name: [u8], last: Id, entries_read: Option<i64>) -> () fails { NoSuchGroup } {
+    let .Some(slot) = group_slot(s, name) else { fail NoSuchGroup {} }
+    let er: i64 = if entries_read is .Some(_) {
+        let v = entries_read ?? -1
+        if v < 0 { -1 } else { clamp_entries_read(s, v) }
+    } else {
+        -1
+    }
+    s.groups[slot].last_delivered = last
+    s.groups[slot].entries_read = er
+    s.groups[slot].lag_valid = if er >= 0 { true } else { lag_special(s, last) }
+}
+
+/// Removes a group and all its PEL/consumer state. Returns false when it did not exist.
+pub fn Stream.group_destroy(mut s: Stream, name: [u8]) -> bool {
+    let .Some(slot) = group_slot(s, name) else { return false }
+    let key = copy_bytes(s.groups[slot].name)
+    let _ = s.group_index.remove(key)
+    s.groups[slot].alive = false
+    s.groups[slot].name = []
+    s.groups[slot].pel.clear()
+    s.groups[slot].nacked = []
+    s.groups[slot].nacked_count = 0
+    s.groups[slot].consumers = []
+    s.groups[slot].consumer_index.clear()
+    s.groups[slot].consumer_free = []
+    s.group_free.push(slot)
+    true
+}
+
+/// Slot of a live consumer in `g`.
+priv fn consumer_slot(g: Group, name: [u8]) -> Option<u64> {
+    let .Some(slot) = g.consumer_index.index_of_slice_opt(name) else { return .None }
+    if slot >= g.consumers.len() || !g.consumers[slot].alive { return .None }
+    .Some(slot)
+}
+
+/// Finds or creates a consumer. `seen` is set to `now`; `active` starts at 0 when created.
+priv fn ensure_consumer(mut g: Group, name: [u8], now: i64) -> u64 {
+    if consumer_slot(g, name) is .Some(_) {
+        let slot = consumer_slot(g, name) ?? 0
+        g.consumers[slot].seen = now
+        return slot
+    }
+    let c = Consumer { name: copy_bytes(name), alive: true, seen: now, active: 0 }
+    let slot: u64 = 0
+    if g.consumer_free.len() > 0 {
+        slot = g.consumer_free.pop() ?? 0
+        g.consumers[slot] = move c
+    } else {
+        slot = g.consumers.len()
+        g.consumers.push(move c)
+    }
+    g.consumer_index.insert(copy_bytes(name), slot)
+    slot
+}
+
+/// Creates a consumer if it does not exist (XGROUP CREATECONSUMER). Returns true when new.
+pub fn Stream.group_createconsumer(mut s: Stream, group: [u8], consumer: [u8], now: i64) -> bool fails { NoSuchGroup } {
+    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    if consumer_slot(s.groups[slot], consumer) is .Some(_) { return false }
+    let _ = ensure_consumer(mut s.groups[slot], consumer, now)
+    true
+}
+
+/// Deletes a consumer and every PEL entry it owns (XGROUP DELCONSUMER). Returns how many
+/// pending entries were removed with it.
+pub fn Stream.group_delconsumer(mut s: Stream, group: [u8], consumer: [u8]) -> u64 fails { NoSuchGroup } {
+    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let .Some(cs) = consumer_slot(s.groups[slot], consumer) else { return 0 }
+    let ids = s.groups[slot].consumers[cs].pending.keys_cloned()
+    let removed = ids.len()
+    for i in 0..ids.len() {
+        let _ = s.groups[slot].pel.remove(ids[i])
+    }
+    let key = copy_bytes(s.groups[slot].consumers[cs].name)
+    let _ = s.groups[slot].consumer_index.remove(key)
+    s.groups[slot].consumers[cs].alive = false
+    s.groups[slot].consumers[cs].name = []
+    s.groups[slot].consumers[cs].pending.clear()
+    s.groups[slot].consumer_free.push(cs)
+    removed
+}
+
+/// Consumer IDs ordered by ID, for history reads and consumer PEL iteration.
+priv fn consumer_pending_ids(s: Stream, gslot: u64, cslot: u64, after: Id, count: u64) -> Vec<Id> {
+    let c = s.groups[gslot].consumers[cslot]
+    let all = c.pending.range_cloned(std.Bound.Excluded(after), std.Bound.Unbounded)
+    let out: Vec<Id> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if count != 0 && out.len() >= count { break }
+        out.push(all[i].0)
+        i += 1
+    }
+    out
+}
+
+/// Removes `id` from the group's NACK FIFO queue if present.
+priv fn nack_queue_remove(mut g: Group, id: Id) {
+    let n = g.nacked.len()
+    let i: u64 = 0
+    while i < n {
+        if g.nacked[i] == id {
+            let _ = g.nacked.remove(i) ?? id
+            return
+        }
+        i += 1
+    }
+}
+
+/// Removes a pending entry from a group, updating its owner's set and NACK bookkeeping.
+priv fn pel_remove(mut g: Group, id: Id) -> Option<Pending> {
+    let .Some(p) = g.pel.remove(id) else { return .None }
+    if p.owner == NO_CONSUMER {
+        if g.nacked_count > 0 { g.nacked_count -= 1 }
+        nack_queue_remove(mut g, id)
+    } else if p.owner < g.consumers.len() {
+        let _ = g.consumers[p.owner].pending.remove(id)
+    }
+    .Some(p)
+}
+
+/// Inserts a new pending entry for `id` (must not already be in the PEL).
+priv fn pel_insert(mut g: Group, id: Id, p: Pending) {
+    if p.owner == NO_CONSUMER {
+        g.nacked_count += 1
+        g.nacked.push(id)
+    } else if p.owner < g.consumers.len() {
+        g.consumers[p.owner].pending.insert(id, 0u8)
+    }
+    g.pel.insert(id, p)
+}
+
+/// A pending entry as reported by XINFO STREAM FULL: ID, owner ("" when NACKed), delivery
+/// timestamp (0 when NACKed), and delivery count.
+pub struct PendingFull {
+    pub id: Id
+    pub owner: Vec<u8>
+    pub delivery_time: i64
+    pub count: i64
+}
+
+/// Owner name of a pending entry.
+priv fn pending_owner(g: Group, p: Pending) -> Vec<u8> {
+    if p.owner == NO_CONSUMER || p.owner >= g.consumers.len() { return [] }
+    copy_bytes(g.consumers[p.owner].name)
+}
+
+priv fn idmp_expired(at_ms: i64, now: i64, secs: u64) -> bool {
+    if now <= at_ms { return false }
+    let at_s = if at_ms > 0 { at_ms / 1000 } else { 0 }
+    let now_s = if now > 0 { now / 1000 } else { 0 }
+    let dur: i64 = secs.to_i64()
+    now_s - at_s > dur
+}
+
+/// Drops expired records from a producer, oldest first. Returns how many were removed.
+priv fn prune_producer(mut p: Producer, now: i64, secs: u64) -> u64 {
+    let removed: u64 = 0
+    loop {
+        let expired = match p.records.front() {
+            .Some(r) => idmp_expired(r.at_ms, now, secs),
+            .None => false,
+        }
+        if !expired { break }
+        let .Some(rec) = p.records.pop_front() else { break }
+        let _ = p.index.remove(rec.iid)
+        removed += 1
+    }
+    removed
+}
+
+/// Removes expired IDMP records from every producer and forgets empty producer IDs.
+priv fn prune_idmp(mut s: Stream, now: i64) {
+    let n = s.producers.len()
+    if n == 0 { return }
+    let to_remove: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < n {
+        let vs = s.producers.values_view_mut()
+        let rem = prune_producer(mut vs[i], now, s.idmp_duration)
+        if rem > 0 { s.iids_tracked -= rem }
+        let vals2 = s.producers.values_view()
+        let empty = vals2[i].records.len() == 0
+        if empty {
+            let key = s.producers.keys_view()[i].clone()
+            to_remove.push(key)
+        }
+        i += 1
+    }
+    for j in 0..to_remove.len() {
+        let _ = s.producers.remove(to_remove[j].clone())
+    }
+}
+
+priv fn idmp_lookup(s: Stream, pid: [u8], iid: [u8]) -> Option<Id> {
+    let .Some(pi) = s.producers.index_of_slice_opt(pid) else { return .None }
+    let vals = s.producers.values_view()
+    let p = vals[pi]
+    let .Some(ii) = p.index.index_of_slice_opt(iid) else { return .None }
+    let ids = p.index.values_view()
+    .Some(ids[ii])
+}
+
+/// Adds a pid/iid mapping and enforces IDMP-MAXSIZE by evicting the oldest mapping for that
+/// producer. Increments iids-tracked and iids-added.
+priv fn idmp_put(mut s: Stream, pid: [u8], iid: Vec<u8>, id: Id, now: i64) {
+    if s.producers.index_of_slice_opt(pid) is .None {
+        let p = new_producer(s.key)
+        s.producers.insert(copy_bytes(pid), move p)
+    }
+    let .Some(pi) = s.producers.index_of_slice_opt(pid) else { return }
+    let ms = s.idmp_maxsize
+    let evicted: u64 = 0
+    let vs = s.producers.values_view_mut()
+    while vs[pi].records.len() >= ms {
+        let .Some(rec) = vs[pi].records.pop_front() else { break }
+        let _ = vs[pi].index.remove(rec.iid)
+        evicted += 1
+    }
+    vs[pi].records.push_back(IdmpRecord { iid: iid.clone(), stream_id: id, at_ms: now })
+    vs[pi].index.insert(iid.clone(), id)
+    if evicted > 0 { s.iids_tracked -= evicted }
+    s.iids_tracked += 1
+    s.iids_added += 1
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x
+    z = (z ^ (z >> 33)) * 0xff51afd7ed558ccd
+    z = (z ^ (z >> 33)) * 0xc4ceb9fe1a85ec53
+    z ^ (z >> 33)
+}
+
+@overflow(wrap)
+priv fn fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211
+}
+
+/// Content-derived idempotent ID for IDMPAUTO. Order-independent over field-value pairs, but
+/// distinguishes repeated pairs and field/value boundaries.
+@overflow(wrap)
+priv fn auto_iid(fields: [FieldArg]) -> Vec<u8> {
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let x1: u64 = 0
+    let x2: u64 = 0
+    let n = fields.len()
+    let i: u64 = 0
+    while i < n {
+        let f = fields[i]
+        let h1: u64 = 14695981039346656037
+        let h2: u64 = 0xcbf29ce484222325
+        let j: u64 = 0
+        while j < f.name.len() {
+            let b = f.name[j]
+            h1 = fnv_step(h1, b)
+            h2 = fnv_step(h2, b ^ 0x5a)
+            j += 1
+        }
+        h1 = fnv_step(h1, 255)
+        h2 = fnv_step(h2, 254)
+        j = 0
+        while j < f.value.len() {
+            let b = f.value[j]
+            h1 = fnv_step(h1, b)
+            h2 = fnv_step(h2, b ^ 0x5a)
+            j += 1
+        }
+        s1 += h1
+        s2 += h2
+        x1 ^= mix64(h1 + h2)
+        x2 ^= mix64(h2 + f.name.len() * 131 + f.value.len() * 17)
+        i += 1
+    }
+    let a = mix64(s1 ^ x1 ^ (n * 0x9e3779b97f4a7c15))
+    let b = mix64(s2 ^ x2 ^ (n * 0xbf58476d1ce4e5b9))
+    let out: Vec<u8> = Vec.with_capacity(16)
+    out.push_u64_le(a)
+    out.push_u64_le(b)
+    out
+}
+
+/// XCFGSET: changes IDMP duration/maxsize and clears all tracked producers. At least one option
+/// must be passed; duration is 1..86400 seconds and maxsize 1..10000 per producer. Lifetime
+/// iids-added/iids-duplicates counters are preserved; the producer map and iids-tracked reset.
+@derive(Copy)
+pub struct InvalidDuration {}
+@derive(Copy)
+pub struct InvalidMaxsize {}
+@derive(Copy)
+pub struct AtLeastOneParam {}
+
+pub fn Stream.xcfgset(mut s: Stream, duration: Option<u64>, maxsize: Option<u64>) -> () fails { InvalidDuration, InvalidMaxsize, AtLeastOneParam } {
+    if duration is .None && maxsize is .None { fail AtLeastOneParam {} }
+    if duration is .Some(_) {
+        let d = duration ?? 0
+        if d < 1 || d > 86400 { fail InvalidDuration {} }
+    }
+    if maxsize is .Some(_) {
+        let m = maxsize ?? 0
+        if m < 1 || m > 10000 { fail InvalidMaxsize {} }
+    }
+    if duration is .Some(_) { s.idmp_duration = duration ?? 100 }
+    if maxsize is .Some(_) { s.idmp_maxsize = maxsize ?? 100 }
+    s.producers = std.SecureMap.with_key<Vec<u8>, Producer>(s.key)
+    s.iids_tracked = 0
+}
+
+/// XIDMPRECORD: records an existing stream entry's pid/iid mapping. Repeating the same pair and
+/// stream ID is idempotent; the same pair pointing at another stream ID is an error.
+pub fn Stream.idmp_record(mut s: Stream, pid: [u8], iid: [u8], id: Id, now: i64) -> () fails { EmptyProducerId, EmptyIdempotentId, NoSuchEntry, IidConflict } {
+    if pid.len() == 0 { fail EmptyProducerId {} }
+    if iid.len() == 0 { fail EmptyIdempotentId {} }
+    if find_loc(s, id) is .None { fail NoSuchEntry {} }
+    prune_idmp(mut s, now)
+    if idmp_lookup(s, pid, iid) is .Some(old) {
+        let old_id = idmp_lookup(s, pid, iid) ?? Id.min()
+        if old_id == id { return }
+        fail IidConflict {}
+    }
+    idmp_put(mut s, pid, copy_bytes(iid), id, now)
+}
+
+/// IDMP settings and lifetime counters for XINFO STREAM.
+@derive(Copy)
+pub struct IdmpStats {
+    pub duration: u64
+    pub maxsize: u64
+    pub pids: u64
+    pub iids: u64
+    pub added: u64
+    pub duplicates: u64
+}
+
+pub fn Stream.idmp_stats(mut s: Stream, now: i64) -> IdmpStats {
+    prune_idmp(mut s, now)
+    IdmpStats {
+        duration: s.idmp_duration,
+        maxsize: s.idmp_maxsize,
+        pids: s.producers.len(),
+        iids: s.iids_tracked,
+        added: s.iids_added,
+        duplicates: s.iids_duplicates,
+    }
+}
+
+/// Appends one entry (XADD). Resolves auto and `ms-*` IDs, rejects duplicate IDMP messages
+/// before consuming an ID, writes the entry, and applies optional trimming.
+pub fn Stream.add(mut s: Stream, mode: IdMode, fields: [FieldArg], opts: AddOpts, now: i64) -> Id fails {
+    MustBeGreaterThanZero, EqualOrSmaller, Exhausted, EmptyProducerId, EmptyIdempotentId, IdmpNeedsAutoId
+} {
+    let kind = opts.idmp.kind
+    let iid: Vec<u8> = []
+    if kind != .Off {
+        if !(mode is .Auto) { fail IdmpNeedsAutoId {} }
+        if opts.idmp.pid.len() == 0 { fail EmptyProducerId {} }
+        if kind == .Manual {
+            if opts.idmp.iid.len() == 0 { fail EmptyIdempotentId {} }
+            iid = copy_bytes(opts.idmp.iid)
+        } else {
+            iid = auto_iid(fields)
+        }
+        prune_idmp(mut s, now)
+        if idmp_lookup(s, opts.idmp.pid, iid) is .Some(old) {
+            let old_id = idmp_lookup(s, opts.idmp.pid, iid) ?? Id.min()
+            s.iids_duplicates += 1
+            return old_id
+        }
+    }
+    let id = Id.resolve_add(mode, s.last, now)?
+    append_block(mut s, id, fields)
+    if kind != .Off {
+        idmp_put(mut s, opts.idmp.pid, iid, id, now)
+    }
+    match opts.trim {
+        .Some(ts) => {
+            let _ = Stream.trim(mut s, ts, opts.refs)
+        },
+        .None => {},
+    }
+    id
+}
+
+/// Marks lag unavailable in groups whose last delivered ID is before a deleted entry.
+priv fn invalidate_lag_after_delete(mut s: Stream, id: Id) {
+    let ng = s.groups.len()
+    let gi: u64 = 0
+    while gi < ng {
+        if s.groups[gi].alive && id > s.groups[gi].last_delivered {
+            s.groups[gi].lag_valid = false
+        }
+        gi += 1
+    }
+}
+
+/// Removes every group's PEL reference to `id` (DELREF cleanup).
+priv fn remove_pel_refs_all(mut s: Stream, id: Id) {
+    let ng = s.groups.len()
+    let gi: u64 = 0
+    while gi < ng {
+        if s.groups[gi].alive && s.groups[gi].pel.contains(id) {
+            let _ = pel_remove(mut s.groups[gi], id)
+        }
+        gi += 1
+    }
+}
+
+/// An entry may be removed with ACKED only if every live group has delivered past it and no
+/// group has it pending. With no groups every entry qualifies (matching the reference).
+priv fn acked_by_all(s: Stream, id: Id) -> bool {
+    let ng = s.groups.len()
+    let gi: u64 = 0
+    while gi < ng {
+        let g = s.groups[gi]
+        if g.alive {
+            if id > g.last_delivered { return false }
+            if g.pel.contains(id) { return false }
+        }
+        gi += 1
+    }
+    true
+}
+
+priv fn trim_exact(mut s: Stream, spec: TrimSpec, refs: RefPolicy) -> u64 {
+    let removed: u64 = 0
+    loop {
+        if s.count == 0 { break }
+        let .Some(first) = s.first_id() else { break }
+        let stop = match spec.kind {
+            .MaxLen { max } => s.count <= max,
+            .MinId { min } => !(first < min),
+        }
+        if stop { break }
+        if delete_id(mut s, first) {
+            if refs == .DelRef { remove_pel_refs_all(mut s, first) }
+            removed += 1
+        } else {
+            break
+        }
+    }
+    removed
+}
+
+priv fn trim_approx(mut s: Stream, spec: TrimSpec, refs: RefPolicy) -> u64 {
+    let nblocks = s.blocks.len()
+    let removed: u64 = 0
+    let used: u64 = 0
+    let i: u64 = 0
+    while i < nblocks {
+        let b = s.blocks[i]
+        if b.alive == 0 { break }
+        let qualifies = match spec.kind {
+            .MaxLen { max } => {
+                let rem = s.count - removed
+                rem >= b.alive && rem - b.alive >= max
+            },
+            .MinId { min } => b.last < min,
+        }
+        if !qualifies { break }
+        if spec.limit != 0 && used + b.alive > spec.limit { break }
+        used += b.alive
+        removed += b.alive
+        i += 1
+    }
+    if i == 0 { return 0 }
+    let bi: u64 = 0
+    while bi < i {
+        let b = s.blocks[bi]
+        invalidate_lag_after_delete(mut s, b.last)
+        if refs == .DelRef {
+            let n = b.ids.len()
+            let j: u64 = 0
+            while j < n {
+                if b.is_alive(j) { remove_pel_refs_all(mut s, b.ids[j]) }
+                j += 1
+            }
+        }
+        bi += 1
+    }
+    s.count -= removed
+    s.blocks.drop_front(i)
+    removed
+}
+
+priv fn trim_acked(mut s: Stream, spec: TrimSpec) -> u64 {
+    let need_total: u64 = match spec.kind {
+        .MaxLen { max } => if s.count > max { s.count - max } else { 0 },
+        .MinId { .. } => 0,
+    }
+    match spec.kind {
+        .MaxLen { .. } => if need_total == 0 { return 0 } else {},
+        .MinId { .. } => {},
+    }
+    let to_del: Vec<Id> = []
+    let examined: u64 = 0
+    let done = false
+    s.for_each_entry(Id.min(), Id.max(), false, 0, |v: EntryView| {
+        if done { return }
+        if spec.limit != 0 && examined >= spec.limit { done = true; return }
+        match spec.kind {
+            .MinId { min } => {
+                if v.id >= min { done = true; return }
+            },
+            .MaxLen { .. } => {
+                if to_del.len() >= need_total { done = true; return }
+            },
+        }
+        examined += 1
+        if acked_by_all(s, v.id) {
+            to_del.push(v.id)
+            match spec.kind {
+                .MaxLen { .. } => if to_del.len() >= need_total { done = true } else {},
+                .MinId { .. } => {},
+            }
+        }
+    })
+    let removed: u64 = 0
+    for i in 0..to_del.len() {
+        if delete_id(mut s, to_del[i]) { removed += 1 }
+    }
+    removed
+}
+
+/// Trims entries from the head of the stream per `spec`. Exact trimming removes a contiguous
+/// prefix (MAXLEN) or all IDs below MINID; approximate trimming removes whole blocks while the
+/// threshold leaves room and the LIMIT examination budget permits. ACKED scans entries and
+/// removes only those acknowledged by every group. With DELREF, removed IDs are also dropped
+/// from every group's PEL.
+priv fn trim_inner(mut s: Stream, spec: TrimSpec, refs: RefPolicy) -> u64 {
+    if s.count == 0 { return 0 }
+    match spec.kind {
+        .MaxLen { max } => if s.count <= max { return 0 } else {},
+        .MinId { .. } => {},
+    }
+    if refs == .Acked { return trim_acked(mut s, spec) }
+    if spec.approx { return trim_approx(mut s, spec, refs) }
+    trim_exact(mut s, spec, refs)
+}
+
+pub fn Stream.trim(mut s: Stream, spec: TrimSpec, refs: RefPolicy) -> u64 {
+    // Trimming does not advance max-deleted-entry-id in Redis 8.12.2 even though it deletes
+    // entries (only XDEL/XDELEX/XACKDEL update it); lag invalidation still happens.
+    let old_max_deleted = s.max_deleted
+    let removed = trim_inner(mut s, spec, refs)
+    s.max_deleted = old_max_deleted
+    removed
+}
+
+/// XDELEX result code: the entry was not in the stream.
+pub const DELEX_MISSING: i64 = -1
+/// XDELEX/XACKDEL result code: the entry was deleted (or acknowledged and deleted).
+pub const DELEX_DELETED: i64 = 1
+/// XDELEX/XACKDEL result code: not deleted because ACKED found pending/undelivered references.
+pub const DELEX_REFERENCED: i64 = 2
+
+/// XDELEX: deletes selected IDs with KEEPREF, DELREF, or ACKED handling. Returns one code per
+/// requested ID in order (-1 missing, 1 deleted, 2 skipped by ACKED). DELREF also clears
+/// dangling PEL references even when the stream entry is already gone.
+pub fn Stream.xdelex(mut s: Stream, ids: [Id], refs: RefPolicy) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let exists = find_loc(s, id) is .Some(_)
+        match refs {
+            .KeepRef => {
+                if delete_id(mut s, id) { out.push(DELEX_DELETED) } else { out.push(DELEX_MISSING) }
+            },
+            .DelRef => {
+                if delete_id(mut s, id) { out.push(DELEX_DELETED) } else { out.push(DELEX_MISSING) }
+                remove_pel_refs_all(mut s, id)
+            },
+            .Acked => {
+                if !exists {
+                    out.push(DELEX_MISSING)
+                } else if acked_by_all(s, id) {
+                    let _ = delete_id(mut s, id)
+                    out.push(DELEX_DELETED)
+                } else {
+                    out.push(DELEX_REFERENCED)
+                }
+            },
+        }
+    }
+    out
+}
+
+/// XACK: removes IDs from a group's PEL, returning how many were pending. A missing group is
+/// treated as an empty PEL (returns 0), matching the reference.
+pub fn Stream.xack(mut s: Stream, group: [u8], ids: [Id]) -> u64 {
+    let .Some(slot) = group_slot(s, group) else { return 0 }
+    let acked: u64 = 0
+    for i in 0..ids.len() {
+        if pel_remove(mut s.groups[slot], ids[i]) is .Some(_) { acked += 1 }
+    }
+    acked
+}
+
+@derive(Copy, Eq, Show)
+pub enum NackMode {
+    Silent
+    Fail
+    Fatal
+}
+
+/// RETRYCOUNT was negative.
+@derive(Copy)
+pub struct InvalidRetryCount {}
+
+/// XNACK: releases pending entries back to the group, unowned with delivery time 0 and FIFO
+/// NACK order. SILENT decrements the counter (floored at 0), FAIL leaves it, FATAL sets
+/// i64::MAX, and RETRYCOUNT overrides all three. FORCE creates a pending entry for an existing
+/// stream entry that is not in the PEL; missing stream entries are ignored.
+pub fn Stream.xnack(mut s: Stream, group: [u8], mode: NackMode, ids: [Id], retrycount: Option<i64>, force: bool) -> u64 fails { NoSuchGroup, InvalidRetryCount } {
+    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    if retrycount is .Some(_) {
+        let rc = retrycount ?? 0
+        if rc < 0 { fail InvalidRetryCount {} }
+    }
+    let processed: u64 = 0
+    for idx in 0..ids.len() {
+        let id = ids[idx]
+        let has = s.groups[slot].pel.contains(id)
+        if !has {
+            if !force { continue }
+            if find_loc(s, id) is .None { continue }
+            let start_count: i64 = if retrycount is .Some(_) {
+                retrycount ?? 0
+            } else {
+                match mode {
+                    .Fatal => 9223372036854775807,
+                    _ => 0,
+                }
+            }
+            pel_insert(mut s.groups[slot], id, Pending { owner: NO_CONSUMER, delivery_time: 0, count: start_count })
+            processed += 1
+            continue
+        }
+        let .Some(p) = s.groups[slot].pel.get_cloned(id) else { continue }
+        let new_count: i64 = if retrycount is .Some(_) {
+            retrycount ?? 0
+        } else {
+            match mode {
+                .Silent => if p.count > 0 { p.count - 1 } else { 0 },
+                .Fail => p.count,
+                .Fatal => 9223372036854775807,
+            }
+        }
+        if p.owner == NO_CONSUMER {
+            // Already NACKed: keep it in the NACKed zone but move it to the end of the FIFO.
+            s.groups[slot].pel.insert(id, Pending { owner: NO_CONSUMER, delivery_time: 0, count: new_count })
+            nack_queue_remove(mut s.groups[slot], id)
+            s.groups[slot].nacked.push(id)
+        } else {
+            if p.owner < s.groups[slot].consumers.len() {
+                let _ = s.groups[slot].consumers[p.owner].pending.remove(id)
+            }
+            s.groups[slot].pel.insert(id, Pending { owner: NO_CONSUMER, delivery_time: 0, count: new_count })
+            s.groups[slot].nacked_count += 1
+            s.groups[slot].nacked.push(id)
+        }
+        processed += 1
+    }
+    processed
+}
+
+/// XACKDEL: acknowledges IDs pending in `group` and conditionally deletes them. IDs not pending
+/// in that group return -1 and are untouched. KEEPREF/DELREF return 1 (including dangling
+/// pending IDs whose stream entry is already gone); ACKED returns 1 once every group has
+/// acknowledged the entry, otherwise 2. A missing group returns -1 for every ID.
+pub fn Stream.xackdel(mut s: Stream, group: [u8], ids: [Id], refs: RefPolicy) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(ids.len())
+    let .Some(slot) = group_slot(s, group) else {
+        for _ in 0..ids.len() { out.push(DELEX_MISSING) }
+        return out
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !s.groups[slot].pel.contains(id) {
+            out.push(DELEX_MISSING)
+            continue
+        }
+        let _ = pel_remove(mut s.groups[slot], id)
+        let exists = find_loc(s, id) is .Some(_)
+        match refs {
+            .KeepRef => {
+                if exists { let _ = delete_id(mut s, id) }
+                out.push(DELEX_DELETED)
+            },
+            .DelRef => {
+                if exists { let _ = delete_id(mut s, id) }
+                remove_pel_refs_all(mut s, id)
+                out.push(DELEX_DELETED)
+            },
+            .Acked => {
+                if acked_by_all(s, id) {
+                    if exists { let _ = delete_id(mut s, id) }
+                    out.push(DELEX_DELETED)
+                } else {
+                    out.push(DELEX_REFERENCED)
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn u64_to_i64_sat(v: u64) -> i64 {
+    if v > 9223372036854775807 { 9223372036854775807 } else { v.to_i64() }
+}
+
+/// XREADGROUP with `>`: reads entries after the group's last delivered ID, advances the group,
+/// and (unless NOACK) adds each delivered entry to the consumer's PEL with delivery time `now`.
+/// Returns the delivered entries in ascending order; an empty Vec means there was no new entry
+/// (the reference replies nil in that case). The consumer is created even when nothing is read.
+pub fn Stream.read_group_new(mut s: Stream, group: [u8], consumer: [u8], count: u64, noack: bool, now: i64) -> Vec<Entry> fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let cslot = ensure_consumer(mut s.groups[gslot], consumer, now)
+    let old_last = s.groups[gslot].last_delivered
+    let entries = s.read_after(old_last, count)
+    if entries.len() == 0 { return entries }
+    for i in 0..entries.len() {
+        let id = entries[i].id
+        if !noack {
+            if s.groups[gslot].pel.contains(id) {
+                let _ = pel_remove(mut s.groups[gslot], id)
+            }
+            pel_insert(mut s.groups[gslot], id, Pending { owner: cslot, delivery_time: now, count: 1 })
+        }
+        s.groups[gslot].last_delivered = id
+        s.groups[gslot].consumers[cslot].seen = now
+        s.groups[gslot].consumers[cslot].active = now
+    }
+    let new_last = s.groups[gslot].last_delivered
+    if !s.last.is_zero() && new_last >= s.last {
+        s.groups[gslot].entries_read = u64_to_i64_sat(s.added)
+        s.groups[gslot].lag_valid = true
+    } else if old_last.is_zero() {
+        // Reading starts from the beginning: the logical counter becomes the number
+        // delivered in this call, overriding any earlier explicit ENTRIESREAD.
+        let n = entries.len()
+        s.groups[gslot].entries_read = u64_to_i64_sat(n)
+    } else if s.groups[gslot].entries_read >= 0 {
+        let er = s.groups[gslot].entries_read
+        let add = u64_to_i64_sat(entries.len())
+        s.groups[gslot].entries_read = if er >= 9223372036854775807 - add { 9223372036854775807 } else { er + add }
+    }
+    entries
+}
+
+/// One entry returned by a group read: for history/claim reads `entry` is nil when the PEL
+/// points at a deleted stream entry. `idle` and `count` are the values from before a claim
+/// (used by XREADGROUP CLAIM's extended reply).
+pub struct PendingRead {
+    pub id: Id
+    pub entry: Option<Entry>
+    pub idle: i64
+    pub count: i64
+    /// True for a pending entry claimed by XREADGROUP CLAIM (reply has idle/count extension).
+    pub claimed: bool
+}
+
+@overflow(wrap)
+priv fn ms_between(now: i64, then: i64) -> i64 { now - then }
+
+/// XREADGROUP history read (ID other than `>`): returns pending entries owned by this consumer
+/// with ID > `after`, up to `count`. Each returned entry's delivery time becomes `now` and its
+/// delivery count increments. Missing stream payloads are returned with `.None` instead of being
+/// removed.
+pub fn Stream.read_group_history(mut s: Stream, group: [u8], consumer: [u8], after: Id, count: u64, now: i64) -> Vec<PendingRead> fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let cslot = ensure_consumer(mut s.groups[gslot], consumer, now)
+    let ids = consumer_pending_ids(s, gslot, cslot, after, count)
+    let out: Vec<PendingRead> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let entry_opt: Option<Entry> = match s.entry(id) {
+            .Some(v) => .Some(owned_entry(v)),
+            .None => .None,
+        }
+        let .Some(old) = s.groups[gslot].pel.get_cloned(id) else { continue }
+        let old_idle: i64 = if old.delivery_time == 0 { -1 } else { ms_between(now, old.delivery_time) }
+        let old_count = old.count
+        let new_count = if old.count >= 9223372036854775807 { old.count } else { old.count + 1 }
+        s.groups[gslot].pel.insert(id, Pending { owner: old.owner, delivery_time: now, count: new_count })
+        out.push(PendingRead { id, entry: entry_opt, idle: old_idle, count: old_count, claimed: false })
+    }
+    if out.len() > 0 {
+        s.groups[gslot].consumers[cslot].seen = now
+        s.groups[gslot].consumers[cslot].active = now
+    }
+    out
+}
+
+/// A pending entry as reported by XPENDING's detail form: idle is milliseconds since delivery,
+/// or -1 for a NACKed entry (consumer "").
+pub struct PendingInfo {
+    pub id: Id
+    pub owner: Vec<u8>
+    pub idle: i64
+    pub count: i64
+}
+
+pub struct ConsumerPendingSummary {
+    pub name: Vec<u8>
+    pub count: u64
+}
+
+pub struct PendingSummary {
+    pub count: u64
+    pub min: Option<Id>
+    pub max: Option<Id>
+    pub consumers: Vec<ConsumerPendingSummary>
+}
+
+/// XPENDING summary form: total PEL size, minimum and maximum pending ID, and pending counts
+/// for consumers with at least one pending entry (NACKed entries have no consumer).
+pub fn Stream.xpending_summary(s: Stream, group: [u8]) -> PendingSummary fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let g = s.groups[gslot]
+    let count = g.pel.len()
+    let consumers: Vec<ConsumerPendingSummary> = []
+    if count > 0 {
+        let n = g.consumers.len()
+        for i in 0..n {
+            let c = g.consumers[i]
+            if c.alive && c.pending.len() > 0 {
+                consumers.push(ConsumerPendingSummary { name: copy_bytes(c.name), count: c.pending.len() })
+            }
+        }
+    }
+    let min: Option<Id> = if count == 0 { .None } else { match g.pel.first_key_value_cloned() { .Some(kv) => .Some(kv.0), .None => .None } }
+    let max: Option<Id> = if count == 0 { .None } else { match g.pel.last_key_value_cloned() { .Some(kv) => .Some(kv.0), .None => .None } }
+    PendingSummary { count, min, max, consumers }
+}
+
+/// XPENDING detail form: pending entries in ID order in [start, end], filtered by optional
+/// IDLE (entries with idle less than min_idle are skipped; NACKed entries always qualify) and
+/// optional consumer name. `count == 0` returns empty. `now` is wall-clock milliseconds.
+pub fn Stream.xpending_detail(s: Stream, group: [u8], start: Id, end: Id, count: u64, min_idle: Option<i64>, consumer: Option<[u8]>, now: i64) -> Vec<PendingInfo> fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    if count == 0 || start > end { return [] }
+    let g = s.groups[gslot]
+    let pairs = g.pel.range_cloned(std.Bound.Included(start), std.Bound.Included(end))
+    let out: Vec<PendingInfo> = Vec.with_capacity(if count < pairs.len() { count } else { pairs.len() })
+    for i in 0..pairs.len() {
+        if out.len() >= count { break }
+        let id = pairs[i].0
+        let p = pairs[i].1
+        let owner_name = pending_owner(g, p)
+        if consumer is .Some(_) {
+            let want = consumer ?? []
+            if p.owner == NO_CONSUMER { continue }
+            if !owner_name.view_of().eq(want) { continue }
+        }
+        if min_idle is .Some(_) {
+            let min_idle_v = min_idle ?? 0
+            if p.delivery_time != 0 && ms_between(now, p.delivery_time) < min_idle_v { continue }
+        }
+        let idle: i64 = if p.delivery_time == 0 { -1 } else { ms_between(now, p.delivery_time) }
+        out.push(PendingInfo { id, owner: owner_name, idle, count: p.count })
+    }
+    out
+}
+
+/// Options for XCLAIM. `delivery_time` is an absolute Unix millisecond timestamp resolved by the
+/// command layer from IDLE/TIME (in argument order; negative IDLE is ignored and future TIME is
+/// clamped to `now` by the reference). A negative `retrycount` is ignored like the reference.
+pub struct ClaimOpts {
+    pub min_idle: i64
+    pub delivery_time: Option<i64>
+    pub retrycount: Option<i64>
+    pub force: bool
+    pub justid: bool
+    pub lastid: Option<Id>
+}
+
+pub fn ClaimOpts.new(min_idle: i64) -> ClaimOpts {
+    ClaimOpts { min_idle, delivery_time: .None, retrycount: .None, force: false, justid: false, lastid: .None }
+}
+
+/// XCLAIM: transfers ownership of the listed pending entries to `consumer` when their idle time
+/// is at least `opts.min_idle` (NACKed entries have delivery time 0 and are immediately
+/// claimable). Dangling PEL entries (stream entry gone) are removed from the PEL and skipped.
+/// FORCE creates a pending entry first for an existing stream entry; JUSTID skips the delivery
+/// counter increment and returns entries with empty field lists. LASTID advances the group's
+/// last-delivered ID when larger.
+pub fn Stream.xclaim(mut s: Stream, group: [u8], consumer: [u8], ids: [Id], opts: ClaimOpts, now: i64) -> Vec<Entry> fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let cslot = ensure_consumer(mut s.groups[gslot], consumer, now)
+    let rc_valid = opts.retrycount is .Some(_) && (opts.retrycount ?? -1) >= 0
+    let rc: i64 = opts.retrycount ?? 0
+    let base_time: i64 = if opts.delivery_time is .Some(_) {
+        let t = opts.delivery_time ?? now
+        if t > now { now } else { t }
+    } else {
+        now
+    }
+    let out: Vec<Entry> = []
+    let claimed_any = false
+    for idx in 0..ids.len() {
+        let id = ids[idx]
+        let has = s.groups[gslot].pel.contains(id)
+        if !has {
+            if !opts.force { continue }
+            if find_loc(s, id) is .None { continue }
+            let new_count: i64 = if rc_valid {
+                rc
+            } else if opts.justid {
+                1
+            } else {
+                2
+            }
+            pel_insert(mut s.groups[gslot], id, Pending { owner: cslot, delivery_time: base_time, count: new_count })
+            let fields: Vec<Field> = if opts.justid {
+                []
+            } else {
+                match s.entry(id) {
+                    .Some(v) => owned_fields(v),
+                    .None => [],
+                }
+            }
+            out.push(Entry { id, fields: move fields })
+            claimed_any = true
+            continue
+        }
+        let .Some(p) = s.groups[gslot].pel.get_cloned(id) else { continue }
+        if find_loc(s, id) is .None {
+            let _ = pel_remove(mut s.groups[gslot], id)
+            continue
+        }
+        let idle: i64 = if p.delivery_time == 0 { 9223372036854775807 } else { ms_between(now, p.delivery_time) }
+        if p.delivery_time != 0 && idle < opts.min_idle { continue }
+        let new_count: i64 = if rc_valid {
+            rc
+        } else if opts.justid {
+            p.count
+        } else if p.count >= 9223372036854775807 {
+            p.count
+        } else {
+            p.count + 1
+        }
+        let fields: Vec<Field> = if opts.justid {
+            []
+        } else {
+            match s.entry(id) {
+                .Some(v) => owned_fields(v),
+                .None => [],
+            }
+        }
+        let _ = pel_remove(mut s.groups[gslot], id)
+        pel_insert(mut s.groups[gslot], id, Pending { owner: cslot, delivery_time: base_time, count: new_count })
+        out.push(Entry { id, fields: move fields })
+        claimed_any = true
+    }
+    if opts.lastid is .Some(_) {
+        let lid = opts.lastid ?? Id.min()
+        if lid > s.groups[gslot].last_delivered { s.groups[gslot].last_delivered = lid }
+    }
+    if claimed_any {
+        s.groups[gslot].consumers[cslot].active = now
+    }
+    out
+}
+
+priv fn owned_fields(v: EntryView) -> Vec<Field> {
+    let fields: Vec<Field> = []
+    v.for_each_field(|name: [u8], value: [u8]| {
+        fields.push(Field { name: name.to_vec(), value: value.to_vec() })
+    })
+    fields
+}
+
+@derive(Copy)
+pub struct AutoClaimOpts {
+    pub count: u64
+    pub justid: bool
+}
+
+pub const AUTO_CLAIM_DEFAULT_COUNT: u64 = 100
+
+pub fn AutoClaimOpts.new() -> AutoClaimOpts { AutoClaimOpts { count: AUTO_CLAIM_DEFAULT_COUNT, justid: false } }
+
+pub struct AutoClaimResult {
+    pub cursor: Id
+    pub claimed: Vec<Entry>
+    pub deleted: Vec<Id>
+}
+
+/// XAUTOCLAIM: scans the group PEL from `start` upwards, examining at most `count * 10`
+/// entries, claiming at most `count` entries idle for more than `min_idle` milliseconds (NACKed
+/// entries are immediately eligible). Dangling entries are removed and returned in `deleted`.
+/// The cursor is the next pending ID to examine, or `0-0` after the end.
+pub fn Stream.xautoclaim(mut s: Stream, group: [u8], consumer: [u8], min_idle: i64, start: Id, opts: AutoClaimOpts, now: i64) -> AutoClaimResult fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let cslot = ensure_consumer(mut s.groups[gslot], consumer, now)
+    let count = if opts.count == 0 { AUTO_CLAIM_DEFAULT_COUNT } else { opts.count }
+    let scan_budget: u64 = if count > 1844674407370955161 { 18446744073709551615 } else { count * 10 }
+    let entries = s.groups[gslot].pel.range_cloned(std.Bound.Included(start), std.Bound.Unbounded)
+    let claimed: Vec<Entry> = []
+    let deleted: Vec<Id> = []
+    let cursor: Id = Id.min()
+    let scanned: u64 = 0
+    let i: u64 = 0
+    loop {
+        if claimed.len() >= count || scanned >= scan_budget {
+            cursor = if i < entries.len() { entries[i].0 } else { Id.min() }
+            break
+        }
+        if i >= entries.len() {
+            cursor = Id.min()
+            break
+        }
+        let id = entries[i].0
+        let p = entries[i].1
+        i += 1
+        scanned += 1
+        if find_loc(s, id) is .None {
+            let _ = pel_remove(mut s.groups[gslot], id)
+            deleted.push(id)
+            continue
+        }
+        if p.delivery_time != 0 && ms_between(now, p.delivery_time) <= min_idle { continue }
+        let fields: Vec<Field> = if opts.justid {
+            []
+        } else {
+            match s.entry(id) {
+                .Some(v) => owned_fields(v),
+                .None => [],
+            }
+        }
+        let new_count: i64 = if opts.justid {
+            p.count
+        } else if p.count >= 9223372036854775807 {
+            p.count
+        } else {
+            p.count + 1
+        }
+        let _ = pel_remove(mut s.groups[gslot], id)
+        pel_insert(mut s.groups[gslot], id, Pending { owner: cslot, delivery_time: now, count: new_count })
+        claimed.push(Entry { id, fields: move fields })
+    }
+    if claimed.len() > 0 {
+        s.groups[gslot].consumers[cslot].active = now
+    }
+    AutoClaimResult { cursor, claimed, deleted }
+}
+
+pub struct GroupSummaryInfo {
+    pub name: Vec<u8>
+    pub consumers: u64
+    pub pending: u64
+    pub last_delivered: Id
+    pub entries_read: Option<i64>
+    pub lag: Option<u64>
+}
+
+pub struct ConsumerInfo {
+    pub name: Vec<u8>
+    pub pending: u64
+    pub seen: i64
+    pub active: i64
+}
+
+@derive(Copy)
+pub struct ConsumerPending {
+    pub id: Id
+    pub delivery_time: i64
+    pub count: i64
+}
+
+pub struct ConsumerFullInfo {
+    pub name: Vec<u8>
+    pub seen: i64
+    pub active: i64
+    pub pending: Vec<ConsumerPending>
+}
+
+pub struct GroupFullInfo {
+    pub name: Vec<u8>
+    pub last_delivered: Id
+    pub entries_read: Option<i64>
+    pub lag: Option<u64>
+    pub pel_count: u64
+    pub nacked_count: u64
+    pub pending: Vec<PendingFull>
+    pub consumers: Vec<ConsumerFullInfo>
+}
+
+pub struct StreamInfo {
+    pub length: u64
+    pub blocks: u64
+    pub last_id: Id
+    pub max_deleted: Id
+    pub entries_added: u64
+    pub recorded_first_id: Id
+    pub idmp: IdmpStats
+    pub groups: u64
+    pub first: Option<Entry>
+    pub last: Option<Entry>
+}
+
+priv fn group_lag(s: Stream, g: Group) -> Option<u64> {
+    if !g.lag_valid { return .None }
+    if g.last_delivered.is_zero() { return .Some(s.added) }
+    if g.entries_read >= 0 {
+        let er = g.entries_read.to_u64()
+        if s.added >= er { return .Some(s.added - er) }
+        return .Some(0)
+    }
+    if g.last_delivered == s.last { return .Some(0) }
+    if s.count > 0 && g.last_delivered == s.blocks[0].first {
+        if s.added > 0 { return .Some(s.added - 1) }
+        return .Some(0)
+    }
+    .None
+}
+
+priv fn summary_of(g: Group, lag: Option<u64>) -> GroupSummaryInfo {
+    let consumers: u64 = 0
+    let n = g.consumers.len()
+    for i in 0..n {
+        if g.consumers[i].alive { consumers += 1 }
+    }
+    let er: Option<i64> = if g.entries_read >= 0 { .Some(g.entries_read) } else { .None }
+    GroupSummaryInfo {
+        name: copy_bytes(g.name),
+        consumers,
+        pending: g.pel.len(),
+        last_delivered: g.last_delivered,
+        entries_read: er,
+        lag,
+    }
+}
+
+/// XINFO GROUPS data for every live group, in slot/creation order.
+pub fn Stream.groups_info(s: Stream) -> Vec<GroupSummaryInfo> {
+    let out: Vec<GroupSummaryInfo> = []
+    let n = s.groups.len()
+    for i in 0..n {
+        let g = s.groups[i]
+        if g.alive { out.push(summary_of(g, group_lag(s, g))) }
+    }
+    out
+}
+
+/// Information for one group; `.None` when it does not exist.
+pub fn Stream.group_info(s: Stream, name: [u8]) -> Option<GroupSummaryInfo> {
+    let .Some(slot) = group_slot(s, name) else { return .None }
+    let g = s.groups[slot]
+    .Some(summary_of(g, group_lag(s, g)))
+}
+
+/// XINFO CONSUMERS data for one group, in slot/creation order.
+pub fn Stream.consumers_info(s: Stream, group: [u8]) -> Vec<ConsumerInfo> fails { NoSuchGroup } {
+    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let g = s.groups[slot]
+    let out: Vec<ConsumerInfo> = []
+    let n = g.consumers.len()
+    for i in 0..n {
+        let c = g.consumers[i]
+        if c.alive {
+            out.push(ConsumerInfo { name: copy_bytes(c.name), pending: c.pending.len(), seen: c.seen, active: c.active })
+        }
+    }
+    out
+}
+
+priv fn collect_pending_full(g: Group, count: u64) -> Vec<PendingFull> {
+    let out: Vec<PendingFull> = []
+    g.pel.for_each_range(std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, p: Pending| {
+        if count == 0 || out.len() < count {
+            out.push(PendingFull { id, owner: pending_owner(g, p), delivery_time: p.delivery_time, count: p.count })
+        }
+    })
+    out
+}
+
+/// Pending list for XINFO STREAM FULL: ID order, first `count` entries (`count == 0` all).
+pub fn Stream.group_pending_full(s: Stream, group: [u8], count: u64) -> Vec<PendingFull> fails { NoSuchGroup } {
+    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    collect_pending_full(s.groups[slot], count)
+}
+
+/// Consumer list for XINFO STREAM FULL: each consumer's pending entries in ID order, first
+/// `count` entries (`count == 0` all).
+pub fn Stream.consumers_full(s: Stream, group: [u8], count: u64) -> Vec<ConsumerFullInfo> fails { NoSuchGroup } {
+    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let g = s.groups[slot]
+    let out: Vec<ConsumerFullInfo> = []
+    let n = g.consumers.len()
+    for i in 0..n {
+        let c = g.consumers[i]
+        if !c.alive { continue }
+        let ids = c.pending.keys_cloned()
+        let plist: Vec<ConsumerPending> = []
+        for j in 0..ids.len() {
+            if count != 0 && plist.len() >= count { break }
+            let .Some(p) = g.pel.get_cloned(ids[j]) else { continue }
+            plist.push(ConsumerPending { id: ids[j], delivery_time: p.delivery_time, count: p.count })
+        }
+        out.push(ConsumerFullInfo { name: copy_bytes(c.name), seen: c.seen, active: c.active, pending: move plist })
+    }
+    out
+}
+
+/// Combined XINFO STREAM FULL group data.
+pub fn Stream.group_full_info(s: Stream, group: [u8], count: u64) -> GroupFullInfo fails { NoSuchGroup } {
+    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let g = s.groups[slot]
+    let er: Option<i64> = if g.entries_read >= 0 { .Some(g.entries_read) } else { .None }
+    let pending = collect_pending_full(g, count)
+    let consumers = Stream.consumers_full(s, group, count)?
+    GroupFullInfo {
+        name: copy_bytes(g.name),
+        last_delivered: g.last_delivered,
+        entries_read: er,
+        lag: group_lag(s, g),
+        pel_count: g.pel.len(),
+        nacked_count: g.nacked_count,
+        pending: move pending,
+        consumers: move consumers,
+    }
+}
+
+/// XINFO STREAM summary data. Prunes expired IDMP records using `now`.
+pub fn Stream.info(mut s: Stream, now: i64) -> StreamInfo {
+    let stats = s.idmp_stats(now)
+    let groups: u64 = 0
+    for i in 0..s.groups.len() {
+        if s.groups[i].alive { groups += 1 }
+    }
+    let first: Option<Entry> = match s.first_entry() {
+        .Some(v) => .Some(owned_entry(v)),
+        .None => .None,
+    }
+    let last: Option<Entry> = match s.last_entry() {
+        .Some(v) => .Some(owned_entry(v)),
+        .None => .None,
+    }
+    let rf = s.first_id() ?? Id.min()
+    StreamInfo {
+        length: s.count,
+        blocks: s.blocks.len(),
+        last_id: s.last,
+        max_deleted: s.max_deleted,
+        entries_added: s.added,
+        recorded_first_id: rf,
+        idmp: move stats,
+        groups,
+        first: move first,
+        last: move last,
+    }
+}
+
+@derive(Copy)
+priv struct ClaimCand {
+    id: Id
+    pending: Pending
+    idle: i64
+}
+
+/// XREADGROUP with `>` and CLAIM: claims pending entries idle at least `min_idle` ms first
+/// (NACKed entries in FIFO order, then other pending entries by descending idle time, ID
+/// ascending on ties), increments their counters and resets their delivery time to `now`; then
+/// reads new entries after the group's last delivered ID until `count` entries total (0 means
+/// unlimited). Claimed entries remain pending even with NOACK; NOACK only skips PEL insertion
+/// for new entries. `claimed` in each result distinguishes the extended reply form. Dangling
+/// pending entries are skipped and left in the PEL, matching the reference.
+pub fn Stream.read_group_claim(mut s: Stream, group: [u8], consumer: [u8], min_idle: i64, count: u64, noack: bool, now: i64) -> Vec<PendingRead> fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let cslot = ensure_consumer(mut s.groups[gslot], consumer, now)
+    // Collect non-NACKed idle candidates before mutating the PEL.
+    let cands: Vec<ClaimCand> = []
+    let g = s.groups[gslot]
+    g.pel.for_each_range(std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, p: Pending| {
+        if p.owner == NO_CONSUMER { return }
+        let idle: i64 = if p.delivery_time == 0 { 9223372036854775807 } else { ms_between(now, p.delivery_time) }
+        if idle < min_idle { return }
+        if find_loc(s, id) is .None { return }
+        cands.push(ClaimCand { id, pending: p, idle })
+    })
+    // Sort by idle descending, ID ascending on equal idle.
+    let n = cands.len()
+    let i: u64 = 1
+    while i < n {
+        let key = cands[i]
+        let j = i
+        while j > 0 {
+            let prev = cands[j - 1]
+            if prev.idle < key.idle || (prev.idle == key.idle && key.id < prev.id) {
+                cands[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        cands[j] = key
+        i += 1
+    }
+    let out: Vec<PendingRead> = []
+    // First the NACKed FIFO.
+    let qi: u64 = 0
+    while qi < s.groups[gslot].nacked.len() {
+        if count != 0 && out.len() >= count { break }
+        let id = s.groups[gslot].nacked[qi]
+        let .Some(p) = s.groups[gslot].pel.get_cloned(id) else {
+            let _ = s.groups[gslot].nacked.remove(qi) ?? id
+            continue
+        }
+        if p.owner != NO_CONSUMER {
+            let _ = s.groups[gslot].nacked.remove(qi) ?? id
+            continue
+        }
+        if find_loc(s, id) is .None {
+            qi += 1
+            continue
+        }
+        let entry: Option<Entry> = match s.entry(id) {
+            .Some(v) => .Some(owned_entry(v)),
+            .None => .None,
+        }
+        let old_idle = ms_between(now, p.delivery_time)
+        let new_count = if p.count >= 9223372036854775807 { p.count } else { p.count + 1 }
+        let _ = pel_remove(mut s.groups[gslot], id)
+        pel_insert(mut s.groups[gslot], id, Pending { owner: cslot, delivery_time: now, count: new_count })
+        out.push(PendingRead { id, entry, idle: old_idle, count: p.count, claimed: true })
+    }
+    // Then non-NACKed idle pending, longest idle first.
+    let ci: u64 = 0
+    while ci < cands.len() {
+        if count != 0 && out.len() >= count { break }
+        let c = cands[ci]
+        ci += 1
+        let .Some(p) = s.groups[gslot].pel.get_cloned(c.id) else { continue }
+        if p.owner == NO_CONSUMER { continue }
+        if find_loc(s, c.id) is .None { continue }
+        let entry: Option<Entry> = match s.entry(c.id) {
+            .Some(v) => .Some(owned_entry(v)),
+            .None => .None,
+        }
+        let new_count = if p.count >= 9223372036854775807 { p.count } else { p.count + 1 }
+        let _ = pel_remove(mut s.groups[gslot], c.id)
+        pel_insert(mut s.groups[gslot], c.id, Pending { owner: cslot, delivery_time: now, count: new_count })
+        out.push(PendingRead { id: c.id, entry, idle: ms_between(now, p.delivery_time), count: p.count, claimed: true })
+    }
+    // Then incoming entries until COUNT is met (or unlimited when COUNT is 0/absent).
+    let remaining: u64 = if count == 0 { 0 } else { count - out.len() }
+    if count == 0 || remaining > 0 {
+        let fresh = s.read_group_new(group, consumer, remaining, noack, now)?
+        for j in 0..fresh.len() {
+            out.push(PendingRead { id: fresh[j].id, entry: .Some(fresh[j].clone()), idle: 0, count: 0, claimed: false })
+        }
+    }
+    if out.len() > 0 {
+        s.groups[gslot].consumers[cslot].seen = now
+        s.groups[gslot].consumers[cslot].active = now
+    }
+    out
+}
+
+/// Approximate radix-tree node count for XINFO STREAM. With our block layout one block is one
+/// radix key; the reference's compressed radix tree has 1 node for 0-1 keys and keys+2 for more.
+pub fn Stream.radix_tree_nodes(s: Stream) -> u64 {
+    let n = s.blocks.len()
+    if n <= 1 { 1 } else { n + 2 }
+}
+
+/// Delivers at most one new entry (ID greater than the group's last-delivered ID) to the
+/// consumer, with the same PEL and entries-read updates as `read_group_new`. Returns `.None`
+/// when there is no newer entry (the consumer is still created and its seen time updated).
+/// Useful for MAXSIZE-style callers that must decide before delivering each entry.
+pub fn Stream.group_read_next(mut s: Stream, group: [u8], consumer: [u8], noack: bool, now: i64) -> Option<Entry> fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let cslot = ensure_consumer(mut s.groups[gslot], consumer, now)
+    let old_last = s.groups[gslot].last_delivered
+    let next: Option<Id> = .None
+    s.for_each_after(old_last, 1, |v: EntryView| { next = .Some(v.id) })
+    let .Some(id) = next else { return .None }
+    let entry: Entry = match s.entry(id) {
+        .Some(v) => owned_entry(v),
+        .None => return .None,
+    }
+    if !noack {
+        if s.groups[gslot].pel.contains(id) {
+            let _ = pel_remove(mut s.groups[gslot], id)
+        }
+        pel_insert(mut s.groups[gslot], id, Pending { owner: cslot, delivery_time: now, count: 1 })
+    }
+    s.groups[gslot].last_delivered = id
+    if !s.last.is_zero() && id >= s.last {
+        s.groups[gslot].entries_read = u64_to_i64_sat(s.added)
+        s.groups[gslot].lag_valid = true
+    } else if old_last.is_zero() {
+        s.groups[gslot].entries_read = 1
+    } else if s.groups[gslot].entries_read >= 0 {
+        let er = s.groups[gslot].entries_read
+        s.groups[gslot].entries_read = if er >= 9223372036854775807 { er } else { er + 1 }
+    }
+    s.groups[gslot].consumers[cslot].seen = now
+    s.groups[gslot].consumers[cslot].active = now
+    .Some(entry)
+}
+
+/// Returns and re-delivers at most one pending entry owned by the consumer with ID > `after`
+/// (history cursor form of XREADGROUP). Updates delivery time and count like the batch form.
+pub fn Stream.group_history_next(mut s: Stream, group: [u8], consumer: [u8], after: Id, now: i64) -> Option<PendingRead> fails { NoSuchGroup } {
+    let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let cslot = ensure_consumer(mut s.groups[gslot], consumer, now)
+    let ids = consumer_pending_ids(s, gslot, cslot, after, 1)
+    if ids.len() == 0 { return .None }
+    let id = ids[0]
+    let entry_opt: Option<Entry> = match s.entry(id) {
+        .Some(v) => .Some(owned_entry(v)),
+        .None => .None,
+    }
+    let .Some(old) = s.groups[gslot].pel.get_cloned(id) else { return .None }
+    let old_idle: i64 = if old.delivery_time == 0 { -1 } else { ms_between(now, old.delivery_time) }
+    let old_count = old.count
+    let new_count = if old.count >= 9223372036854775807 { old.count } else { old.count + 1 }
+    s.groups[gslot].pel.insert(id, Pending { owner: old.owner, delivery_time: now, count: new_count })
+    s.groups[gslot].consumers[cslot].seen = now
+    s.groups[gslot].consumers[cslot].active = now
+    .Some(PendingRead { id, entry: entry_opt, idle: old_idle, count: old_count, claimed: false })
+}
