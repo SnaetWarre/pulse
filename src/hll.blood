@@ -354,6 +354,8 @@ priv fn estimate(hist: [u64]) -> u64 {
         j -= 1u64
     }
     z = z + m * sigma(hist[0].to_f64() / m)
+    // Only a damaged value has every register at 63. Redis replies this for an infinite count.
+    if z == 0.0f64 { return 1u64 << 63u64 }
     (HLL_ALPHA_INF * m * m / z + 0.5f64).to_u64()
 }
 

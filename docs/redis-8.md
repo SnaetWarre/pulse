@@ -132,6 +132,8 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `GEOSEARCH` and the `GEORADIUS` family find places that Redis misses: near the poles, on the other side of the 180th meridian, and at exactly longitude 180 or latitude 85.05112878.
 - Without `ASC`, `DESC` or `COUNT`, geo searches return places in the order of their geohash. Redis leaves the order open. Places at the same distance can also swap, and `COUNT` with `ANY` can pick other places.
 - The last digit of a distance stored with `STOREDIST` differs in about 1 of 700 cases.
+- After a restart, a HyperLogLog value can be packed where it had run lengths, or the other way round, if `hll-sparse-max-bytes` was changed with `CONFIG SET`. Its count is the same.
+- `PFADD` can leave other bytes in a HyperLogLog value that was damaged by hand, for instance with `SETRANGE`.
 - `PFDEBUG SIMD` only replies. `PFCOUNT` of several large values takes about 1.5 times as long as in Redis, and `PFMERGE` of them about twice as long.
 - `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed.
 - `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.

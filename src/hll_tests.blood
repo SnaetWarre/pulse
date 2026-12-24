@@ -115,3 +115,10 @@ test "hll malformed bodies do not trap" {
     assert counted(e) is .None
     assert !raised(mut regs, e)
 }
+
+test "hll with every register at its highest has the count Redis gives" {
+    let regs = no_regs()
+    for i in 0u64..REGS { regs[i] = 63u8 }
+    assert count_regs(regs) == 1u64 << 63u64
+    assert (counted(from_regs(regs, true, 0u64)) ?? 0u64) == 1u64 << 63u64
+}
