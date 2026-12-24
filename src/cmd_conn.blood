@@ -76,6 +76,11 @@ fn reply_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut out: std.
     pulse.resp.bulk(mut out, "role")
     pulse.resp.bulk(mut out, "master")
     pulse.resp.bulk(mut out, "modules")
+    push_modules(mut out, resp)
+}
+
+/// The modules that Redis comes with, as a list.
+pub fn push_modules(mut out: std.bytes.Bytes, resp: u8) {
     pulse.resp.array(mut out, 1u64)
     pulse.resp.map(mut out, resp, 4u64)
     pulse.resp.bulk(mut out, "name")
@@ -184,6 +189,7 @@ fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64) {
     b.push_str(" idle="); b.push_i64((ctx.now_ms - c.active_ms) / 1000)
     b.push_str(" flags=")
     let from = b.len()
+    for m in ctx.monitors { if m.sid == c.id { b.push_byte('O') } }
     if ctx.is_subscriber(slot) { b.push_byte('P') }
     if c.queued >= 0 { b.push_byte('x') }
     if c.blocked { b.push_byte('b') }
@@ -678,6 +684,8 @@ fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     let _ = ctx.db.use_db(0)
     ses.no_evict = false
     ses.no_touch = false
+    ses.monitor = false
+    ctx.stop_monitor(ses.id)
     ses.reply_mode = 0
     ses.skip_replies = 0
     ses.authenticated = !ctx.password_set

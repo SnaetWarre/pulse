@@ -1,0 +1,76 @@
+/// What the operating system says of this process.
+namespace pulse.process
+
+@repr(C) @derive(Copy)
+struct Usage { words: [i64; 18] }
+
+@repr(C)
+struct Names { text: [u8; 390] }
+
+pub shareable extern service Sys {
+    priv fn getpid() -> i32 = "getpid";
+    priv fn getrusage(who: i32, mut out: Usage) -> i32 = "getrusage";
+    priv fn uname(mut out: Names) -> i32 = "uname";
+    priv fn readlink(path: std.ffi.CStr, mut to: [u8]) -> i64 = "readlink";
+}
+
+/// CPU time in microseconds: in the kernel and outside it.
+@derive(Copy)
+pub struct CpuTime { pub sys: u64 = 0, pub user: u64 = 0 }
+
+/// What INFO says of the process.
+pub struct Facts {
+    pub id: i32 = 0
+    /// The kernel and the machine, such as `Linux 6.8.0 x86_64`.
+    pub system: str = "Linux"
+    /// The path of the program.
+    pub executable: str = ""
+    /// Where it runs.
+    pub dir: str = ""
+    pub all: CpuTime = CpuTime {}
+    pub main: CpuTime = CpuTime {}
+}
+
+pub fn Facts.read() -> Facts needs { Sys } {
+    let f = Facts { id: Sys.getpid() }
+    let n = Names { text: [0u8; 390] }
+    if Sys.uname(mut n) == 0 {
+        let b = std.bytes.Bytes.new()
+        for field in [0u64, 2, 4] {
+            if field > 0 { b.push_byte(' ') }
+            let i = field * 65
+            while i < 390 && n.text[i] != 0 { b.push_byte(n.text[i]); i += 1 }
+        }
+        f.system = b.to_str() ?? "Linux"
+    }
+    f.executable = target(c"/proc/self/exe")
+    f.dir = target(c"/proc/self/cwd")
+    f.refresh()
+    f
+}
+
+/// Where a symbolic link leads.
+fn target(path: std.ffi.CStr) -> str needs { Sys } {
+    let to = [0u8; 4096]
+    let len = Sys.readlink(path, mut to[..])
+    if len > 0 { std.text.from_utf8_slice(to[0..len.to_u64()]) ?? "" } else { "" }
+}
+
+/// Reads the CPU time again.
+pub fn Facts.refresh(mut f: Facts) needs { Sys } {
+    f.all = cpu_time(0)
+    f.main = cpu_time(1)
+}
+
+/// Of the whole process (0), or of the thread that asks (1).
+fn cpu_time(who: i32) -> CpuTime needs { Sys } {
+    let u = Usage { words: [0i64; 18] }
+    if Sys.getrusage(who, mut u) != 0 { return CpuTime {} }
+    CpuTime { user: (u.words[0] * 1_000_000 + u.words[1]).to_u64(), sys: (u.words[2] * 1_000_000 + u.words[3]).to_u64() }
+}
+
+/// Stops the whole process, busily: DEBUG SLEEP has no access to the clock of the system.
+pub fn pause(us: u64) {
+    let from = std.perf.now_ns()
+    while std.perf.now_ns().saturating_sub(from) / 1000 < us {}
+}

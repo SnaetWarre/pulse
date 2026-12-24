@@ -21,14 +21,14 @@ priv fn op_data(op: u64, fd: i32) -> u64 {
 
 /// Serves until SIGINT or SIGTERM. Returns false if this kernel can't run it, before serving anyone.
 priv fn serve_uring(
-    cfg: Config,
+    cfg: pulse.config.Start,
     listener: std.os.Fd,
     sig: std.sys.SignalWatcher,
     mut ctx: pulse.ctx.Ctx,
     mut aof: Option<pulse.aof.Aof>,
     port: u16,
     laddr: str,
-) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError } {
     let .Some(lnat) = std.sys.Net.native_fd(listener) else { return false }
     let .Some(sig_fd) = std.sys.Signals.poll_fd(sig) else { return false }
     let sig_raw = std.os.BorrowedFd.raw_fd(sig_fd)
@@ -41,6 +41,7 @@ priv fn serve_uring(
     if !push_signal(mut ring, sig_raw) || !ring.push_accept(lnat, op_data(OP_ACCEPT, 0)) {
         return false
     }
+    ctx.network = "io_uring"
     std.sys.Stdio.eprintln("pulse: using io_uring\npulse: ready on ${cfg.host.text()}:$port")
 
     let lim = Limits {}
@@ -84,7 +85,8 @@ priv fn serve_uring(
         ctx.now_us = wall_ns / 1000
 
         if now_ns >= next_sweep {
-            if ctx.pause_until_ms == 0 { ctx.db.tend(now_ms, 20000) }
+            ctx.process.refresh()
+            if ctx.pause_until_ms == 0 && ctx.sweeping { ctx.db.tend(now_ms, 20000) }
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             accept_failed = false
         }
@@ -110,7 +112,7 @@ priv fn serve_uring(
                 accepting = false
                 if done.res < 0 {
                     accept_failed = true
-                } else if client_count >= MAX_CLIENTS {
+                } else if client_count >= ctx.max_clients {
                     reject_client(done.res)
                 } else {
                     let fd = done.res
@@ -135,6 +137,7 @@ priv fn serve_uring(
         }
 
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut touched, lim) }
+        write_log(mut ctx)
         if ctx.shutdown { stopped = true }
         if aof.is_some() {
             append_aof(mut aof, mut ctx)?
@@ -223,6 +226,7 @@ priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.c
     }
     if r.dropped { return }
     r.session.traffic.bytes_out += res.to_u64()
+    r.session.traffic.writes += 1
     let at = r.sent_from + res.to_u64()
     if at < buf.len() {
         if at > buf.len() / 2 {

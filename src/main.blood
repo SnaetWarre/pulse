@@ -1,108 +1,45 @@
 namespace pulse
 
-priv const HELP: str = "Usage: pulse [options]\n  --host <ipv4|localhost>  bind address (default 127.0.0.1)\n  --port <0..65535>        listen port (default 6379)\n  --databases <1..16384>   number of databases (default 16)\n  --aof <path>             append-only file\n  --epoll                  use epoll even if io_uring works\n  --help                   show this help\n  --version                show the version\n"
+priv const HELP: str = "Usage: pulse [/path/to/redis.conf] [options]\n       pulse [/path/to/redis.conf] [options] -    read more settings from standard input\n  --host <ipv4|localhost>  bind address (default 127.0.0.1)\n  --port <0..65535>        listen port (default 6379)\n  --databases <1..16384>   number of databases (default 16)\n  --aof <path>             append-only file\n  --epoll                  use epoll even if io_uring works\n  --<setting> <value>      any setting of redis.conf\n  --help                   show this help\n  --version                show the version\n"
 
 pub enum Command {
-    Run(pulse.server.Config)
+    /// What to start with, and the options as lines of a configuration file.
+    Run(pulse.config.Start, Vec<u8>)
     Help
     Version
     Error(str)
 }
 
-priv fn parse_port(s: str) -> Option<u16> {
-    if s.len == 0 {
-        return .None
-    }
-    let n: u64 = 0
-    for i in 0..s.len {
-        let b = s.byte(i)
-        if b < 48u8 || b > 57u8 {
-            return .None
-        }
-        n = n * 10 + (b - 48u8).to_u64()
-        if n > 65535 {
-            return .None
-        }
-    }
-    .Some(n.to_u16())
-}
-
 /// Parses the process arguments after the program name. Pure, so it is unit tested directly.
 pub fn parse_args(args: Vec<str>) -> Command {
-    let host = std.sys.Ipv4Addr.LOCALHOST
-    let port: u16 = 6379
-    let aof: Option<str> = .None
-    let epoll = false
-    let databases: u64 = 16
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        if arg == "--help" {
-            return .Help
-        } else if arg == "--version" {
-            return .Version
-        } else if arg == "--host" {
-            if args.len() - i < 2 {
-                return .Error("missing value for --host")
-            }
-            let text = args[i + 1]
-            if text == "localhost" {
-                host = std.sys.Ipv4Addr.LOCALHOST
-            } else {
-                let parsed: Option<std.sys.Ipv4Addr> = try {
-                    Option.Some(std.sys.Ipv4Addr.parse(text)?)
-                } catch {
-                    std.Malformed { .. } => Option.None
-                }
-                match parsed {
-                    .None => return .Error("invalid host: $text"),
-                    .Some(value) => host = value,
-                }
-            }
-            i += 2
-        } else if arg == "--port" {
-            if args.len() - i < 2 {
-                return .Error("missing value for --port")
-            }
-            let text = args[i + 1]
-            match parse_port(text) {
-                .None => return .Error("invalid port: $text"),
-                .Some(value) => port = value,
-            }
-            i += 2
-        } else if arg == "--aof" {
-            if args.len() - i < 2 {
-                return .Error("missing value for --aof")
-            }
-            let text = args[i + 1]
-            if text.len == 0 {
-                return .Error("invalid AOF path")
-            }
-            aof = .Some(text.clone())
-            i += 2
-        } else if arg == "--databases" {
-            if args.len() - i < 2 {
-                return .Error("missing value for --databases")
-            }
-            let text = args[i + 1]
-            match parse_port(text) {
-                .None => return .Error("invalid databases: $text"),
-                .Some(value) => {
-                    if value == 0u16 || value > 16384u16 {
-                        return .Error("invalid databases: $text")
-                    }
-                    databases = value.to_u64()
-                },
-            }
-            i += 2
-        } else if arg == "--epoll" {
-            epoll = true
-            i += 1
-        } else {
-            return .Error("unknown option: $arg")
-        }
+    if args.len() == 1 {
+        if args[0] == "--help" || args[0] == "-h" { return .Help }
+        if args[0] == "--version" || args[0] == "-v" { return .Version }
     }
-    .Run(pulse.server.Config { host, port, aof, epoll, databases })
+    let s = pulse.config.Start {}
+    let from: u64 = 0
+    let to = args.len()
+    if to > 1 && args[to - 1] == "-" { s.input = true; to -= 1 }
+    if to > 0 && (args[0] == "-" || !args[0].starts_with("-")) {
+        if args[0] == "-" { s.input = true } else { s.file = args[0].clone() }
+        from = 1
+    }
+    try {
+        let lines = pulse.config.options(args[from..to], mut s)?
+        .Run(s, lines)
+    } catch {
+        pulse.config.Fault { text } => .Error(text)
+    }
+}
+
+/// Everything the configuration file and the options say.
+fn settle(move s: pulse.config.Start, lines: [u8]) -> pulse.config.Start needs { std.sys.Fs } fails { pulse.config.Fault } {
+    let start = s
+    let file = start.file.clone()
+    if file.len > 0 { pulse.config.read_file(file, mut start, 0)? }
+    if start.input { pulse.config.read_file("/dev/stdin", mut start, 0)? }
+    pulse.config.read_lines(lines, mut start, 0)?
+    start
 }
 
 priv fn print_out(s: str) -> u8 needs { std.sys.Stdio } {
@@ -121,15 +58,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Sign
         .Version => print_out("pulse 0.1.0\n"),
         .Error(message) => {
             std.sys.Stdio.eprintln("pulse: $message")
-            2
+            1
         },
-        .Run(cfg) => {
+        .Run(given, lines) => {
             try {
-                pulse.server.run(cfg)?
+                let cfg = settle(given.clone(), lines)?
+                provide { pulse.process.Sys } { pulse.server.run(cfg)? }
                 0
             } catch {
                 std.sys.IoError { path, kind } => {
                     std.sys.Stdio.eprintln("pulse: ${std.sys.IoError { path: path.clone(), kind }}")
+                    1
+                },
+                pulse.config.Fault { text } => {
+                    std.sys.Stdio.eprintln("pulse: $text")
                     1
                 },
                 pulse.aof.Corrupt { at } => {

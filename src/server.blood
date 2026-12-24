@@ -5,7 +5,7 @@ namespace pulse.server
 priv const LISTENER: u64 = 9223372036854775808
 /// Sentinel token for the signal watcher's descriptor.
 priv const SIGNALS: u64 = 9223372036854775809
-priv const MAX_CLIENTS: u64 = 10_000
+
 /// Bounds on one client's buffers, in bytes. The model checker runs the same code with tiny ones.
 @derive(Copy)
 priv struct Limits {
@@ -22,16 +22,6 @@ priv struct Limits {
 }
 priv const SWEEP_NS: u64 = 100_000_000
 priv const SYNC_NS: u64 = 1_000_000_000
-
-pub struct Config {
-    host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
-    port: u16 = 6379
-    aof: Option<str> = .None
-    /// Use epoll even if io_uring works.
-    epoll: bool = false
-    /// Number of databases (SELECT range).
-    databases: u64 = 16
-}
 
 @derive(Copy, Eq)
 priv enum Mode {
@@ -114,12 +104,12 @@ priv enum SendStep {
 }
 
 /// Serves until SIGINT or SIGTERM, then returns once every written change is on disk.
-pub fn run(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, pulse.aof.Corrupt } {
+pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt } {
     serve(cfg)?
     std.sys.Stdio.eprintln("pulse: stopped")
 }
 
-priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, pulse.aof.Corrupt } {
+priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
 
@@ -162,14 +152,18 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     ctx.host = cfg.host.text()
     ctx.aof_on = cfg.aof is .Some(_)
     if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
-    ctx.run_id = "0123456789abcdef0123456789abcdef01234567"
+    ctx.process = pulse.process.Facts.read()
+    ctx.run_id = ctx.new_run_id()
+    ctx.replid = ctx.new_run_id()
     let laddr = make_laddr(ctx.host, port)
-    let port_s = std.bytes.Bytes.new()
-    port_s.push_u64(port.to_u64())
-    let _ = ctx.config_set(b"port", port_s.to_str() ?? "6379")
-    let db_s = std.bytes.Bytes.new()
-    db_s.push_u64(cfg.databases)
-    let _ = ctx.config_set(b"databases", db_s.to_str() ?? "16")
+    ctx.config_file = if cfg.file.len == 0 || cfg.file.starts_with("/") { cfg.file.clone() } else { "${ctx.process.dir}/${cfg.file}" }
+    let _ = ctx.config_set(b"dir", ctx.process.dir.clone())
+    for (name, value) in cfg.values { let _ = ctx.config_set(std.bytes.of_str(name), value) }
+    let _ = ctx.config_set(b"bind", ctx.host.clone())
+    let _ = ctx.config_set(b"port", "$port")
+    let _ = ctx.config_set(b"databases", "${cfg.databases}")
+    let idle = pulse.config.idle(cfg)
+    if idle.len > 0 { std.sys.Stdio.eprintln("pulse: these settings have no effect yet: $idle") }
 
     if !cfg.epoll && serve_uring(cfg, listener, sig, mut ctx, mut aof, port, laddr)? {
         return
@@ -214,7 +208,8 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
         closed_batch.clear()
 
         if now_ns >= next_sweep {
-            if ctx.pause_until_ms == 0 { ctx.db.tend(now_ms, 20000) }
+            ctx.process.refresh()
+            if ctx.pause_until_ms == 0 && ctx.sweeping { ctx.db.tend(now_ms, 20000) }
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             if !listener_watched {
                 std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
@@ -243,7 +238,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                             break
                         },
                         .Client(fd) => {
-                            if client_count >= MAX_CLIENTS {
+                            if client_count >= ctx.max_clients {
                                 reject_client(fd)
                             } else {
                                 let ok = try {
@@ -288,6 +283,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
             }
         }
         if ctx.track.news { pulse.track.broadcast(mut ctx); deliver_pushes(mut ctx, mut conns, mut send_list, lim) }
+        write_log(mut ctx)
         if ctx.shutdown { stopped = true }
         if stopped {
             break
@@ -488,6 +484,7 @@ priv fn count_commands(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, reque
     let ran = requests.saturating_sub(ctx.not_run)
     ctx.not_run = 0
     ctx.commands_processed += ran
+    ctx.net.requests += requests
     ses.traffic.cmds += ran
 }
 
@@ -620,6 +617,7 @@ priv fn flush(mut c: Conn, lim: Limits) -> Flush needs { std.sys.Net } {
             .Moved(n) => {
                 c.out_at += n
                 c.session.traffic.bytes_out += n
+                c.session.traffic.writes += 1
             },
             .Blocked => {
                 // Give back the sent part once it outweighs the rest, so it can't pile up.
@@ -905,6 +903,7 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
 
 /// Ends the waits whose time is up.
 priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
+    ctx.count_turn()
     // What expired between two commands is nobody's doing.
     ctx.actor = 0
     ctx.drain_expired()
@@ -996,6 +995,14 @@ priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
                 pulse.track.write_lost(mut conns[i].outbox, id)
                 pushed(mut ctx, mut conns[i], mut list, lim)
             },
+            .Shown(line) => {
+                for r in ctx.monitors.clone() {
+                    let .Some(i) = slot_of(conns, r.fd, r.sid) else { continue }
+                    if conns[i].session.reply_mode == 1 { continue }
+                    conns[i].outbox.push_bytes(line.view_of())
+                    pushed(mut ctx, mut conns[i], mut list, lim)
+                }
+            },
         }
     }
 }
@@ -1028,10 +1035,17 @@ priv fn deliver(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>
 
 /// Sees to a client that just got something it didn't ask for now.
 priv fn pushed(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, lim: Limits) {
-    // As in Redis, only subscribers have a limit. Any other client may be reading a large reply.
-    if unsent(c) + c.in_flight > lim.behind && ctx.is_subscriber(c.session.slot) { drop_client(mut c) }
+    // As in Redis, only subscribers and clients with MONITOR have a limit. Any other client may be reading a large reply.
+    if unsent(c) + c.in_flight > lim.behind && (c.session.monitor || ctx.is_subscriber(c.session.slot)) { drop_client(mut c) }
     if c.sending || c.write_wanted { record(mut c, mut ctx, false) }
     queue_send(mut list, mut c)
+}
+
+/// Prints what commands wrote to the log.
+priv fn write_log(mut ctx: pulse.ctx.Ctx) needs { std.sys.Stdio } {
+    if ctx.log.len() == 0 { return }
+    for line in ctx.log { std.sys.Stdio.eprintln("pulse: ${pulse.ctx.bytes_to_str(line.view_of())}") }
+    ctx.log.clear()
 }
 
 /// Gives up on a client whose connection broke or that doesn't read: nobody will see its replies.

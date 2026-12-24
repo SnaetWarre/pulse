@@ -44,6 +44,9 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - A `catch` arm that returns an `Option` needs the type spelled out: `let x: Option<T> = try { .. } catch { .. => .None }`.
 - Tests sit in a sibling `foo_tests.blood` with the same `namespace`: `test "title" { assert x == y }`.
 
+- C functions go in an `extern service` (`Sys` in `src/process.blood`). Only `main` can `provide` it, and every function on the way declares `needs { pulse.process.Sys }`. List the symbols under `ffi` in `package.blood`. A C string is a `std.ffi.CStr`, written `c"text"`.
+- A closure can't be kept in a variable. Write it as the argument of the call.
+
 ## Model checking with `verify`
 
 - Add it with `blood pkg add verify --test`. It is a test-only dependency, pinned in `package.lock`, and is not in the `pulse` binary. Even so, `blood build` and `blood check` refuse to run in a fresh clone until `blood pkg fetch` has run once. A warm package cache hides this.

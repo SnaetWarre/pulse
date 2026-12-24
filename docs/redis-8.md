@@ -121,7 +121,7 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG` and `LATENCY` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS` and `INFO` commands.
 
 - `MIGRATE` is missing.
 - When `CLIENT TRACKING` remembers more than `tracking-table-max-keys` keys, Pulse forgets some at the start of a turn of its event loop, and Redis before the next command. A client with `NOLOOP` always hears of that in Pulse. In Redis it doesn't when its own command came next.
@@ -139,6 +139,13 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `SLOWLOG` hides the arguments of a malformed `AUTH`, `HELLO` or `CONFIG SET requirepass` as well.
 - A command that waits counts in `total_commands_processed` when it begins to wait. In Redis it counts when its wait ends.
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
+- Pulse listens on one IPv4 address, 127.0.0.1 unless told otherwise, and `CONFIG SET` can't change `port` or `bind` while it runs. It takes at most 16,384 databases.
+- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `aclfile`, `unixsocket`, `tls-port`, `user`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default. `CONFIG REWRITE` is missing.
+- `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
+- `MODULE LIST` names `vectorset`, as Redis does, but Pulse can't load modules.
+- `LOLWUT` draws its own picture.
+- `INFO` has the fields of Redis. Those about things that Pulse doesn't have are 0, `avg_ttl` and `subexpiry` too, and the CPU time is up to 0.1 seconds old. The section `memory` still has made-up numbers, and `keysizes` and `streams` are empty.
+- `HOTKEYS` counts a command inside `MULTI` with its own size. Redis counts it with the size of `EXEC` and of all replies so far. Pulse remembers up to 8,192 keys and then forgets those that took least. Of `SORT` with `STORE` it counts the first key only.
 - `AUTH` with a wrong password and a user name always gets a reply. Redis 8.12.2 sends none when the client sent more commands in the same write, and doesn't count the call.
 - `PUBSUB CHANNELS` lists the channels in another order, which Redis leaves open. So do `UNSUBSCRIBE` and its relatives without arguments.
 - `DUMP` gives the same value, but not always the same bytes. Compression can pick other matches, and large hashes, sets and streams can be cut or ordered differently. Redis can `RESTORE` what Pulse dumps, and the other way round, including streams from older Redis versions.

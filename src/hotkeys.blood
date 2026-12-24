@@ -1,0 +1,233 @@
+/// HOTKEYS: which keys take the most time and network traffic.
+namespace pulse.hotkeys
+
+@derive(Copy)
+struct Tally { us: u64 = 0, bytes: u64 = 0 }
+
+/// What HOTKEYS START asked for, and what was seen since.
+pub struct Hotkeys {
+    /// There was a START and no RESET after it.
+    pub known: bool = false
+    pub active: bool = false
+    cpu: bool = false
+    net: bool = false
+    count: u64 = 10
+    /// In milliseconds, 0 for no end.
+    duration: i64 = 0
+    /// One in so many commands counts.
+    ratio: u64 = 1
+    started: i64 = 0
+    stopped: i64 = 0
+    /// CPU time of the server when it started.
+    before: pulse.process.CpuTime = pulse.process.CpuTime {}
+    /// Of all commands that name a key, and of those that count.
+    all: Tally = Tally {}
+    pub counted: Tally = Tally {}
+    keys: Option<std.SecureMap<Vec<u8>, Tally>> = .None
+}
+
+/// More keys than this are not remembered at once. Then those that took least are forgotten.
+const MOST_KEYS: u64 = 8192
+
+const HELP: [str; 24] = [
+    "HOTKEYS <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "START <METRICS count [CPU] [NET]> [COUNT k] [DURATION duration] [SAMPLE ratio] [SLOTS count slot...]",
+    "    Starts hotkeys tracking with specified metrics.",
+    "    * METRICS count [CPU] [NET]",
+    "        Specify count of metrics and choose amongst:",
+    "        - CPU: Track hotkeys by CPU time percentage",
+    "        - NET: Track hotkeys by network bytes percentage",
+    "    * COUNT k",
+    "        Specifies the value of K for the top-K hotkeys tracking. Default: 10",
+    "    * DURATION duration",
+    "        Specifies tracking duration in seconds. 0 means tracking will continue until manually stopped. Default: 0",
+    "    * SAMPLE ratio",
+    "        Keys are tracked with probability 1/ratio. Default: 1 (tracks every key)",
+    "    * SLOTS count slot...",
+    "        Specify which slots to track keys from. Only available in cluster mode. Default: empty (track all slots)",
+    "STOP",
+    "    Stop hotkeys tracking. Results are still available via GET",
+    "GET",
+    "    Get results from hotkeys tracking.",
+    "RESET",
+    "    Reset memory used for hotkeys tracking. Tracking must have been stopped.",
+    "    Results will no longer be available after this command.",
+    "HELP",
+    "    Print this help.",
+]
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, id: u64) -> pulse.cmd.Action {
+    ctx.expire_hotkeys()
+    match id {
+        pulse.table.C_HOTKEYS_HELP => return pulse.cmd.reply_lines(mut out, HELP[..]),
+        pulse.table.C_HOTKEYS_START => {
+            if ctx.hot.active { return pulse.cmd.fail_with(mut out, "ERR hotkey tracking session already in progress") }
+            match parse(p, buf) {
+                .Err(why) => return pulse.cmd.fail_with(mut out, "ERR $why"),
+                .Ok(asked) => ctx.hot = asked,
+            }
+            ctx.hot.known = true
+            ctx.hot.active = true
+            ctx.hot.started = ctx.now_ms
+            ctx.hot.before = ctx.process.all
+            ctx.hot.keys = .Some(std.SecureMap.with_key<Vec<u8>, Tally>(ctx.db.key))
+            pulse.stats.configure(mut ctx)
+            pulse.resp.simple(mut out, "OK")
+        },
+        pulse.table.C_HOTKEYS_STOP => {
+            if !ctx.hot.active { pulse.resp.null_bulk_resp(mut out, ses.resp); return .Continue }
+            ctx.end_hotkeys(ctx.now_ms)
+            pulse.resp.simple(mut out, "OK")
+        },
+        pulse.table.C_HOTKEYS_RESET => {
+            if ctx.hot.active { return pulse.cmd.fail_with(mut out, "ERR hotkey tracking session in progress, stop tracking first") }
+            ctx.hot = Hotkeys {}
+            pulse.resp.simple(mut out, "OK")
+        },
+        _ => report(ctx, ses, mut out),
+    }
+    .Continue
+}
+
+/// Stops when the time is up.
+pub fn pulse.ctx.Ctx.expire_hotkeys(mut ctx: pulse.ctx.Ctx) {
+    let end = ctx.hot.started + ctx.hot.duration
+    if ctx.hot.active && ctx.hot.duration > 0 && ctx.now_ms >= end { ctx.end_hotkeys(end) }
+}
+
+pub fn pulse.ctx.Ctx.end_hotkeys(mut ctx: pulse.ctx.Ctx, at: i64) {
+    ctx.hot.active = false
+    ctx.hot.stopped = at
+    pulse.stats.configure(mut ctx)
+}
+
+fn parse(p: pulse.resp.Parser, buf: [u8]) -> Result<Hotkeys, str> {
+    let h = Hotkeys {}
+    let argc = p.argc()
+    if argc < 4 || !pulse.cmd.name_is(p.arg(buf, 2), "METRICS") { return .Err("METRICS parameter is required") }
+    let metrics = pulse.cmd.parse_int(p.arg(buf, 3)) ?? 0
+    if metrics < 1 || metrics > 2 { return .Err("METRICS count must be > 0 and <= 2") }
+    let i: u64 = 4
+    if i == argc { return .Err("METRICS count does not match number of metric types provided") }
+    for n in 0..metrics {
+        if i == argc { return .Err("METRICS count does not match number of metric types provided") }
+        if pulse.cmd.name_is(p.arg(buf, i), "CPU") {
+            if h.cpu { return .Err("METRICS CPU defined more than once!") }
+            h.cpu = true
+        } else if pulse.cmd.name_is(p.arg(buf, i), "NET") {
+            if h.net { return .Err("METRICS NET defined more than once!") }
+            h.net = true
+        } else {
+            return .Err(if n == 0 { "METRICS no valid metrics passed. Supported: CPU|NET" } else { "METRICS count does not match number of metric types provided" })
+        }
+        i += 1
+    }
+    while i < argc {
+        let name = p.arg(buf, i)
+        if pulse.cmd.name_is(name, "SLOTS") { return .Err("SLOTS parameter cannot be used in non-cluster mode") }
+        if i + 1 == argc { return .Err("syntax error") }
+        let n = pulse.cmd.parse_int(p.arg(buf, i + 1)) ?? -1
+        if pulse.cmd.name_is(name, "COUNT") {
+            if n < 1 || n > 64 { return .Err("COUNT must be between 1 and 64") }
+            h.count = n.to_u64()
+        } else if pulse.cmd.name_is(name, "DURATION") {
+            if n < 0 || n > 1_000_000 { return .Err("DURATION must be between 0 and 1000000") }
+            h.duration = n * 1000
+        } else if pulse.cmd.name_is(name, "SAMPLE") {
+            if n < 1 || n > 2_147_483_647 { return .Err("SAMPLE ratio must be positive") }
+            h.ratio = n.to_u64()
+        } else {
+            return .Err("syntax error")
+        }
+        i += 2
+    }
+    .Ok(h)
+}
+
+/// Command `id` took `us` and `bytes` of traffic. Its keys share that equally.
+pub fn note(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], id: u64, us: u64, bytes: u64) {
+    ctx.expire_hotkeys()
+    if !ctx.hot.active { return }
+    let keys = pulse.cmd_server.keys_of(p, buf, id)
+    if keys.len() == 0 { return }
+    ctx.hot.all = Tally { us: ctx.hot.all.us + us, bytes: ctx.hot.all.bytes + bytes }
+    if ctx.hot.ratio > 1 && ctx.rand() % ctx.hot.ratio != 0 { return }
+    let share = Tally { us: us / keys.len(), bytes: bytes / keys.len() }
+    let .Some(map) = std.mem.replace(mut ctx.hot.keys, .None) else { return }
+    let m = map
+    for i in keys {
+        ctx.hot.counted = Tally { us: ctx.hot.counted.us + share.us, bytes: ctx.hot.counted.bytes + share.bytes }
+        let key = p.arg(buf, i)
+        if m.index_of_slice_opt(key) is .Some(at) {
+            let all = m.values_view_mut()
+            all[at] = Tally { us: all[at].us + share.us, bytes: all[at].bytes + share.bytes }
+        } else {
+            if m.len() >= MOST_KEYS { thin(mut m, ctx.db.key) }
+            m.insert(key.to_vec(), share)
+        }
+    }
+    ctx.hot.keys = .Some(m)
+}
+
+/// Keeps the quarter that took most time and the quarter with most traffic.
+fn thin(mut m: std.SecureMap<Vec<u8>, Tally>, key: std.crypto.SipKey) {
+    let kept = std.SecureMap.with_key<Vec<u8>, Tally>(key)
+    for net in [false, true] {
+        for (k, t) in top(m, net, MOST_KEYS / 4) { kept.insert(k.clone(), t) }
+    }
+    let _ = std.mem.replace(mut m, kept)
+}
+
+/// The `n` keys that took most, first the one with the most.
+fn top(m: std.SecureMap<Vec<u8>, Tally>, net: bool, n: u64) -> Vec<(Vec<u8>, Tally)> {
+    let r: Vec<(Vec<u8>, Tally)> = []
+    for i in 0..m.len() {
+        let t = m.values_view()[i]
+        if (if net { t.bytes } else { t.us }) > 0 { r.push((m.keys_view()[i].clone(), t)) }
+    }
+    r.sort_by(|a: (Vec<u8>, Tally), b: (Vec<u8>, Tally)| -> std.Ordering {
+        let (x, y) = if net { (a.1.bytes, b.1.bytes) } else { (a.1.us, b.1.us) }
+        if x > y { .Less } else if x < y { .Greater } else { std.bytes.cmp(a.0.view_of(), b.0.view_of()) }
+    })
+    r.truncate(n)
+    r
+}
+
+fn report(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) {
+    let h = ctx.hot
+    if !h.known { pulse.resp.null_bulk_resp(mut out, ses.resp); return }
+    pulse.resp.array(mut out, 1)
+    pulse.resp.map(mut out, ses.resp, 7 + (if h.cpu { 3u64 } else { 0u64 }) + (if h.net { 2u64 } else { 0u64 }))
+    field(mut out, "tracking-active", if h.active { 1 } else { 0 })
+    field(mut out, "sample-ratio", h.ratio.to_i64())
+    pulse.resp.bulk_str(mut out, "selected-slots")
+    pulse.resp.array(mut out, 1)
+    pulse.resp.array(mut out, 2)
+    pulse.resp.integer(mut out, 0)
+    pulse.resp.integer(mut out, 16383)
+    field(mut out, "all-commands-all-slots-us", h.all.us.to_i64())
+    field(mut out, "net-bytes-all-commands-all-slots", h.all.bytes.to_i64())
+    field(mut out, "collection-start-time-unix-ms", h.started)
+    field(mut out, "collection-duration-ms", (if h.active { ctx.now_ms } else { h.stopped }) - h.started)
+    if h.cpu {
+        field(mut out, "total-cpu-time-user-ms", (ctx.process.all.user.saturating_sub(h.before.user) / 1000).to_i64())
+        field(mut out, "total-cpu-time-sys-ms", (ctx.process.all.sys.saturating_sub(h.before.sys) / 1000).to_i64())
+    }
+    if h.net { field(mut out, "total-net-bytes", h.counted.bytes.to_i64()) }
+    let .Some(m) = h.keys else { return }
+    for net in [false, true] {
+        if !(if net { h.net } else { h.cpu }) { continue }
+        let list = top(m, net, h.count)
+        pulse.resp.bulk_str(mut out, if net { "by-net-bytes" } else { "by-cpu-time-us" })
+        pulse.resp.array(mut out, list.len() * 2)
+        for (k, t) in list {
+            pulse.resp.bulk(mut out, k.view_of())
+            pulse.resp.integer(mut out, (if net { t.bytes } else { t.us }).to_i64())
+        }
+    }
+}
+
+fn field(mut out: std.bytes.Bytes, name: str, n: i64) {
+    pulse.resp.bulk_str(mut out, name)
+    pulse.resp.integer(mut out, n)
+}

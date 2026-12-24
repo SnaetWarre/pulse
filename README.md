@@ -62,6 +62,14 @@ Press Ctrl+C to stop it. With `--aof` on, Pulse writes everything to disk before
 | `--aof <path>` | off | Record changes in this file and replay it on startup |
 | `--epoll` | off | Use epoll even if `io_uring` works |
 
+Pulse also starts with a Redis configuration file, with settings as options, or both. The options win:
+
+```sh
+./pulse /etc/pulse.conf --maxclients 500 --notify-keyspace-events KEA
+```
+
+It refuses a setting that asks for something it can't do yet, such as `appendonly yes` or `replicaof`. It accepts the others, but [some do nothing yet](docs/redis-8.md#what-differs-from-redis). `bind` takes one IPv4 address.
+
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
 > [!CAUTION]
@@ -92,7 +100,7 @@ A case is one request or a short series, in RESP2 and RESP3. The 2 that differ n
 These work, but we have not compared them with Redis in the same depth yet:
 
 - Keyspace events
-- Server: `COMMAND`, `CONFIG`, `DBSIZE`, `INFO`, `LATENCY`, `SLOWLOG`, `TIME`, `SHUTDOWN`
+- Server: `COMMAND`, `CONFIG`, `DBSIZE`, `HOTKEYS`, `INFO` (its memory section is a placeholder), `LATENCY`, `MONITOR`, `SLOWLOG`, `TIME`, `SHUTDOWN`, and part of `DEBUG`
 
 Pulse answers any other Redis command with `ERR Pulse does not support '<name>' yet`.
 

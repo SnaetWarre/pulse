@@ -74,11 +74,11 @@ class Ctx:
     def missing_checks(self):
         return sorted(self.required - self.marked)
 
-    def start_redis(self):
+    def start_redis(self, extra_args=None):
         port = free_port()
         d = os.path.join(self.tmpdir, f"redis-{port}")
         os.makedirs(d, exist_ok=True)
-        srv = ServerProc("redis", port, d)
+        srv = ServerProc("redis", port, d, extra_args=extra_args)
         self.servers.append(srv)
         srv.start()
         return srv
@@ -95,10 +95,10 @@ class Ctx:
         srv.start()
         return srv
 
-    def start_target(self):
+    def start_target(self, extra_args=None):
         if PULSE_BIN is not None:
-            return self.start_pulse()
-        return self.start_redis()
+            return self.start_pulse(extra_args=extra_args)
+        return self.start_redis(extra_args)
 
     def conn(self, srv, timeout=5.0):
         return Conn(srv.host, srv.port, timeout=timeout)
@@ -201,7 +201,7 @@ class ServerProc:
                 "--appendonly", "no",
                 "--dir", self.tmpdir,
                 "--loglevel", "warning",
-            ]
+            ] + self.extra_args
         args = [
             PULSE_BIN,
             "--host", self.host,
@@ -1712,6 +1712,214 @@ def command_stats(ctx):
             ctx.check("doctor", ours == theirs and len(ours) > 100, f"{limits}: pulse {ours} redis {theirs}")
     finally:
         for c in conns + others:
+            c.close()
+
+
+def shown(conn, n):
+    """The next `n` lines of MONITOR, without the time and the port of the client."""
+    return [re.sub(rb"^\+\d+\.\d{6} \[(\S+) (127\.0\.0\.1:\d+|lua)\]", rb"\1", conn.read_reply_raw()[0]).strip().decode() for _ in range(n)]
+
+
+@test("monitor", checks=("lines", "blocked", "own", "limits", "end"), timeout=60)
+def monitor(ctx):
+    """What MONITOR sends, compared with Redis."""
+    servers = [ctx.start_target(), ctx.start_redis()]
+    monitors = [ctx.conn(srv) for srv in servers]
+    conns = [ctx.conn(srv) for srv in servers]
+    others = [ctx.conn(srv) for srv in servers]
+
+    def both(check, n, *commands, who=conns):
+        """Runs the commands in one write and compares the `n` lines they make."""
+        got = []
+        for c, m in zip(who, monitors):
+            c.send(b"".join(resp(*cmd) for cmd in commands))
+            for _ in commands:
+                c.read_reply_raw()
+            # The last one shows that there was nothing more.
+            c.command("ECHO", "last")
+            got.append(shown(m, n + 1))
+        ctx.check(check, got[0] == got[1] and got[0][-1].endswith('"ECHO" "last"'), f"{commands}: {got}")
+
+    try:
+        for m in monitors:
+            ctx.check("lines", m.command("MONITOR")[0] == b"+OK\r\n", "MONITOR")
+        both("lines", 3, ["SET", "k", b"a \"b\" \\ \r\n\t\a\b\x00\x7f\xff"], ["get", "k"], ["SELECT", "3"])
+        both("lines", 2, ["NOPE"], ["GET"], ["CONFIG", "SET", "maxmemory", "0"], ["SLOWLOG", "LEN"], ["GET", "k"], ["HELLO", "2", "AUTH", "default", "pw"])
+        both("lines", 4, ["MULTI"], ["SET", "a", "1"], ["GET", "a"], ["EXEC"])
+        both("lines", 3, ["MULTI"], ["GET", "a"], ["DISCARD"], ["SELECT", "0"])
+        # A command that waits is shown when it begins to wait, and not again.
+        for m, c, other in zip(monitors, conns, others):
+            other.send(resp("BLPOP", "q", "0"))
+            ctx.check("blocked", shown(m, 1) == ['0 "BLPOP" "q" "0"'], "a wait")
+            c.command("RPUSH", "q", "1")
+            other.read_reply_raw()
+            c.command("PING")
+            ctx.check("blocked", shown(m, 2) == ['0 "RPUSH" "q" "1"', '0 "PING"'], "after the wait")
+        for m in monitors:
+            m.send(resp("PING"))
+            ctx.check("own", m.read_reply_raw()[0] == b"+PONG\r\n" and shown(m, 1) == ['0 "PING"'], "the reply comes first")
+            for command in (["GET", "k"], ["PUBLISH", "c", "1"], ["FLUSHALL"]):
+                ctx.check("limits", m.command(*command)[0] == b"-ERR Replica can't interact with the keyspace\r\n", f"{command}")
+        for c in conns:
+            info = c.command("CLIENT", "LIST")[1][1]
+            ctx.check("limits", info.count(b" flags=O ") == 1, f"{info}")
+        for m in monitors:
+            ctx.check("end", m.command("RESET")[0] == b"+RESET\r\n", "RESET")
+            m.command("SET", "x", "1")
+            ctx.check("end", m.command("GET", "x")[1][1] == b"1", "no lines after RESET")
+    finally:
+        for c in monitors + conns + others:
+            c.close()
+
+
+@test("hotkeys", checks=("start", "bytes", "time", "end"), timeout=30)
+def hotkeys(ctx):
+    """HOTKEYS, compared with Redis but for the times."""
+    conns = [ctx.conn(ctx.start_target()), ctx.conn(ctx.start_redis())]
+
+    def both(check, *args):
+        ours, theirs = (c.command(*args)[0] for c in conns)
+        ctx.check(check, ours == theirs, f"{args}: pulse {ours} redis {theirs}")
+
+    def report(c):
+        flat = plain(c.command("HOTKEYS", "GET")[1])[0]
+        return dict(zip(flat[::2], flat[1::2]))
+
+    try:
+        for args in ("GET", "STOP", "HELP", "START", "START METRICS 3 CPU", "START METRICS 2 CPU CPU", "START METRICS 1 X", "START METRICS 1 CPU COUNT 65",
+                     "START METRICS 1 CPU SAMPLE 0", "START METRICS 1 CPU DURATION -1", "START METRICS 1 CPU SLOTS 1 5", "START METRICS 1 CPU X",
+                     "START METRICS 2 net CPU COUNT 3", "START", "RESET"):
+            both("start", "HOTKEYS", *args.split(" "))
+        for c in conns:
+            for command in ("SET a 1", "GET a", "MSET a 1 b 22 c 333", "MGET a a b", "LPUSH l 1 2 3", "LPUSH a 1", "GET", "PING", "DEL c nokey", "SET big " + "x" * 200):
+                c.command(*command.split(" "))
+        ours, theirs = (report(c) for c in conns)
+        same = ("tracking-active", "sample-ratio", "selected-slots", "net-bytes-all-commands-all-slots", "total-net-bytes", "by-net-bytes")
+        ctx.check("bytes", list(ours) == list(theirs) and all(ours[k] == theirs[k] for k in same) and ours["by-net-bytes"][0] == "big", f"pulse {ours} redis {theirs}")
+        both("end", "HOTKEYS", "STOP")
+        for c in conns:
+            c.command("SET", "after", "1")
+            got = report(c)
+            ctx.check("end", got["tracking-active"] == "0" and "after" not in got["by-net-bytes"], f"{got}")
+        both("end", "HOTKEYS", "RESET")
+        both("end", "HOTKEYS", "GET")
+        for c in conns:
+            c.command("HOTKEYS", "START", "METRICS", "1", "CPU", "DURATION", "1")
+            c.command("SADD", "slow", *range(20_000))
+            c.command("GET", "a")
+            got = report(c)
+            ctx.check("time", got["by-cpu-time-us"][0] == "slow" and int(got["by-cpu-time-us"][1]) <= int(got["all-commands-all-slots-us"]), f"{got}")
+            wait_until(lambda: b"hotkeys-tracking-active:0" in c.command("INFO", "hotkeys")[1][1])
+    finally:
+        for c in conns:
+            c.close()
+
+
+@test("startup_settings", checks=("file", "errors", "names", "debug"), timeout=60)
+def startup_settings(ctx):
+    """A configuration file and options, compared with Redis."""
+    path = os.path.join(ctx.tmpdir, "redis.conf")
+
+    def write(name, text):
+        with open(os.path.join(ctx.tmpdir, name), "w") as f:
+            f.write(text)
+        return os.path.join(ctx.tmpdir, name)
+
+    more = write("more.conf", "save 7 8\nsave 9 10\nslowlog-max-len 5\nmaxmemory 7mb")
+    write("redis.conf", f"# a comment\n\nMAXMEMORY 5mb\nrequirepass 'a \\' b'\ninclude {more}\nsave 1 2\nsave 3 4\nsave 5 6\nhash-max-ziplist-entries 7\n"
+          'proc-title-template "\\x41\\n\\"q"\nclient-output-buffer-limit replica 1k 2 3\n')
+    program = [PULSE_BIN] if PULSE_BIN else [REDIS_SERVER]
+    got = []
+    for binary in (program[0], REDIS_SERVER):
+        port = free_port()
+        proc = subprocess.Popen([binary, path, "--port", str(port), "--bind", "127.0.0.1", "--slowlog-max-len", "9", "--notify-keyspace-events", "KEA", "--dir", ctx.tmpdir],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ctx.tmpdir)
+        try:
+            wait_until(lambda: raw_answers("127.0.0.1", port))
+            c = Conn("127.0.0.1", port)
+            c.command("AUTH", "a ' b")
+            flat = plain(c.command("CONFIG", "GET", "*")[1])
+            values = dict(zip(flat[::2], flat[1::2]))
+            values.pop("port")
+            values["file"] = re.search(rb"config_file:(.*)\r", c.command("INFO", "server")[1][1])[1].decode()
+            got.append(values)
+            c.close()
+        finally:
+            proc.kill()
+            proc.wait()
+    ctx.check("file", got[0] == got[1] and got[0]["slowlog-max-len"] == "9" and got[0]["maxmemory"] == "7340032" and got[0]["save"] == "5 6",
+              f"{[(k, got[0].get(k), v) for k, v in got[1].items() if got[0].get(k) != v]}")
+
+    for text in ("save 1 2\nsave 3 4", "save 1 2\nsave ''\nsave 3 4", f"save 1 2\ninclude {more}", f"include {more}"):
+        r = []
+        for binary in (program[0], REDIS_SERVER):
+            port = free_port()
+            proc = subprocess.Popen([binary, write("save.conf", text), "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ctx.tmpdir)
+            try:
+                wait_until(lambda: raw_answers("127.0.0.1", port))
+                c = Conn("127.0.0.1", port)
+                r.append(plain(c.command("CONFIG", "GET", "save")[1]))
+                c.close()
+            finally:
+                proc.kill()
+                proc.wait()
+        ctx.check("file", r[0] == r[1], f"{text}: {r}")
+
+    def refusal(*command):
+        p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=ctx.tmpdir, timeout=10)
+        found = re.search(rb"at line \d+\n>>> .*\n.*|Can't open .*|can't open .*", p.stdout)
+        return p.returncode, found and found[0]
+
+    for args in (["--port", "x"], ["--port", "65536"], ["--port"], ["--databases", "0"], ["--maxmemory", "1x"], ["--appendfsync", "never"], ["--save", "1"], ["--requirepass"],
+                 ["--maxmemory", "1", "2"], [write("bad1", "port 0\nmaxmemory 'a'b\n")], [write("bad2", "port 0 # comment\n")], [write("bad3", "port 0\ninclude /nope\n")]):
+        ours, theirs = refusal(program[0], *args), refusal(REDIS_SERVER, *args)
+        ctx.check("errors", ours == theirs and ours[0] == 1 and ours[1], f"{args}: {ours} {theirs}")
+
+    # Two names for one setting, and what only the start can set.
+    conns = [ctx.conn(ctx.start_target(["--enable-debug-command", "yes"])), ctx.conn(ctx.start_redis(["--enable-debug-command", "yes"]))]
+    try:
+        for args in ("CONFIG SET hash-max-ziplist-entries 9", "CONFIG GET hash-max-listpack-entries", "CONFIG SET slave-read-only yes replica-read-only yes",
+                     "CONFIG SET enable-debug-command no", "CONFIG SET client-output-buffer-limit normal", "CONFIG SET notify-keyspace-events xKEg", "CONFIG GET notify-keyspace-events"):
+            ours, theirs = (c.command(*args.split(" "))[0] for c in conns)
+            ctx.check("names", ours == theirs, f"{args}: {ours} {theirs}")
+        for args in ("DEBUG", "DEBUG X", "DEBUG SLEEP 0.001", "DEBUG ERROR hi", "DEBUG POPULATE 3 p 10", "GET p:2", "DEBUG PROTOCOL map", "DEBUG SET-ACTIVE-EXPIRE 0"):
+            ours, theirs = (c.command(*args.split(" "))[0] for c in conns)
+            ctx.check("debug", ours == theirs, f"{args}: {ours} {theirs}")
+    finally:
+        for c in conns:
+            c.close()
+
+
+def raw_answers(host, port):
+    """Whether a server listens there, also one that wants a password."""
+    try:
+        with socket.create_connection((host, port), timeout=0.3) as s:
+            s.settimeout(0.3)
+            s.sendall(resp("PING"))
+            return len(s.recv(64)) > 0
+    except OSError:
+        return False
+
+
+@test("info_fields", checks=("sections", "fields", "values"), timeout=30)
+def info_fields(ctx):
+    """INFO has the fields of Redis, in its order."""
+    conns = [ctx.conn(ctx.start_target()), ctx.conn(ctx.start_redis())]
+    try:
+        for args in ("INFO", "INFO all", "INFO everything", "INFO server nope CPU", "INFO nope"):
+            ours, theirs = ([line for line in c.command(*args.split(" "))[1][1].split(b"\r\n") if line[:1] == b"#"] for c in conns)
+            ctx.check("sections", ours == theirs, f"{args}: {ours} {theirs}")
+        for section in ("server", "clients", "persistence", "threads", "stats", "replication", "cpu", "modules", "cluster", "keyspace"):
+            ours, theirs = ([line.split(b":")[0] for line in c.command("INFO", section)[1][1].split(b"\r\n")] for c in conns)
+            ctx.check("fields", ours == theirs, f"{section}: {set(ours) ^ set(theirs)}")
+        for c in conns:
+            for _ in range(50):
+                c.command("PING")
+            fields = dict(line.split(b":", 1) for line in c.command("INFO", "everything")[1][1].split(b"\r\n") if b":" in line)
+            ctx.check("values", int(fields[b"total_net_input_bytes"]) >= 700 and int(fields[b"total_reads_processed"]) >= 50
+                      and int(fields[b"process_id"]) > 1 and len(fields[b"run_id"]) == 40 and float(fields[b"used_cpu_user"]) >= 0, f"{fields}")
+    finally:
+        for c in conns:
             c.close()
 
 
@@ -3455,7 +3663,7 @@ def lifecycle_bad_flags(ctx):
     all_messages = True
     for name, args in cases:
         rc, out, err = pulse_expect_exit(ctx, args, timeout=3.0)
-        ctx.check(name, rc == 2, f"args={args} rc={rc} stderr={err!r}")
+        ctx.check(name, rc == 1, f"args={args} rc={rc} stderr={err!r}")
         if not err.strip():
             all_messages = False
     ctx.check("stderr_message", all_messages, "some bad flag case had empty stderr")
