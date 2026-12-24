@@ -1550,6 +1550,35 @@ def client_id(conn):
     return int(raw[1:])
 
 
+@test("client_no_touch", checks=("idle",), timeout=20)
+def client_no_touch(ctx):
+    """Commands of a client with NO-TOUCH don't count as a use of a key, but for TOUCH."""
+    with ctx.conn(ctx.start_target()) as c:
+        def idle():
+            return int(c.command("OBJECT", "IDLETIME", "k")[0][1:])
+
+        def in_exec(*args):
+            c.command("MULTI")
+            c.command(*args)
+            c.command("EXEC")
+
+        c.command("SET", "k", "1")
+        time.sleep(2.1)
+        c.command("CLIENT", "NO-TOUCH", "ON")
+        c.command("GET", "k")
+        in_exec("GET", "k")
+        got = [idle()]
+        in_exec("TOUCH", "k")
+        got.append(idle())
+        time.sleep(2.1)
+        got.append(idle())
+        c.command("TOUCH", "k")
+        got.append(idle())
+        c.command("CLIENT", "NO-TOUCH", "OFF")
+        # Redis counts in whole seconds.
+        ctx.check("idle", got[0] >= 1 and got[1] <= 1 and got[2] >= 1 and got[3] <= 1 and got[1] < got[0] and got[3] < got[2], f"{got}")
+
+
 @test("client_registry", checks=("fields", "order", "unblock", "postponed", "killed", "empty"))
 def client_registry(ctx):
     srv = ctx.start_target()
@@ -1590,6 +1619,15 @@ def client_registry(ctx):
             got = a.command("CLIENT", "UNBLOCK", ids[1])[0]
             ctx.check("unblock", got == b":1\r\n", f"{got} before {reply}")
             ctx.check("unblock", c.read_exact(len(reply)) == reply, f"{reply}")
+        # One whose key came during a pause only waits for the end of that.
+        a.command("SELECT", "0")
+        c.send(resp("BLPOP", "q", "0"))
+        wait_until(lambda: client_fields(a, "LIST", "ID", ids[1])[0]["flags"] == "b")
+        a.send(resp("MULTI") + resp("RPUSH", "q", "1") + resp("CLIENT", "PAUSE", "60000", "WRITE") + resp("EXEC"))
+        a.read_exact(len(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:1\r\n+OK\r\n"))
+        ctx.check("unblock", a.command("CLIENT", "UNBLOCK", ids[1])[0] == b":0\r\n", "its key was there")
+        a.command("CLIENT", "UNPAUSE")
+        ctx.check("unblock", c.read_exact(18) == b"*2\r\n$1\r\nq\r\n$1\r\n1\r\n", "the value after the pause")
         # A client whose command a pause holds back is not blocked, and the command dies with it.
         a.command("CLIENT", "PAUSE", "60000", "WRITE")
         c.send(resp("SET", "late", "1"))

@@ -401,7 +401,7 @@ fn client_unblock(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     }
     let .Some(id) = pulse.cmd.parse_int(p.arg(buf, 2)) else { return pulse.cmd.reply_not_integer(mut out) }
     let done = false
-    if ctx.client_by_id(id) is .Some(slot) && ctx.clients[slot].blocked && !ctx.clients[slot].postponed {
+    if ctx.client_by_id(id) is .Some(slot) && ctx.clients[slot].blocked && !ctx.clients[slot].postponed && !ctx.gets_its_key(id.to_u64()) {
         ctx.clients[slot].blocked = false
         ctx.remove_blocked(ctx.clients[slot].id)
         ctx.order(slot, what)

@@ -296,7 +296,8 @@ fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 
 /// `run_command` for the callers that are not worth another copy of every handler.
 fn run_apart(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
-    let quiet = ses.no_touch && id != pulse.table.C_TOUCH
+    // Each command inside an EXEC sees to this itself.
+    let quiet = ses.no_touch && id != pulse.table.C_TOUCH && id != pulse.table.C_EXEC
     if quiet { ctx.db.set_quiet(true) }
     let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
     if quiet { ctx.db.set_quiet(false) }
@@ -415,8 +416,10 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
             return .None
         }
         // After an error EXEC refuses them all anyway.
-        if !ses.multi_error { ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) }) }
-        if writes(id) { ses.multi_writes = true }
+        if !ses.multi_error {
+            ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) })
+            if writes(id) { ses.multi_writes = true }
+        }
         pulse.resp.simple(mut out, "QUEUED")
         return .None
     }

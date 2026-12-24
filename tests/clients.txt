@@ -655,11 +655,11 @@ sleep 900
 
 # A client that waits for a key gets it after the pause, even when its time is up by then.
 b BLPOP q 0
-c BLPOP z 0.3
+c BLPOP z 2
 d XREAD BLOCK 0 STREAMS s $
 a< MULTI;RPUSH q 1;RPUSH z 1;XADD s 1-1 f v;CLIENT PAUSE 60000 WRITE;EXEC
 a< LLEN q;LLEN z
-sleep 500
+sleep 2000
 a CLIENT UNPAUSE
 a< LLEN q;LLEN z
 
@@ -673,6 +673,20 @@ a< CLIENT UNPAUSE;GET k
 a< CLIENT UNPAUSE;CLIENT PAUSE 60000 WRITE
 a GET k
 a CLIENT UNPAUSE
+
+# One that gets its key at the end of a pause comes after those.
+d BLPOP q 0
+d INCR k;INCR k
+a CLIENT PAUSE 60000 WRITE
+b RPUSH q 1
+c INCR k
+a CLIENT UNPAUSE
+
+# An EXEC that can only fail isn't held back.
+a< MULTI;NOSUCH;SET k 1
+b CLIENT PAUSE 60000 WRITE
+a EXEC
+b CLIENT UNPAUSE
 
 # The longest and strictest pause wins, also one of no time.
 a CLIENT PAUSE 900 WRITE
@@ -696,17 +710,6 @@ sleep 200
 a HGET h f
 a CLIENT UNPAUSE
 a CONFIG SET notify-keyspace-events ""
-
-# Commands of a client with NO-TOUCH don't count as a use, but for TOUCH.
-a SET k 1
-sleep 2100
-a CLIENT NO-TOUCH ON
-a GET k
-a OBJECT IDLETIME k
-a< MULTI;GET k;EXEC
-a OBJECT IDLETIME k
-a TOUCH k
-a OBJECT IDLETIME k
 
 # An EXEC that is refused outside MULTI ends the watches too.
 a WATCH k

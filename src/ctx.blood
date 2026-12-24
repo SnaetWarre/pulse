@@ -114,6 +114,14 @@ pub struct Receiver {
     pub pattern: Option<u64> = .None
 }
 
+/// A client whose command a pause holds back.
+@derive(Copy)
+priv struct Held {
+    slot: u64
+    sid: u64
+    fd: i32
+}
+
 /// Something a command asks of another connection. The server does it before the next command.
 @derive(Copy)
 pub struct Order {
@@ -258,9 +266,9 @@ pub struct Ctx {
     pub pause_until_ms: i64 = 0
     pub pause_all: bool = false
     /// Whose command waits for the end of a pause, in the order they came.
-    postponed: std.VecDeque<Receiver> = std.VecDeque.new()
+    postponed: std.VecDeque<Held> = std.VecDeque.new()
     /// Those of them whose pause is over, and who run in turn. A new pause can hold them back again.
-    released: std.VecDeque<Receiver> = std.VecDeque.new()
+    released: std.VecDeque<Held> = std.VecDeque.new()
     pub next_client_id: u64 = 1
     pub connections_received: u64 = 0
     pub total_errors: u64 = 0
@@ -480,7 +488,7 @@ pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
 pub fn Ctx.pop_postponed(mut ctx: Ctx) -> Option<(i32, u64)> {
     while ctx.released.pop_front() is .Some(o) {
         // One that is gone may have left its place to another.
-        if ctx.client_by_id(o.sid.to_i64()) is .Some(_) { return .Some((o.fd, o.sid)) }
+        if ctx.clients[o.slot].id == o.sid { return .Some((o.fd, o.sid)) }
     }
     .None
 }
@@ -558,7 +566,11 @@ pub fn Ctx.wake_blocked(mut ctx: Ctx, dbi: u64, key: [u8]) {
 /// A watch needs nothing from this: it knows when its key expires.
 pub fn Ctx.drain_expired(mut ctx: Ctx) {
     // Nothing seems to change during a pause.
-    if ctx.pause_until_ms != 0 || !ctx.db.has_pending_expired() { return }
+    if ctx.pause_until_ms == 0 { ctx.announce_expired() }
+}
+
+priv fn Ctx.announce_expired(mut ctx: Ctx) {
+    if !ctx.db.has_pending_expired() { return }
     let gone = ctx.db.take_pending_expired()
     for i in 0..gone.len() {
         let e = gone[i]
@@ -610,8 +622,8 @@ priv fn Ctx.emit_event(mut ctx: Ctx, dbi: u64, ev: str, key: [u8]) {
     db_text.push_u64(dbi)
     let dbs = db_text.to_str() ?? "0"
     ctx.event_count += 1
-    // Keys that expired while this command ran did so before what it changed.
-    ctx.drain_expired()
+    // Keys that expired while this command ran, or before in a pause, did so before what it changed.
+    ctx.announce_expired()
     if ctx.topics[CHANNEL].len() + ctx.topics[PATTERN].len() == 0 { return }
     if (f & 1u32) != 0u32 {
         // Keyspace: __keyspace@<db>__:<key> -> event
@@ -749,7 +761,7 @@ pub fn Ctx.postpone(mut ctx: Ctx, mut ses: Session) {
     ses.blocked = true
     ses.postponed = true
     ctx.db.news = true
-    ctx.postponed.push_back(Receiver { sid: ses.id, fd: ses.fd })
+    ctx.postponed.push_back(Held { slot: ses.slot, sid: ses.id, fd: ses.fd })
     if ctx.clients[ses.slot].id == ses.id { ctx.clients[ses.slot].blocked = true; ctx.clients[ses.slot].postponed = true }
 }
 
@@ -764,7 +776,7 @@ pub fn Ctx.end_pause(mut ctx: Ctx) {
     ctx.pause_all = false
     // The clients it held back carry on after the current one. See `pop_postponed`.
     while ctx.postponed.pop_front() is .Some(o) {
-        if ctx.client_by_id(o.sid.to_i64()) is .Some(slot) { ctx.clients[slot].blocked = false }
+        if ctx.clients[o.slot].id == o.sid { ctx.clients[o.slot].blocked = false }
         ctx.released.push_back(o)
     }
     ctx.db.news = true
@@ -906,6 +918,12 @@ priv fn Ctx.can_serve(mut ctx: Ctx, i: u64) -> bool {
 
 /// Whether a pause holds back blocked client `i`.
 priv fn Ctx.held(ctx: Ctx, i: u64) -> bool { ctx.pause_until_ms != 0 && (ctx.pause_all || ctx.blocked[i].writes) }
+
+/// Whether client `sid` only waits for the end of a pause, because its key is there.
+pub fn Ctx.gets_its_key(ctx: Ctx, sid: u64) -> bool {
+    for i in 0..ctx.blocked.len() { if ctx.blocked[i].sid == sid { return ctx.blocked[i].ready && ctx.held(i) } }
+    false
+}
 
 /// The connection and session of the next blocked client whose command should run again: the one that
 /// waits longest goes first.

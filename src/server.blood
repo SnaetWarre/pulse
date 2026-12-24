@@ -911,6 +911,7 @@ priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms
 /// of `first`, and the clients served carry on after it.
 priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) {
     let served: std.VecDeque<u64> = std.VecDeque.new()
+    let resumed: Option<u64> = .None
     let at = first
     loop {
         while ctx.db.news {
@@ -930,17 +931,19 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
             }
         }
         if at >= conns.len() || !conns[at].yielded {
-            if served.pop_front() is .Some(next) {
-                at = next
-            } else {
+            if resumed is .Some(i) {
+                at = i
+                resumed = .None
+            } else if ctx.pop_postponed() is .Some((fd, sid)) {
                 // Each client a pause held back runs all it has sent before the next one does.
-                let .Some((fd, sid)) = ctx.pop_postponed() else { return }
                 let .Some(i) = slot_of(conns, fd, sid) else { continue }
                 if conns[i].eof { continue }
                 resume(mut ctx, mut conns[i], now_ms)
                 queue_send(mut list, mut conns[i])
-                if !conns[i].session.blocked { served.push_front(i) }
+                if !conns[i].session.blocked { resumed = .Some(i) }
                 continue
+            } else {
+                at = served.pop_front() ?? return
             }
         }
         carry_on(mut ctx, mut conns[at], mut list, now_ms, lim)
