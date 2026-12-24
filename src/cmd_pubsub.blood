@@ -3,68 +3,108 @@ namespace pulse.cmd_pubsub
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
     .Some(match id {
-        pulse.table.C_SUBSCRIBE => cmd_subscribe(mut ctx, mut ses, p, buf, now, mut out, false),
-        pulse.table.C_PSUBSCRIBE => cmd_subscribe(mut ctx, mut ses, p, buf, now, mut out, true),
-        pulse.table.C_UNSUBSCRIBE => cmd_unsubscribe(mut ctx, mut ses, p, buf, now, mut out, false),
-        pulse.table.C_PUNSUBSCRIBE => cmd_unsubscribe(mut ctx, mut ses, p, buf, now, mut out, true),
-        pulse.table.C_PUBLISH => cmd_publish(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_SUBSCRIBE => subscribe(mut ctx, mut ses, p, buf, mut out, pulse.ctx.CHANNEL),
+        pulse.table.C_PSUBSCRIBE => subscribe(mut ctx, mut ses, p, buf, mut out, pulse.ctx.PATTERN),
+        pulse.table.C_SSUBSCRIBE => {
+            if ses.in_exec { return .Some(pulse.cmd.fail_with(mut out, "ERR SSUBSCRIBE isn't allowed for a DENY BLOCKING client")) }
+            subscribe(mut ctx, mut ses, p, buf, mut out, pulse.ctx.SHARD)
+        },
+        pulse.table.C_UNSUBSCRIBE => unsubscribe(mut ctx, mut ses, p, buf, mut out, pulse.ctx.CHANNEL),
+        pulse.table.C_PUNSUBSCRIBE => unsubscribe(mut ctx, mut ses, p, buf, mut out, pulse.ctx.PATTERN),
+        pulse.table.C_SUNSUBSCRIBE => unsubscribe(mut ctx, mut ses, p, buf, mut out, pulse.ctx.SHARD),
+        pulse.table.C_PUBLISH => publish(mut ctx, p, buf, mut out, false),
+        pulse.table.C_SPUBLISH => publish(mut ctx, p, buf, mut out, true),
+        pulse.table.C_PUBSUB_CHANNELS => channels(ctx, p, buf, mut out, pulse.ctx.CHANNEL),
+        pulse.table.C_PUBSUB_SHARDCHANNELS => channels(ctx, p, buf, mut out, pulse.ctx.SHARD),
+        pulse.table.C_PUBSUB_NUMSUB => numsub(ctx, p, buf, mut out, pulse.ctx.CHANNEL),
+        pulse.table.C_PUBSUB_SHARDNUMSUB => numsub(ctx, p, buf, mut out, pulse.ctx.SHARD),
+        pulse.table.C_PUBSUB_NUMPAT => {
+            pulse.resp.integer(mut out, ctx.topic_names(pulse.ctx.PATTERN).len().to_i64())
+            .Continue
+        },
+        pulse.table.C_PUBSUB_HELP => pulse.cmd.reply_lines(mut out, PUBSUB_HELP),
         _ => return .None,
     })
 }
 
-fn cmd_subscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, pattern: bool) -> pulse.cmd.Action {
-    let i: u64 = 1
-    while i < p.argc() {
-        let ch = p.arg(buf, i)
-        let count = ctx.subscribe(mut ses, ch, pattern)
-        ctx.update_client(ses)
-        pulse.resp.push(mut out, ses.resp, 3u64)
-        pulse.resp.bulk(mut out, if pattern { "psubscribe" } else { "subscribe" })
-        pulse.resp.bulk(mut out, ch)
-        pulse.resp.integer(mut out, count.to_i64())
-        i += 1
+const SUBSCRIBED: [str; 3] = ["subscribe", "psubscribe", "ssubscribe"]
+const UNSUBSCRIBED: [str; 3] = ["unsubscribe", "punsubscribe", "sunsubscribe"]
+
+/// What the confirmations count: channels and patterns together, or shard channels.
+fn total(ctx: pulse.ctx.Ctx, slot: u64, kind: u64) -> u64 {
+    if kind == pulse.ctx.SHARD { return ctx.sub_count(slot, kind) }
+    ctx.sub_count(slot, pulse.ctx.CHANNEL) + ctx.sub_count(slot, pulse.ctx.PATTERN)
+}
+
+fn confirm(mut out: std.bytes.Bytes, resp: u8, what: str, name: Option<[u8]>, count: u64) {
+    pulse.resp.push(mut out, resp, 3)
+    pulse.resp.bulk(mut out, what)
+    if name is .Some(n) { pulse.resp.bulk(mut out, n) } else { pulse.resp.null_bulk_resp(mut out, resp) }
+    pulse.resp.integer(mut out, count.to_i64())
+}
+
+fn subscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, kind: u64) -> pulse.cmd.Action {
+    for i in 1..p.argc() {
+        ctx.subscribe(mut ses, p.arg(buf, i), kind)
+        confirm(mut out, ses.resp, SUBSCRIBED[kind], .Some(p.arg(buf, i)), total(ctx, ses.slot, kind))
     }
     .Continue
 }
 
-fn cmd_unsubscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, pattern: bool) -> pulse.cmd.Action {
-    let argc = p.argc()
-    if argc == 1u64 {
-        let names = ctx.sub_names(ses, pattern)
-        if names.len() == 0u64 {
-            pulse.resp.push(mut out, ses.resp, 3u64)
-            pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
-            pulse.resp.null_bulk_resp(mut out, ses.resp)
-            pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
-            return .Continue
-        }
-        for i in 0..names.len() {
-            let nm = names[i]
-            let _ = ctx.unsubscribe(mut ses, nm.view_of(), pattern)
-            ctx.update_client(ses)
-            pulse.resp.push(mut out, ses.resp, 3u64)
-            pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
-            pulse.resp.bulk(mut out, nm.view_of())
-            pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
-        }
-        return .Continue
+fn unsubscribe(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, kind: u64) -> pulse.cmd.Action {
+    for i in 1..p.argc() {
+        ctx.unsubscribe(mut ses, p.arg(buf, i), kind)
+        confirm(mut out, ses.resp, UNSUBSCRIBED[kind], .Some(p.arg(buf, i)), total(ctx, ses.slot, kind))
     }
-    let i: u64 = 1
-    while i < argc {
-        let ch = p.arg(buf, i)
-        let _ = ctx.unsubscribe(mut ses, ch, pattern)
-        ctx.update_client(ses)
-        pulse.resp.push(mut out, ses.resp, 3u64)
-        pulse.resp.bulk(mut out, if pattern { "punsubscribe" } else { "unsubscribe" })
-        pulse.resp.bulk(mut out, ch)
-        pulse.resp.integer(mut out, (ses.sub_channels.len() + ses.sub_patterns.len()).to_i64())
-        i += 1
-    }
+    if p.argc() > 1 { return .Continue }
+    let names = ctx.unsubscribe_all(ses.slot, kind)
+    ctx.refresh_pubsub_mode(mut ses)
+    let left = total(ctx, ses.slot, kind)
+    for i in 0..names.len() { confirm(mut out, ses.resp, UNSUBSCRIBED[kind], .Some(names[i].view_of()), left + names.len() - 1 - i) }
+    if names.len() == 0 { confirm(mut out, ses.resp, UNSUBSCRIBED[kind], .None, left) }
     .Continue
 }
 
-fn cmd_publish(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let n = ctx.publish(p.arg(buf, 1), p.arg(buf, 2))
+fn publish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, shard: bool) -> pulse.cmd.Action {
+    let n = ctx.publish(p.arg(buf, 1), p.arg(buf, 2), shard)
     pulse.resp.integer(mut out, n.to_i64())
     .Continue
 }
+
+fn channels(ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, kind: u64) -> pulse.cmd.Action {
+    if p.argc() > 3 { return pulse.cmd.reply_sub_shape(mut out, p, buf) }
+    let names = ctx.topic_names(kind)
+    let shown: Vec<u64> = []
+    for i in 0..names.len() {
+        if p.argc() == 2 || pulse.glob.matches(p.arg(buf, 2), names[i].view_of(), false) { shown.push(i) }
+    }
+    pulse.resp.array(mut out, shown.len())
+    for i in shown { pulse.resp.bulk(mut out, names[i].view_of()) }
+    .Continue
+}
+
+fn numsub(ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, kind: u64) -> pulse.cmd.Action {
+    pulse.resp.array(mut out, (p.argc() - 2) * 2)
+    for i in 2..p.argc() {
+        pulse.resp.bulk(mut out, p.arg(buf, i))
+        pulse.resp.integer(mut out, ctx.subscribers(p.arg(buf, i), kind).to_i64())
+    }
+    .Continue
+}
+
+const PUBSUB_HELP: [str; 14] = [
+    "PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "CHANNELS [<pattern>]",
+    "    Return the currently active channels matching a <pattern> (default: '*').",
+    "NUMPAT",
+    "    Return number of subscriptions to patterns.",
+    "NUMSUB [<channel> ...]",
+    "    Return the number of subscribers for the specified channels, excluding",
+    "    pattern subscriptions(default: no channels).",
+    "SHARDCHANNELS [<pattern>]",
+    "    Return the currently active shard level channels matching a <pattern> (default: '*').",
+    "SHARDNUMSUB [<shardchannel> ...]",
+    "    Return the number of subscribers for the specified shard level channel(s)",
+    "HELP",
+    "    Print this help."
+]

@@ -83,14 +83,15 @@ Pulse aims to match Redis 8.12.2. These groups are complete, with every option, 
 | Geo | 10 | 126 of 126 |
 | HyperLogLog | 5 | 40 of 40 |
 | Keys and expiry, without `MIGRATE` | 32 | 280 of 282 |
+| Transactions | 5 | 32 of 32 |
+| Pub/sub, with shard channels | 9 | 138 of 138 |
+| Connections, without `CLIENT TRACKING` | 6 | 140 of 154 |
 
-A case is one request or a short series, in RESP2 and RESP3. The 2 that differ need `MIGRATE`, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
+A case is one request or a short series, in RESP2 and RESP3. The 16 that differ need `MIGRATE` or `CLIENT TRACKING`, which Pulse doesn't have yet. We also sent random commands to both servers, and compared the replies and then the data after a restart from the log. [`docs/redis-8.md`](docs/redis-8.md#what-differs-from-redis) lists the differences we know of.
 
 These work, but we have not compared them with Redis in the same depth yet:
 
-- Connections: `CLIENT` (part), `ECHO`, `HELLO`, `PING`, `QUIT`, `RESET`
-- Transactions: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`
-- Pub/sub: `SUBSCRIBE`, `PSUBSCRIBE`, `UNSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, and keyspace events
+- Keyspace events
 - Server: `COMMAND`, `CONFIG`, `DBSIZE`, `INFO`, `TIME`, `SHUTDOWN`
 
 Pulse answers any other Redis command with `ERR Pulse does not support '<name>' yet`.

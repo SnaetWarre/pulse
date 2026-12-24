@@ -65,7 +65,7 @@ pub fn expire_ms_after(ms: i64, now: i64) -> Option<i64> {
 }
 
 /// Replies with an error and carries on: `return pulse.cmd.fail_with(mut out, "ERR ...")`.
-pub fn fail_with(mut out: std.bytes.Bytes, text: str) -> Action {
+pub fn fail_with(mut out: std.bytes.Bytes, text: [u8]) -> Action {
     pulse.resp.error(mut out, text)
     .Continue
 }
@@ -144,6 +144,26 @@ pub fn reply_unsupported_option(mut out: std.bytes.Bytes, opt: [u8]) -> Action {
     b.push_str("ERR Unsupported option ")
     push_cstr(mut b, opt)
     pulse.resp.error(mut out, b.view_of())
+    .Continue
+}
+
+/// The reply to a known subcommand with too many arguments.
+pub fn reply_sub_shape(mut out: std.bytes.Bytes, p: pulse.resp.Parser, buf: [u8]) -> Action {
+    let sub = p.arg(buf, 1)
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR unknown subcommand or wrong number of arguments for '")
+    push_cstr(mut b, sub[0..least(sub.len(), 128)])
+    b.push_str("'. Try ")
+    let top = pulse.table.lookup(p.arg(buf, 0)) ?? pulse.table.C_CLIENT
+    b.push_str(upper_of(pulse.table.COMMANDS[top].name))
+    b.push_str(" HELP.")
+    fail_with(mut out, b.view_of())
+}
+
+/// Replies with one line of text per item, as HELP does.
+pub fn reply_lines(mut out: std.bytes.Bytes, lines: [str]) -> Action {
+    pulse.resp.array(mut out, lines.len())
+    for i in 0..lines.len() { pulse.resp.simple(mut out, lines[i]) }
     .Continue
 }
 
@@ -304,6 +324,15 @@ fn allowed_subscribed(id: u64) -> bool {
     }
 }
 
+/// Commands that CLIENT PAUSE WRITE holds back.
+fn writes(id: u64) -> bool {
+    pulse.table.FLAGS[id] & pulse.table.FLAG_WRITE != 0 || match id {
+        pulse.table.C_PUBLISH | pulse.table.C_SPUBLISH | pulse.table.C_PFCOUNT | pulse.table.C_EVAL
+            | pulse.table.C_EVALSHA | pulse.table.C_FCALL => true,
+        _ => false,
+    }
+}
+
 /// Replies that a command can't run. An EXEC that can't run ends its transaction.
 fn refuse(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut out: std.bytes.Bytes, id: u64, why: [u8]) -> Option<u64> {
     if id != pulse.table.C_EXEC {
@@ -350,6 +379,7 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         }
         id = found
     }
+    ses.last_cmd = id
     if !arity_ok(id, argc) {
         if id == pulse.table.C_EXEC { return refuse(mut ctx, mut ses, mut out, id, "wrong number of arguments for 'exec' command") }
         let _ = reply_arity(mut out, pulse.table.COMMANDS[id].name)
@@ -370,13 +400,17 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
         return .None
     }
+    if ctx.pause_until_ms != 0 && !ses.retrying && (ctx.pause_all || writes(id) || id == pulse.table.C_EXEC && ses.multi_writes) {
+        ctx.postpone(mut ses)
+        return .None
+    }
     if ses.multi && !is_immediate(id) {
         if flags & pulse.table.FLAG_NO_MULTI != 0 {
             pulse.resp.error(mut out, "ERR Command not allowed inside a transaction")
             return .None
         }
         ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) })
-        ctx.update_client(ses)
+        if writes(id) { ses.multi_writes = true }
         pulse.resp.simple(mut out, "QUEUED")
         return .None
     }
@@ -391,11 +425,18 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let act: Action = .Continue
     let shown = false
     let queued = ses.multi_queue.len()
+    ctx.not_run += 1
+    ses.last_cmd = pulse.ctx.NO_COMMAND
     if top is .Some(t) {
+        ses.last_cmd = t
         if admit(mut ctx, mut ses, p, buf, mut out, t) is .Some(id) {
+            ctx.not_run -= 1
             if id == pulse.table.C_CLIENT_REPLY { return run_apart(mut ctx, mut ses, p, buf, now, mut out, id) }
             act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
             shown = confirms(id) && !(id == pulse.table.C_RESET && skipped)
+        } else if ses.postponed {
+            ses.block_args = copy_args(p, buf)
+            return .Continue
         } else if ses.multi_queue.len() == queued {
             ctx.total_errors += 1
             if ses.multi { ses.multi_error = true }
@@ -421,10 +462,10 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 }
 
 /// Whether nothing about the client or the server holds a command back: no MULTI, password,
-/// subscriptions, or CLIENT REPLY setting.
+/// subscriptions, CLIENT REPLY setting or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
-        && !ctx.password_set && !ctx.loading
+        && !ctx.password_set && !ctx.loading && ctx.pause_until_ms == 0
 }
 
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:
@@ -436,6 +477,7 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
     if top is .Some(id) {
         let span = pulse.table.SPAN[id].to_u64()
         if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 {
+            ses.last_cmd = id
             return run_command(mut ctx, mut ses, p, buf, now, mut out, id)
         }
     }
@@ -444,10 +486,10 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
     act
 }
 
-/// Runs one request of a client.
+/// Runs one request of a client, for the callers that are not worth the short path of `exec_next`.
 pub fn exec_ctx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
-    let plain = is_plain(ctx, ses)
-    exec_next(mut ctx, mut ses, p, buf, now, mut out, mut plain)
+    if p.argc() == 0 { return .Continue }
+    run_checked(mut ctx, mut ses, p, buf, now, mut out, p.command(buf))
 }
 
 /// The id of a request that needs no checks because a queue or a log holds it.

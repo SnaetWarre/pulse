@@ -627,3 +627,53 @@ A COMMAND GETKEYS XREADGROUP GROUP STREAMS a b c d 0 0
 A COMMAND GETKEYS XREAD GROUP g c STREAMS a 0
 A COMMAND GETKEYS XREAD NOACK STREAMS a 0
 A COMMAND GETKEYS XREAD COUNT x STREAMS a 0
+
+# A pause holds commands back, and lets them go in order when it ends.
+a CLIENT PAUSE 60000 WRITE
+b GET k
+b< SET k 1;GET k;INCR k
+c PUBLISH ch hi
+c PING
+d MULTI
+d GET k
+d EXEC
+e MULTI
+a CLIENT UNPAUSE
+e< SET k 5;EXEC
+a GET k
+
+# A pause of everything, on top of one of writes. Errors in the command itself come at once.
+a CLIENT PAUSE 900 ALL
+b NOSUCH
+b GET
+b< PING;SUBSCRIBE ch;PING
+c< CLIENT REPLY SKIP;SET k 7;GET k
+d QUIT
+f< MULTI;SET x 1;INCR x;EXEC
+a PING
+sleep 900
+
+# Shard channels are apart from the others.
+a SSUBSCRIBE s1
+b SUBSCRIBE s1
+b PSUBSCRIBE s*
+c SPUBLISH s1 one
+c PUBLISH s1 two
+c PUBSUB SHARDNUMSUB s1 nobody
+c PUBSUB NUMSUB s1 nobody
+c PUBSUB NUMPAT
+c PUBSUB CHANNELS *
+c PUBSUB SHARDCHANNELS x*
+a GET k
+a SUNSUBSCRIBE s1 s1
+a GET k
+c SPUBLISH s1 three
+b RESET
+c PUBLISH s1 four
+
+# Killed clients are gone for the next command.
+a SUBSCRIBE ch
+b PSUBSCRIBE c*
+d BLPOP k 0
+c< CLIENT KILL TYPE pubsub;PUBSUB NUMSUB ch;PUBLISH ch 1;CLIENT KILL TYPE normal;RPUSH k 1;LLEN k
+c< MULTI;CLIENT KILL SKIPME no;PING;EXEC;PING

@@ -5,4 +5,6 @@ Package {
     entry: "pulse.main"
     toolchain: "0.0.21"
     test_deps: [Dep { name: "verify", source: .Blood }]
+    // Who is at the other end of a connection: the standard library has no call for that.
+    ffi: Ffi { symbols: ["getsockname", "getpeername"] }
 }

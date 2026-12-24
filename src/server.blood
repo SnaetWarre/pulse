@@ -114,12 +114,12 @@ priv enum SendStep {
 }
 
 /// Serves until SIGINT or SIGTERM, then returns once every written change is on disk.
-pub fn run(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pulse.aof.Corrupt } {
+pub fn run(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, pulse.aof.Corrupt } {
     serve(cfg)?
     std.sys.Stdio.eprintln("pulse: stopped")
 }
 
-priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, pulse.aof.Corrupt } {
+priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, pulse.aof.Corrupt } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
 
@@ -199,7 +199,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
 
     while true {
         let base_timeout = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
-        let timeout = if ctx.blocked.len() > 0u64 {
+        let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
         } else { base_timeout }
@@ -214,7 +214,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
         closed_batch.clear()
 
         if now_ns >= next_sweep {
-            ctx.db.tend(now_ms, 20000)
+            if ctx.pause_until_ms == 0 { ctx.db.tend(now_ms, 20000) }
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             if !listener_watched {
                 std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
@@ -257,10 +257,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                                         conns.push(conn_dead())
                                     }
                                     let nc = conn_new(fd)
-                                    let sess = ctx.new_session("127.0.0.1:0", laddr)
-                                    sess.fd = fd
-                                    sess.cmds = 0
-                                    nc.session = sess
+                                    nc.session = ctx.new_session(fd, sock_text(fd, false, "127.0.0.1:0"), sock_text(fd, true, laddr))
                                     conns[fd.to_u64()] = move nc
                                     client_count += 1
                                 } else {
@@ -282,7 +279,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 let keep = handle_client_impl(mut poll, mut conns[idx], mut ctx, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list, lim)
                 if ctx.db.news { settle(mut ctx, mut conns, mut send_list, idx, now_ms, lim) }
                 if !keep {
-                    ctx.remove_session(conns[idx].session.id)
+                    ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
                     close_registered(mut poll, fd)
                     closed_batch.push(fd)
                     conns[idx] = conn_dead()
@@ -313,8 +310,9 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 continue
             }
             let ok = send_replies(mut poll, mut conns[idx], lim)
+            if conns[idx].session.traffic.output != 0 { record(mut conns[idx], mut ctx) }
             if !ok {
-                ctx.remove_session(conns[idx].session.id)
+                ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
                 close_registered(mut poll, fd)
                 closed_batch.push(fd)
                 conns[idx] = conn_dead()
@@ -375,7 +373,7 @@ priv fn handle_client_impl(
     if c.paused {
         // Keep reading, or a client that sends its whole pipeline before it reads would never finish.
         if readable && wants_read(c, lim) {
-            match recv_some(c.fd, mut c.inbox, lim.recv) {
+            match recv_some(mut c, lim.recv) {
                 .Data | .Blocked => {},
                 .Closed => c.eof = true,
             }
@@ -405,7 +403,7 @@ priv fn handle_client_impl(
     }
     if readable {
         if c.session.blocked && c.inbox.len() >= lim.input { return false }
-        match recv_some(c.fd, mut c.inbox, lim.recv) {
+        match recv_some(mut c, lim.recv) {
             .Data => {
                 process(mut c, mut ctx, now, lim)
                 if c.closing && unsent(c) == 0 {
@@ -471,8 +469,34 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
 priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     if !c.yielded { c.turn_from = c.parser.start }
     c.yielded = false
+    c.session.traffic.input = c.inbox.len() - c.parser.start
+    c.session.traffic.input_cap = c.inbox.cap()
     run_inbox(mut c, mut ctx, now, lim)
+    record(mut c, mut ctx)
     if c.eof && !c.paused && !c.yielded { c.closing = true }
+}
+
+priv fn count_read(mut c: Conn, n: u64) {
+    c.session.traffic.bytes_in += n
+    c.session.traffic.reads += 1
+}
+
+/// Counts the commands among `requests` that were just dealt with.
+priv fn count_commands(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, requests: u64) {
+    let ran = requests.saturating_sub(ctx.not_run)
+    ctx.not_run = 0
+    ctx.commands_processed += ran
+    ses.traffic.cmds += ran
+}
+
+/// Tells the registry of clients what this one is like now.
+@inline(never)
+priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx) {
+    c.session.traffic.input = c.inbox.len() - c.parser.start
+    c.session.traffic.input_cap = c.inbox.cap()
+    c.session.traffic.output = if c.paused || c.write_wanted || c.sending { unsent(c) + c.in_flight } else { 0 }
+    c.session.traffic.output_cap = c.outbox.cap()
+    ctx.note(c.session)
 }
 
 priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
@@ -521,7 +545,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
             },
         }
     }
-    ctx.commands_processed += ran
+    count_commands(mut ctx, mut c.session, ran)
     // Moving a long unread pipeline after every stop would cost more than running it.
     if !c.paused && !c.yielded || c.parser.start > c.inbox.len() / 2 {
         let gone = c.parser.compact()
@@ -586,7 +610,10 @@ priv fn sync_interest(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> boo
 priv fn flush(mut c: Conn, lim: Limits) -> Flush needs { std.sys.Net } {
     while c.out_at < c.outbox.len() {
         match send_some(c.fd, c.outbox, c.out_at) {
-            .Moved(n) => c.out_at += n,
+            .Moved(n) => {
+                c.out_at += n
+                c.session.traffic.bytes_out += n
+            },
             .Blocked => {
                 // Give back the sent part once it outweighs the rest, so it can't pile up.
                 if c.out_at > unsent(c) {
@@ -616,10 +643,11 @@ priv fn accept_some(listener: std.os.Fd) -> Accept needs { std.sys.Net } {
     got
 }
 
-priv fn recv_some(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Recv needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
+priv fn recv_some(mut c: Conn, max: u64) -> Recv needs { std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
     let got: Recv = try {
-        let n = std.sys.Net.recv_upto(f, mut into, max)?
+        let n = std.sys.Net.recv_upto(f, mut c.inbox, max)?
+        count_read(mut c, n)
         if n == 0 { .Closed } else { .Data }
     } catch {
         std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Blocked } else { .Closed }
@@ -760,6 +788,19 @@ priv fn make_laddr(host: str, port: u16) -> str {
     b.to_str() ?? "127.0.0.1:6379"
 }
 
+/// Our or the other end's address of a connected socket, or `fallback`.
+priv fn sock_text(fd: i32, ours: bool, fallback: str) -> str needs { std.os.Libc } {
+    let sa = std.os.sockaddr_in(0u16, 0u32)
+    let len = std.os.SockLen { len: 128u32 }
+    let text = try {
+        let _ = if ours { std.os.Libc.getsockname(fd, mut sa, mut len)? } else { std.os.Libc.getpeername(fd, mut sa, mut len)? }
+        std.os.sockaddr_decode(sa, len.len)?.text()
+    } catch {
+        std.os.Errno { .. } => fallback.clone()
+    }
+    text
+}
+
 /// Caps a timeout by when the next blocked client needs attention.
 priv fn cap_blocked_timeout(base: Option<u64>, ctx: pulse.ctx.Ctx, now_ms: i64) -> Option<u64> {
     let at = ctx.next_wake()
@@ -790,15 +831,19 @@ priv fn blocked_request(ses: pulse.ctx.Session) -> Vec<u8> {
     b.into_vec()
 }
 
+/// Runs one request that isn't in the client's input.
+priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64) {
+    let p = pulse.resp.Parser.new()
+    if p.next(req) is .Ready && pulse.cmd.exec_ctx(mut ctx, mut c.session, p, req, now_ms, mut c.outbox) is .Close { c.closing = true }
+}
+
 /// Runs the command of a blocked client again. Returns whether its wait is over.
 priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool {
     let req = blocked_request(c.session)
-    let p = pulse.resp.Parser.new()
-    let step = p.next(req.view_of())
     c.session.blocked = false
     c.session.retrying = true
     let before = c.outbox.len()
-    if step is .Ready { let _ = pulse.cmd.exec_ctx(mut ctx, mut c.session, p, req.view_of(), now_ms, mut c.outbox) }
+    run_request(mut ctx, mut c, req.view_of(), now_ms)
     c.session.retrying = false
     if c.session.silent_wait { c.outbox.truncate(before) }
     if c.session.blocked { return false }
@@ -806,8 +851,44 @@ priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool 
     true
 }
 
+/// Runs the command that a pause held back.
+priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) {
+    let req = blocked_request(c.session)
+    c.session.block_args.clear()
+    c.session.postponed = false
+    ctx.unblock(mut c.session)
+    run_request(mut ctx, mut c, req.view_of(), now_ms)
+    count_commands(mut ctx, mut c.session, 1)
+    record(mut c, mut ctx)
+}
+
+/// Does what commands asked of the connections of other clients.
+priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, mut served: std.VecDeque<u64>, now_ms: i64) {
+    while ctx.orders.pop_front() is .Some(o) {
+        let .Some(i) = slot_of(conns, o.fd, o.sid) else { continue }
+        match o.what {
+            .Kill => drop_client(mut conns[i]),
+            .Resume => {
+                if conns[i].eof { continue }
+                resume(mut ctx, mut conns[i], now_ms)
+                if !conns[i].session.blocked { served.push_back(i) }
+            },
+            .GiveUp | .Unblock => {
+                if o.what == .GiveUp { pulse.resp.null_array_resp(mut conns[i].outbox, conns[i].session.resp) }
+                else { pulse.resp.error(mut conns[i].outbox, "UNBLOCKED client unblocked via CLIENT UNBLOCK") }
+                ctx.unblock(mut conns[i].session)
+                served.push_back(i)
+            },
+        }
+        queue_send(mut list, mut conns[i])
+        // What it changed comes before what the next one does.
+        if ctx.pushes.len() > 0 { return }
+    }
+}
+
 /// Ends the waits whose time is up.
 priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
+    if ctx.pause_until_ms != 0 && ctx.pause_until_ms <= now_ms { ctx.end_pause() }
     while ctx.blocked.len() > 0 {
         let .Some((fd, sid)) = ctx.pop_timeout(now_ms) else { break }
         let .Some(i) = slot_of(conns, fd, sid) else { continue }
@@ -836,6 +917,8 @@ priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>,
             ctx.db.news = false
             ctx.drain_expired()
             deliver_pushes(mut ctx, mut conns, mut list, lim)
+            run_orders(mut ctx, mut conns, mut list, mut served, now_ms)
+            ctx.db.news = ctx.db.news || ctx.orders.len() > 0
             while ctx.pop_ready() is .Some((fd, sid)) {
                 // Nobody would get what a client that hung up is served.
                 let .Some(i) = slot_of(conns, fd, sid) else { continue }
@@ -861,16 +944,16 @@ priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
         let plain = std.bytes.Bytes.new()
         if m.to[0].pattern is .None {
             pulse.resp.push(mut plain, 3, 3u64)
-            pulse.resp.bulk(mut plain, "message")
+            pulse.resp.bulk(mut plain, if m.shard { "smessage" } else { "message" })
             pulse.resp.bulk(mut plain, m.channel.view_of())
             pulse.resp.bulk(mut plain, m.payload.view_of())
         }
         for r in m.to {
             let .Some(i) = slot_of(conns, r.fd, r.sid) else { continue }
-            if r.pattern is .Some(pattern) {
+            if r.pattern is .Some(which) {
                 pulse.resp.push(mut conns[i].outbox, conns[i].session.resp, 4u64)
                 pulse.resp.bulk(mut conns[i].outbox, "pmessage")
-                pulse.resp.bulk(mut conns[i].outbox, pattern.view_of())
+                pulse.resp.bulk(mut conns[i].outbox, m.patterns[which].view_of())
                 pulse.resp.bulk(mut conns[i].outbox, m.channel.view_of())
                 pulse.resp.bulk(mut conns[i].outbox, m.payload.view_of())
             } else {
@@ -878,6 +961,7 @@ priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
                 conns[i].outbox.push_bytes(plain.view_of()[1..plain.len()])
             }
             if unsent(conns[i]) + conns[i].in_flight > lim.behind { drop_client(mut conns[i]) }
+            if conns[i].sending || conns[i].write_wanted { record(mut conns[i], mut ctx) }
             queue_send(mut list, mut conns[i])
         }
     }

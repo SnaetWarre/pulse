@@ -121,9 +121,12 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog and key commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub and `CLIENT` commands.
 
-- `MIGRATE` is missing.
+- `MIGRATE` is missing, and so is `CLIENT TRACKING` with its helpers `CACHING`, `GETREDIR` and `TRACKINGINFO`.
+- `CLIENT LIST` gives the sizes of Pulse's own buffers. The fields that describe memory Pulse doesn't have (`argv-mem`, `multi-mem`, `oll`, `omem`) are 0, and `avg-pipeline-len-sum` counts commands that ran.
+- A pause ends on time in Pulse, and up to 0.1 seconds late in Redis. A key that expires during a pause is still counted by `DBSIZE` in Redis, and no longer in Pulse once a command touched it.
+- `PUBSUB CHANNELS` lists the channels in another order, which Redis leaves open. So do `UNSUBSCRIBE` and its relatives without arguments.
 - `DUMP` gives the same value, but not always the same bytes. Compression can pick other matches, and large hashes, sets and streams can be cut or ordered differently. Redis can `RESTORE` what Pulse dumps, and the other way round, including streams from older Redis versions.
 - `RESTORE` refuses more damaged payloads than Redis, such as one with bytes left over, or a stream whose IDs fall. Redis 8.12.2 can crash on some of those.
 - `RESTORE` refuses a value that compression made so large that it would take more than about 1 GiB, plus 64 bytes for each byte of the payload. An item of a list, hash, set or sorted set counts as its bytes and 128 more. Redis has no such limit.
