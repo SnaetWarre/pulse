@@ -1852,8 +1852,12 @@ def startup_settings(ctx):
         finally:
             proc.kill()
             proc.wait()
+    # Whether Redis has these depends on how it was built.
+    for name in ("repl-compression", "repl-compression-max-latency"):
+        for values in got:
+            values.pop(name, None)
     ctx.check("file", got[0] == got[1] and got[0]["slowlog-max-len"] == "9" and got[0]["maxmemory"] == "7340032" and got[0]["save"] == "5 6",
-              f"{[(k, got[0].get(k), v) for k, v in got[1].items() if got[0].get(k) != v]}")
+              f"{set(got[0].items()) ^ set(got[1].items())}")
 
     for text in ("save 1 2\nsave 3 4", "save 1 2\nsave ''\nsave 3 4", f"save 1 2\ninclude {more}", f"include {more}"):
         r = []
