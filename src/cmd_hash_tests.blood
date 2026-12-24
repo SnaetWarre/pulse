@@ -447,3 +447,15 @@ test "rewriting expiring fields does not grow the expiry index" {
     db.tend(9000, 1000)
     assert db.len() == 0u64
 }
+
+test "options come before or after the fields" {
+    let db = new_db()
+    expect(mut db, rq(["HSETEX", "h", "FIELDS", "2", "f", "v", "g", "w", "PXAT", "9000"]), 1000, b":1\r\n")
+    expect(mut db, rq(["HSETEX", "h", "FNX", "FIELDS", "1", "f", "x", "KEEPTTL"]), 1000, b":0\r\n")
+    expect(mut db, rq(["HPEXPIRETIME", "h", "FIELDS", "2", "f", "g"]), 1000, b"*2\r\n:9000\r\n:9000\r\n")
+    expect(mut db, rq(["HGETEX", "h", "FIELDS", "1", "f", "PERSIST"]), 1000, b"*1\r\n$1\r\nv\r\n")
+    expect(mut db, rq(["HPEXPIREAT", "h", "8000", "FIELDS", "2", "f", "g", "NX"]), 1000, b"*2\r\n:1\r\n:0\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "9", "NX", "FIELDS", "1", "f", "XX"]), 1000, b"-ERR Multiple condition flags specified\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "9", "FIELDS", "1", "f", "FIELDS", "1", "g"]), 1000, b"-ERR FIELDS keyword specified multiple times\r\n")
+    expect(mut db, rq(["HGETEX", "h", "FIELDS", "1", "f", "EX"]), 1000, b"-ERR missing expire time\r\n")
+}

@@ -1,4 +1,4 @@
-/// Hash commands, including field expiry and HIMPORT.
+/// Hash commands, including field expiry and HIMPORT. Those that take a `kind` serve sets as well.
 namespace pulse.cmd_hash
 
 const MAX_EXPIRE_MS: i64 = 70_368_744_177_663i64
@@ -24,30 +24,30 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_HMSET => cmd_store(mut ctx, mut ses, p, buf, now, mut out, true)?,
         pulse.table.C_HGET => cmd_hget(mut ctx, mut ses, p, buf, now, mut out)?,
         pulse.table.C_HMGET => cmd_hmget(mut ctx, mut ses, p, buf, now, mut out)?,
-        pulse.table.C_HDEL => cmd_hdel(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_HDEL => cmd_hdel(mut ctx, mut ses, p, buf, now, mut out, .Hash)?,
         pulse.table.C_HSETNX => cmd_hsetnx(mut ctx, mut ses, p, buf, now, mut out)?,
-        pulse.table.C_HEXISTS => cmd_hexists(mut ctx, mut ses, p, buf, now, mut out)?,
-        pulse.table.C_HLEN => cmd_hlen(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_HEXISTS => cmd_hexists(mut ctx, mut ses, p, buf, now, mut out, .Hash)?,
+        pulse.table.C_HLEN => cmd_hlen(mut ctx, mut ses, p, buf, now, mut out, .Hash)?,
         pulse.table.C_HSTRLEN => cmd_hstrlen(mut ctx, mut ses, p, buf, now, mut out)?,
         pulse.table.C_HKEYS => cmd_hkeys(mut ctx, mut ses, p, buf, now, mut out, true)?,
         pulse.table.C_HVALS => cmd_hkeys(mut ctx, mut ses, p, buf, now, mut out, false)?,
         pulse.table.C_HGETALL => cmd_hgetall(mut ctx, mut ses, p, buf, now, mut out)?,
         pulse.table.C_HINCRBY => cmd_hincrby(mut ctx, mut ses, p, buf, now, mut out)?,
         pulse.table.C_HINCRBYFLOAT => cmd_hincrbyfloat(mut ctx, mut ses, p, buf, now, mut out)?,
-        pulse.table.C_HRANDFIELD => cmd_hrandfield(mut ctx, mut ses, p, buf, now, mut out)?,
-        pulse.table.C_HSCAN => cmd_hscan(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_HRANDFIELD => cmd_hrandfield(mut ctx, mut ses, p, buf, now, mut out, .Hash)?,
+        pulse.table.C_HSCAN => cmd_hscan(mut ctx, mut ses, p, buf, now, mut out, .Hash)?,
         pulse.table.C_HGETDEL => cmd_hgetdel(mut ctx, mut ses, p, buf, now, mut out)?,
         pulse.table.C_HGETEX => cmd_hgetex(mut ctx, mut ses, p, buf, now, mut out)?,
         pulse.table.C_HSETEX => cmd_hsetex(mut ctx, mut ses, p, buf, now, mut out)?,
-        pulse.table.C_HEXPIRE => cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .SecRel, "hexpire")?,
-        pulse.table.C_HPEXPIRE => cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .MsRel, "hpexpire")?,
-        pulse.table.C_HEXPIREAT => cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .SecAt, "hexpireat")?,
-        pulse.table.C_HPEXPIREAT => cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .MsAt, "hpexpireat")?,
-        pulse.table.C_HTTL => cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 0)?,
-        pulse.table.C_HPTTL => cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 1)?,
-        pulse.table.C_HEXPIRETIME => cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 2)?,
-        pulse.table.C_HPEXPIRETIME => cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 3)?,
-        pulse.table.C_HPERSIST => cmd_hpersist(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_HEXPIRE => cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .SecRel, "hexpire", .Hash)?,
+        pulse.table.C_HPEXPIRE => cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .MsRel, "hpexpire", .Hash)?,
+        pulse.table.C_HEXPIREAT => cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .SecAt, "hexpireat", .Hash)?,
+        pulse.table.C_HPEXPIREAT => cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .MsAt, "hpexpireat", .Hash)?,
+        pulse.table.C_HTTL => cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 0, .Hash)?,
+        pulse.table.C_HPTTL => cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 1, .Hash)?,
+        pulse.table.C_HEXPIRETIME => cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 2, .Hash)?,
+        pulse.table.C_HPEXPIRETIME => cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 3, .Hash)?,
+        pulse.table.C_HPERSIST => cmd_hpersist(mut ctx, mut ses, p, buf, now, mut out, .Hash)?,
         pulse.table.C_HIMPORT_PREPARE => cmd_himport_prepare(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_HIMPORT_SET => cmd_himport_set(mut ctx, mut ses, p, buf, now, mut out)?,
         pulse.table.C_HIMPORT_DISCARD => cmd_himport_discard(mut ctx, mut ses, p, buf, now, mut out),
@@ -76,8 +76,107 @@ fn fail_invalid_expire(mut out: std.bytes.Bytes, name: str) -> pulse.cmd.Action 
     .Continue
 }
 
-fn fail_mandatory_fields(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    pulse.cmd.fail_with(mut out, "ERR Mandatory argument FIELDS is missing or not at the right position")
+/// The keyword before a list of fields or members.
+fn word(set: bool) -> str { if set { "MEMBERS" } else { "FIELDS" } }
+
+fn fail_twice(mut out: std.bytes.Bytes, set: bool) -> pulse.cmd.Action {
+    pulse.cmd.fail_with(mut out, if set { "ERR MEMBERS keyword specified multiple times" } else { "ERR FIELDS keyword specified multiple times" })
+}
+
+/// How many fields a request says it has, or 0 when that isn't a number from 1 to 2^31 - 1.
+fn count_of(s: [u8]) -> u64 {
+    let n = pulse.cmd.parse_int(s) ?? 0i64
+    if n <= 0i64 || n > 2147483647i64 { 0 } else { n.to_u64() }
+}
+
+/// What HGETEX, HSETEX and SADDEX take after the key, in any order.
+@derive(Copy)
+pub struct ExArgs {
+    /// 1 to go ahead only if no field exists, 2 only if all do.
+    pub cond: u8 = 0
+    /// 1 to 4 for an expiry (see `exp_code`), 5 for KEEPTTL or PERSIST, 0 for neither.
+    pub exp: u8 = 0
+    /// The new expiry in milliseconds.
+    pub target: i64 = 0
+    /// The argument of the first field, and how many there are.
+    pub first: u64 = 0
+    pub count: u64 = 0
+}
+
+/// Reads the arguments of HGETEX, HSETEX or SADDEX, which `name` says. Replies when they are wrong.
+pub fn parse_ex(p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, name: str) -> Option<ExArgs> {
+    let set = name == "saddex"
+    let get = name == "hgetex"
+    let width: u64 = if name == "hsetex" { 2 } else { 1 }
+    let (none_yet, all_there) = if set { ("MNX", "MXX") } else { ("FNX", "FXX") }
+    let a = ExArgs {}
+    let argc = p.argc()
+    let i: u64 = 2
+    while i < argc {
+        let o = p.arg(buf, i)
+        let code: u8 = if pulse.cmd.name_is(o, if get { "PERSIST" } else { "KEEPTTL" }) { 5 } else { exp_code(o) }
+        let cond: u8 = if get { 0 } else if pulse.cmd.name_is(o, none_yet) { 1 } else if pulse.cmd.name_is(o, all_there) { 2 } else { 0 }
+        i += 1u64
+        if code != 0u8 {
+            if a.exp != 0u8 {
+                let _ = pulse.cmd.fail_with(mut out, if get { "ERR Only one of EX, PX, EXAT, PXAT or PERSIST arguments can be specified" } else { "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified" })
+                return .None
+            }
+            a.exp = code
+            if code == 5u8 { continue }
+            if i >= argc {
+                let _ = pulse.cmd.fail_with(mut out, "ERR missing expire time")
+                return .None
+            }
+            let _ = match parse_exp_time(p.arg(buf, i), exp_kind_of(code), now) {
+                .Good(v) => {
+                    a.target = v
+                    i += 1u64
+                    continue
+                },
+                .BadInt => pulse.cmd.reply_not_integer(mut out),
+                .Negative => pulse.cmd.fail_with(mut out, "ERR invalid expire time, must be >= 0"),
+                .Range => fail_invalid_expire(mut out, name),
+            }
+            return .None
+        }
+        if cond != 0u8 {
+            if a.cond != 0u8 {
+                let _ = pulse.cmd.fail_with(mut out, if set { "ERR Only one of MXX or MNX arguments can be specified" } else { "ERR Only one of FXX or FNX arguments can be specified" })
+                return .None
+            }
+            a.cond = cond
+            continue
+        }
+        if !pulse.cmd.name_is(o, word(set)) {
+            let _ = fail_unknown_arg(mut out, o)
+            return .None
+        }
+        if a.first != 0u64 {
+            let _ = fail_twice(mut out, set)
+            return .None
+        }
+        if i >= argc {
+            let _ = pulse.cmd.reply_arity(mut out, name)
+            return .None
+        }
+        a.count = count_of(p.arg(buf, i))
+        if a.count == 0u64 {
+            let _ = pulse.cmd.fail_with(mut out, if set { "ERR invalid number of members" } else { "ERR invalid number of fields" })
+            return .None
+        }
+        a.first = i + 1u64
+        i = a.first + a.count * width
+        if i > argc {
+            let _ = pulse.cmd.fail_with(mut out, "ERR wrong number of arguments")
+            return .None
+        }
+    }
+    if a.first == 0u64 {
+        let _ = pulse.cmd.fail_with(mut out, if set { "ERR missing MEMBERS argument" } else { "ERR missing FIELDS argument" })
+        return .None
+    }
+    .Some(a)
 }
 
 fn parse_exp_time(s: [u8], kind: ExpKind, now: i64) -> TimeResult {
@@ -132,22 +231,23 @@ fn hash_set_field(mut ctx: pulse.ctx.Ctx, id: u32, field: [u8], value: [u8], kee
     added
 }
 
-/// Looks up the hash and lazily removes any expired fields. Emits hexpired/del and journals HDEL.
-fn look_hash(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
-    let maybe = ctx.db.look(k, .Hash, now)?
-    if maybe is .None { return .None }
-    let .Some(f) = maybe else { return .None }
-    if !ctx.db.hash_has_expiries(f.id) { return .Some(f) }
+/// Looks up a hash or set and removes the fields that expired, which it logs and tells subscribers.
+pub fn look_live(mut ctx: pulse.ctx.Ctx, k: [u8], kind: pulse.db.Kind, now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
+    let .Some(f) = ctx.db.look(k, kind, now)? else { return .None }
     let earliest = ctx.db.hash_next_expiry(f.id)
     if earliest == 0i64 || now == 0i64 || earliest > now { return .Some(f) }
-    let removed = ctx.db.hash_expire_fields(f.id, now)
-    if removed.len() == 0u64 { return .Some(f) }
-    ctx.event(pulse.ctx.EV_HASH, "hexpired", k)
-    let still = ctx.db.look(k, .Hash, now)?
+    if ctx.db.hash_expire_fields(f.id, now).len() == 0u64 { return .Some(f) }
+    if kind == .Set { ctx.event(pulse.ctx.EV_SET, "sexpired", k) } else { ctx.event(pulse.ctx.EV_HASH, "hexpired", k) }
+    let still = ctx.db.look(k, kind, now)?
     if still is .None { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     ctx.changed(k)
     ctx.prop_default = false
     still
+}
+
+@inline(always)
+fn look_hash(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> Option<pulse.db.Found> fails { pulse.db.WrongType } {
+    look_live(mut ctx, k, .Hash, now)?
 }
 
 fn hash_make(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> pulse.db.Found fails { pulse.db.WrongType } {
@@ -225,9 +325,14 @@ fn cmd_hmget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     .Continue
 }
 
-fn cmd_hdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+/// Tells subscribers that fields of `k` were removed.
+pub fn note_gone(mut ctx: pulse.ctx.Ctx, kind: pulse.db.Kind, k: [u8]) {
+    if kind == .Set { ctx.event(pulse.ctx.EV_SET, "srem", k) } else { ctx.event(pulse.ctx.EV_HASH, "hdel", k) }
+}
+
+fn cmd_hdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_hash(mut ctx, k, now)? else {
+    let .Some(f) = look_live(mut ctx, k, kind, now)? else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
@@ -240,7 +345,7 @@ fn cmd_hdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         ctx.db.hash_touch(f.id)
         if emptied { ctx.db.drop_found(f) }
         ctx.changed(k)
-        ctx.event(pulse.ctx.EV_HASH, "hdel", k)
+        note_gone(mut ctx, kind, k)
         if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     }
     pulse.resp.integer(mut out, removed)
@@ -266,9 +371,9 @@ fn cmd_hsetnx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     .Continue
 }
 
-fn cmd_hexists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+fn cmd_hexists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_hash(mut ctx, k, now)? else {
+    let .Some(f) = look_live(mut ctx, k, kind, now)? else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
@@ -277,9 +382,9 @@ fn cmd_hexists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     .Continue
 }
 
-fn cmd_hlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+fn cmd_hlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let .Some(f) = look_hash(mut ctx, k, now)? else {
+    let .Some(f) = look_live(mut ctx, k, kind, now)? else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
@@ -392,8 +497,9 @@ fn cmd_hincrbyfloat(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
 // ---------------------------------------------------------------------------
 // HRANDFIELD.
 
-fn cmd_hrandfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+fn cmd_hrandfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
+    if kind == .Set && argc > 3u64 { return pulse.cmd.reply_syntax(mut out) }
     let count_opt = argc >= 3u64
     let count_i: i64 = 0
     let withvalues = false
@@ -414,7 +520,7 @@ fn cmd_hrandfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         }
     }
     let k = p.arg(buf, 1)
-    let maybe = look_hash(mut ctx, k, now)?
+    let maybe = look_live(mut ctx, k, kind, now)?
     if maybe is .None {
         if count_opt { pulse.resp.array(mut out, 0) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
         return .Continue
@@ -451,18 +557,18 @@ fn scan_match(p: pulse.resp.Parser, buf: [u8], opts: ScanOpts, field: [u8]) -> b
     pulse.glob.matches(p.arg(buf, opts.match_idx), field, false)
 }
 
-fn cmd_hscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+fn cmd_hscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let .Some(cursor) = pulse.cmd.parse_cursor(p.arg(buf, 2)) else {
         return pulse.cmd.fail_with(mut out, "ERR invalid cursor")
     }
     let k = p.arg(buf, 1)
-    let .Some(f) = look_hash(mut ctx, k, now)? else {
+    let .Some(f) = look_live(mut ctx, k, kind, now)? else {
         pulse.resp.array(mut out, 2)
         pulse.resp.bulk(mut out, "0")
         pulse.resp.array(mut out, 0)
         return .Continue
     }
-    let opts = ScanOpts {}
+    let opts = ScanOpts { novalues: kind == .Set }
     let i: u64 = 3
     while i < p.argc() {
         let o = p.arg(buf, i)
@@ -480,6 +586,7 @@ fn cmd_hscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
             opts.count = c.to_u64()
             i += 2u64
         } else if pulse.cmd.name_is(o, "NOVALUES") {
+            if kind == .Set { return pulse.cmd.fail_with(mut out, "ERR NOVALUES option can only be used in HSCAN") }
             opts.novalues = true
             i += 1u64
         } else {
@@ -537,10 +644,20 @@ fn cmd_hscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 // ---------------------------------------------------------------------------
 // Field expiry commands.
 
-fn cmd_hexpire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: ExpKind, name: str) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+/// Records that a field expiry was set, which shows in the encoding.
+pub fn mark_timed(mut ctx: pulse.ctx.Ctx, id: u32) {
+    ctx.db.hashes.at[id].timed = true
+    if !ctx.db.hashes.at[id].ints { return }
+    ctx.db.hashes.at[id].ints = false
+    // An integer may take 20 characters.
+    ctx.db.hashes.at[id].big = ctx.db.hashes.at[id].map.len() > ctx.set_max_entries || ctx.set_max_value < 20u64
+}
+
+fn cmd_hexpire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, unit: ExpKind, name: str, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let _ = ctx.db.look(k, .Hash, now)?
-    let target: i64 = match parse_exp_time(p.arg(buf, 2), kind, now) {
+    let set = kind == .Set
+    let _ = ctx.db.look(k, kind, now)?
+    let target: i64 = match parse_exp_time(p.arg(buf, 2), unit, now) {
         .Good(v) => v,
         .BadInt => return pulse.cmd.reply_not_integer(mut out),
         .Negative => return pulse.cmd.fail_with(mut out, "ERR invalid expire time, must be >= 0"),
@@ -549,13 +666,24 @@ fn cmd_hexpire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let argc = p.argc()
     let cond: u8 = 0
     let mixed = false
-    let fields_idx: u64 = 0
+    let first: u64 = 0
+    let count: u64 = 0
     let i: u64 = 3
     while i < argc {
         let o = p.arg(buf, i)
-        if pulse.cmd.name_is(o, "FIELDS") {
-            fields_idx = i
-            break
+        if pulse.cmd.name_is(o, word(set)) {
+            if first != 0u64 { return fail_twice(mut out, set) }
+            if i + 2u64 >= argc {
+                return pulse.cmd.fail_with(mut out, if set { "ERR MEMBERS requires at least nummembers and one member argument" } else { "ERR FIELDS requires at least numfields and one field argument" })
+            }
+            count = count_of(p.arg(buf, i + 1u64))
+            if count == 0u64 {
+                return pulse.cmd.fail_with(mut out, if set { "ERR Parameter `numMembers` should be greater than 0" } else { "ERR Parameter `numFields` should be greater than 0" })
+            }
+            first = i + 2u64
+            if argc - first < count { return pulse.cmd.fail_with(mut out, "ERR wrong number of arguments") }
+            i = first + count
+            continue
         }
         let c: u8 = if pulse.cmd.name_is(o, "NX") { 1 } else if pulse.cmd.name_is(o, "XX") { 2 } else if pulse.cmd.name_is(o, "GT") { 3 } else if pulse.cmd.name_is(o, "LT") { 4 } else { 0 }
         if c == 0u8 { return fail_unknown_arg(mut out, o) }
@@ -563,188 +691,138 @@ fn cmd_hexpire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         cond = c
         i += 1u64
     }
-    if fields_idx == 0u64 { return pulse.cmd.fail_with(mut out, "ERR missing FIELDS argument") }
-    let num_idx = fields_idx + 1u64
-    if num_idx + 1u64 >= argc { return pulse.cmd.fail_with(mut out, "ERR FIELDS requires at least numfields and one field argument") }
-    let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, num_idx)) else {
-        return pulse.cmd.fail_with(mut out, "ERR Parameter `numFields` should be greater than 0")
-    }
-    if num_i <= 0i64 || num_i > 2147483647i64 { return pulse.cmd.fail_with(mut out, "ERR Parameter `numFields` should be greater than 0") }
-    let first = num_idx + 1u64
-    let count = num_i.to_u64()
-    if argc - first < count { return pulse.cmd.fail_with(mut out, "ERR wrong number of arguments") }
-    if argc - first > count { return fail_unknown_arg(mut out, p.arg(buf, first + count)) }
+    if first == 0u64 { return pulse.cmd.fail_with(mut out, if set { "ERR missing MEMBERS argument" } else { "ERR missing FIELDS argument" }) }
     if mixed { return pulse.cmd.fail_with(mut out, "ERR Multiple condition flags specified") }
-    let maybe = look_hash(mut ctx, k, now)?
-    if maybe is .None {
-        pulse.resp.array(mut out, count)
-        let j: u64 = 0
-        while j < count {
-            pulse.resp.integer(mut out, -2)
-            j += 1
-        }
+    let maybe = look_live(mut ctx, k, kind, now)?
+    pulse.resp.array(mut out, count)
+    let .Some(f) = maybe else {
+        for _ in 0..count { pulse.resp.integer(mut out, -2) }
         return .Continue
     }
-    let .Some(f) = maybe else { return .Continue }
-    ctx.db.hashes.at[f.id].timed = true
+    if !set { mark_timed(mut ctx, f.id) }
     let past = now != 0i64 && target <= now
-    let set_idx: Vec<u64> = []
-    let del_idx: Vec<u64> = []
-    pulse.resp.array(mut out, count)
-    let j: u64 = 0
-    while j < count {
-        let field = p.arg(buf, first + j)
-        let old = ctx.db.hashes.at[f.id].map.expiry(field)
-        if old is .None {
+    let hit: Vec<u64> = []
+    for j in first..first + count {
+        let field = p.arg(buf, j)
+        let .Some(old) = ctx.db.hashes.at[f.id].map.expiry(field) else {
             pulse.resp.integer(mut out, -2)
+            continue
+        }
+        let allowed = if cond == 0u8 { true }
+            else if cond == 1u8 { old == 0i64 }
+            else if cond == 2u8 { old != 0i64 }
+            else if cond == 3u8 { old != 0i64 && target > old }
+            else { old == 0i64 || target < old }
+        if !allowed {
+            pulse.resp.integer(mut out, 0)
+            continue
+        }
+        hit.push(j)
+        if past {
+            let _ = ctx.db.hashes.at[f.id].map.remove(field)
+            pulse.resp.integer(mut out, 2)
         } else {
-            let old_exp = old ?? 0i64
-            let allowed = if cond == 0u8 { true }
-                else if cond == 1u8 { old_exp == 0i64 }
-                else if cond == 2u8 { old_exp != 0i64 }
-                else if cond == 3u8 { old_exp != 0i64 && target > old_exp }
-                else { old_exp == 0i64 || target < old_exp }
-            if !allowed {
-                pulse.resp.integer(mut out, 0)
-            } else if past {
-                let _ = ctx.db.hashes.at[f.id].map.remove(field)
-                del_idx.push(j)
-                pulse.resp.integer(mut out, 2)
-            } else {
-                ctx.db.hash_set_field_expiry(f.id, field, target)
-                set_idx.push(j)
-                pulse.resp.integer(mut out, 1)
-            }
+            ctx.db.hash_set_field_expiry(f.id, field, target)
+            pulse.resp.integer(mut out, 1)
         }
-        j += 1
     }
-    if set_idx.len() > 0u64 || del_idx.len() > 0u64 {
-        let emptied = ctx.db.hashes.at[f.id].map.len() == 0u64
-        if del_idx.len() > 0u64 { ctx.db.hash_touch(f.id) }
-        if emptied { ctx.db.drop_found(f) }
-        ctx.prop_start()
-        if set_idx.len() > 0u64 {
-            ctx.prop_array(5u64 + set_idx.len())
-            ctx.prop_bulk("HPEXPIREAT")
-            ctx.prop_bulk(k)
-            ctx.prop_i64(target)
-            ctx.prop_bulk("FIELDS")
-            ctx.prop_i64(set_idx.len().to_i64())
-            for x in 0..set_idx.len() { ctx.prop_bulk(p.arg(buf, first + set_idx[x])) }
-            ctx.event(pulse.ctx.EV_HASH, "hexpire", k)
+    if hit.len() == 0u64 { return .Continue }
+    let emptied = ctx.db.hashes.at[f.id].map.len() == 0u64
+    if past { ctx.db.hash_touch(f.id) } else if set { mark_timed(mut ctx, f.id) }
+    if emptied { ctx.db.drop_found(f) }
+    ctx.changed(k)
+    ctx.prop_start()
+    if past {
+        ctx.prop_array(2u64 + hit.len())
+        ctx.prop_bulk(if set { "SREM" } else { "HDEL" })
+        ctx.prop_bulk(k)
+    } else {
+        ctx.prop_array(5u64 + hit.len())
+        ctx.prop_bulk(if set { "SPEXPIREAT" } else { "HPEXPIREAT" })
+        ctx.prop_bulk(k)
+        ctx.prop_i64(target)
+        ctx.prop_bulk(word(set))
+        ctx.prop_i64(hit.len().to_i64())
+    }
+    for j in hit { ctx.prop_bulk(p.arg(buf, j)) }
+    if past {
+        note_gone(mut ctx, kind, k)
+    } else if set {
+        ctx.event(pulse.ctx.EV_SET, "sexpire", k)
+    } else {
+        ctx.event(pulse.ctx.EV_HASH, "hexpire", k)
+    }
+    if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
+    .Continue
+}
+
+/// The length of a field list that must take up the rest of the request, starting at argument 2.
+/// Replies when it is wrong.
+fn parse_list(p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, set: bool) -> Option<u64> {
+    let problem = if !pulse.cmd.name_is(p.arg(buf, 2), word(set)) {
+        if set { "ERR Mandatory argument MEMBERS is missing or not at the right position" } else { "ERR Mandatory argument FIELDS is missing or not at the right position" }
+    } else {
+        let n = pulse.cmd.parse_int(p.arg(buf, 3)) ?? 0i64
+        if n <= 0i64 {
+            if set { "ERR Number of members must be a positive integer" } else { "ERR Number of fields must be a positive integer" }
+        } else if n.to_u64() != p.argc() - 4u64 {
+            if set { "ERR The `nummembers` parameter must match the number of arguments" } else { "ERR The `numfields` parameter must match the number of arguments" }
+        } else {
+            return .Some(n.to_u64())
         }
-        if del_idx.len() > 0u64 {
-            ctx.prop_array(2u64 + del_idx.len())
-            ctx.prop_bulk("HDEL")
-            ctx.prop_bulk(k)
-            for x in 0..del_idx.len() { ctx.prop_bulk(p.arg(buf, first + del_idx[x])) }
-            ctx.event(pulse.ctx.EV_HASH, "hdel", k)
-        }
-        ctx.changed(k)
-        if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
+    }
+    let _ = pulse.cmd.fail_with(mut out, problem)
+    .None
+}
+
+fn cmd_htime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, mode: u8, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let maybe = look_live(mut ctx, p.arg(buf, 1), kind, now)?
+    let .Some(count) = parse_list(p, buf, mut out, kind == .Set) else { return .Continue }
+    pulse.resp.array(mut out, count)
+    for j in 4..4u64 + count {
+        let exp: i64 = if maybe is .Some(f) { ctx.db.hashes.at[f.id].map.expiry(p.arg(buf, j)) ?? -2 } else { -2 }
+        // Seconds are rounded up, unlike in TTL.
+        pulse.resp.integer(mut out, if exp == -2i64 { -2 }
+            else if exp == 0i64 { -1 }
+            else if mode == 0u8 { (exp - now + 999) / 1000 }
+            else if mode == 1u8 { exp - now }
+            else if mode == 2u8 { (exp + 999) / 1000 }
+            else { exp })
     }
     .Continue
 }
 
-fn cmd_htime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, mode: u8) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+fn cmd_hpersist(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let _ = ctx.db.look(k, .Hash, now)?
-    if !pulse.cmd.name_is(p.arg(buf, 2), "FIELDS") { return fail_mandatory_fields(mut out) }
-    let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
-        return pulse.cmd.fail_with(mut out, "ERR Number of fields must be a positive integer")
-    }
-    if num_i <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR Number of fields must be a positive integer") }
-    let count = num_i.to_u64()
-    if p.argc() - 4u64 != count {
-        return pulse.cmd.fail_with(mut out, "ERR The `numfields` parameter must match the number of arguments")
-    }
-    let maybe = look_hash(mut ctx, k, now)?
+    let maybe = look_live(mut ctx, k, kind, now)?
+    let .Some(count) = parse_list(p, buf, mut out, kind == .Set) else { return .Continue }
     pulse.resp.array(mut out, count)
-    let j: u64 = 0
-    while j < count {
-        let field = p.arg(buf, 4u64 + j)
-        if maybe is .Some(f) {
-            let old = ctx.db.hashes.at[f.id].map.expiry(field)
-            if old is .None {
-                pulse.resp.integer(mut out, -2)
-            } else {
-                let exp = old ?? 0i64
-                if exp == 0i64 {
-                    pulse.resp.integer(mut out, -1)
-                } else if mode == 0u8 {
-                    // Rounded up, unlike TTL.
-                    pulse.resp.integer(mut out, (exp - now + 999) / 1000)
-                } else if mode == 1u8 {
-                    pulse.resp.integer(mut out, exp - now)
-                } else if mode == 2u8 {
-                    pulse.resp.integer(mut out, (exp + 999) / 1000)
-                } else {
-                    pulse.resp.integer(mut out, exp)
-                }
-            }
+    let .Some(f) = maybe else {
+        for _ in 0..count { pulse.resp.integer(mut out, -2) }
+        return .Continue
+    }
+    let changed = false
+    for j in 4..4u64 + count {
+        let field = p.arg(buf, j)
+        if ctx.db.hashes.at[f.id].map.clear_expiry(field) {
+            changed = true
+            pulse.resp.integer(mut out, 1)
         } else {
-            pulse.resp.integer(mut out, -2)
+            pulse.resp.integer(mut out, if ctx.db.hashes.at[f.id].map.contains(field) { -1 } else { -2 })
         }
-        j += 1
     }
-    .Continue
-}
-
-fn cmd_hpersist(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let k = p.arg(buf, 1)
-    let _ = ctx.db.look(k, .Hash, now)?
-    if !pulse.cmd.name_is(p.arg(buf, 2), "FIELDS") { return fail_mandatory_fields(mut out) }
-    let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
-        return pulse.cmd.fail_with(mut out, "ERR Number of fields must be a positive integer")
-    }
-    if num_i <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR Number of fields must be a positive integer") }
-    let count = num_i.to_u64()
-    if p.argc() - 4u64 != count {
-        return pulse.cmd.fail_with(mut out, "ERR The `numfields` parameter must match the number of arguments")
-    }
-    let maybe = look_hash(mut ctx, k, now)?
-    let changed: u64 = 0
-    pulse.resp.array(mut out, count)
-    let j: u64 = 0
-    while j < count {
-        let field = p.arg(buf, 4u64 + j)
-        if maybe is .Some(f) {
-            let old = ctx.db.hashes.at[f.id].map.expiry(field)
-            if old is .None {
-                pulse.resp.integer(mut out, -2)
-            } else if (old ?? 0i64) == 0i64 {
-                pulse.resp.integer(mut out, -1)
-            } else {
-                let _ = ctx.db.hashes.at[f.id].map.clear_expiry(field)
-                changed += 1
-                pulse.resp.integer(mut out, 1)
-            }
-        } else {
-            pulse.resp.integer(mut out, -2)
-        }
-        j += 1
-    }
-    if changed > 0u64 && maybe is .Some(f) {
+    if changed {
         ctx.db.hash_touch(f.id)
         ctx.changed(k)
-        ctx.event(pulse.ctx.EV_HASH, "hpersist", k)
+        if kind == .Set { ctx.event(pulse.ctx.EV_SET, "spersist", k) } else { ctx.event(pulse.ctx.EV_HASH, "hpersist", k) }
     }
     .Continue
 }
 
 fn cmd_hgetdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let _ = ctx.db.look(k, .Hash, now)?
-    if !pulse.cmd.name_is(p.arg(buf, 2), "FIELDS") { return fail_mandatory_fields(mut out) }
-    let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
-        return pulse.cmd.fail_with(mut out, "ERR Number of fields must be a positive integer")
-    }
-    if num_i <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR Number of fields must be a positive integer") }
-    let count = num_i.to_u64()
-    if p.argc() - 4u64 != count {
-        return pulse.cmd.fail_with(mut out, "ERR The `numfields` parameter must match the number of arguments")
-    }
     let maybe = look_hash(mut ctx, k, now)?
+    let .Some(count) = parse_list(p, buf, mut out, false) else { return .Continue }
     let removed: u64 = 0
     pulse.resp.array(mut out, count)
     let j: u64 = 0
@@ -771,51 +849,10 @@ fn cmd_hgetdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 }
 
 fn cmd_hgetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let key_arg = p.arg(buf, 1)
-    let _ = ctx.db.look(key_arg, .Hash, now)?
-    let argc = p.argc()
-    let exp_kind: u8 = 0
-    let target: i64 = 0
-    let fields_idx: u64 = 0
-    let i: u64 = 2
-    while i < argc {
-        let o = p.arg(buf, i)
-        if pulse.cmd.name_is(o, "FIELDS") {
-            fields_idx = i
-            break
-        }
-        if exp_code(o) != 0u8 {
-            if exp_kind != 0u8 { return pulse.cmd.fail_with(mut out, "ERR Only one of EX, PX, EXAT, PXAT or PERSIST arguments can be specified") }
-            if i + 1u64 >= argc { return fail_mandatory_fields(mut out) }
-            exp_kind = exp_code(o)
-            target = match parse_exp_time(p.arg(buf, i + 1u64), exp_kind_of(exp_kind), now) {
-                .Good(v) => v,
-                .BadInt => return pulse.cmd.reply_not_integer(mut out),
-                .Negative => return pulse.cmd.fail_with(mut out, "ERR invalid expire time, must be >= 0"),
-                .Range => return fail_invalid_expire(mut out, "hgetex"),
-            }
-            i += 2u64
-        } else if pulse.cmd.name_is(o, "PERSIST") {
-            if exp_kind != 0u8 { return pulse.cmd.fail_with(mut out, "ERR Only one of EX, PX, EXAT, PXAT or PERSIST arguments can be specified") }
-            exp_kind = 5
-            i += 1u64
-        } else {
-            return fail_unknown_arg(mut out, o)
-        }
-    }
-    if fields_idx == 0u64 { return fail_mandatory_fields(mut out) }
-    let num_idx = fields_idx + 1u64
-    if num_idx >= argc { return pulse.cmd.reply_arity(mut out, "hgetex") }
-    let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, num_idx)) else {
-        return pulse.cmd.fail_with(mut out, "ERR invalid number of fields")
-    }
-    if num_i <= 0i64 || num_i > 2147483647i64 { return pulse.cmd.fail_with(mut out, "ERR invalid number of fields") }
-    let count = num_i.to_u64()
-    let first = num_idx + 1u64
-    let avail = argc - first
-    if avail < count { return pulse.cmd.fail_with(mut out, "ERR wrong number of arguments") }
-    if avail > count { return fail_unknown_arg(mut out, p.arg(buf, first + count)) }
     let k = p.arg(buf, 1)
+    let _ = ctx.db.look(k, .Hash, now)?
+    let .Some(a) = parse_ex(p, buf, now, mut out, "hgetex") else { return .Continue }
+    let (exp_kind, target, first, count) = (a.exp, a.target, a.first, a.count)
     let maybe = look_hash(mut ctx, k, now)?
     pulse.resp.array(mut out, count)
     if maybe is .None {
@@ -895,54 +932,8 @@ fn cmd_hgetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 }
 
 fn cmd_hsetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let argc = p.argc()
-    let cond: u8 = 0
-    let exp_kind: u8 = 0
-    let target: i64 = 0
-    let fields_idx: u64 = 0
-    let i: u64 = 2
-    while i < argc {
-        let o = p.arg(buf, i)
-        if pulse.cmd.name_is(o, "FIELDS") {
-            fields_idx = i
-            break
-        }
-        if pulse.cmd.name_is(o, "FNX") || pulse.cmd.name_is(o, "FXX") {
-            let c: u8 = if pulse.cmd.name_is(o, "FNX") { 1 } else { 2 }
-            if cond != 0u8 { return pulse.cmd.fail_with(mut out, "ERR Only one of FXX or FNX arguments can be specified") }
-            cond = c
-            i += 1u64
-        } else if exp_code(o) != 0u8 {
-            if exp_kind != 0u8 { return pulse.cmd.fail_with(mut out, "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified") }
-            if i + 1u64 >= argc { return fail_mandatory_fields(mut out) }
-            exp_kind = exp_code(o)
-            target = match parse_exp_time(p.arg(buf, i + 1u64), exp_kind_of(exp_kind), now) {
-                .Good(v) => v,
-                .BadInt => return pulse.cmd.reply_not_integer(mut out),
-                .Negative => return pulse.cmd.fail_with(mut out, "ERR invalid expire time, must be >= 0"),
-                .Range => return fail_invalid_expire(mut out, "hsetex"),
-            }
-            i += 2u64
-        } else if pulse.cmd.name_is(o, "KEEPTTL") {
-            if exp_kind != 0u8 { return pulse.cmd.fail_with(mut out, "ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified") }
-            exp_kind = 5
-            i += 1u64
-        } else {
-            return fail_unknown_arg(mut out, o)
-        }
-    }
-    if fields_idx == 0u64 { return fail_mandatory_fields(mut out) }
-    let num_idx = fields_idx + 1u64
-    if num_idx >= argc { return pulse.cmd.reply_arity(mut out, "hsetex") }
-    let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, num_idx)) else {
-        return pulse.cmd.fail_with(mut out, "ERR invalid number of fields")
-    }
-    if num_i <= 0i64 || num_i > 2147483647i64 { return pulse.cmd.fail_with(mut out, "ERR invalid number of fields") }
-    let count = num_i.to_u64()
-    let first = num_idx + 1u64
-    let avail = argc - first
-    if avail < count * 2u64 { return pulse.cmd.fail_with(mut out, "ERR wrong number of arguments") }
-    if avail > count * 2u64 { return fail_unknown_arg(mut out, p.arg(buf, first + count * 2u64)) }
+    let .Some(a) = parse_ex(p, buf, now, mut out, "hsetex") else { return .Continue }
+    let (cond, exp_kind, target, first, count) = (a.cond, a.exp, a.target, a.first, a.count)
     let k = p.arg(buf, 1)
     let maybe = look_hash(mut ctx, k, now)?
     if cond != 0u8 {

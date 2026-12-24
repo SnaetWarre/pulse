@@ -515,6 +515,13 @@ pub fn Dict.take(mut d: Dict, k: [u8]) -> Option<Vec<u8>> {
     Dict.take_hashed(mut d, k, h)
 }
 
+/// Removes entry `i`; requires `i < len`. The last entry takes its place.
+pub fn Dict.remove_index(mut d: Dict, i: u64) { remove_at(mut d, i) }
+
+/// The hash of entry `i`'s key, for lookups in any dict made with the same key.
+@inline(always)
+pub fn Dict.hash_at(d: Dict, i: u64) -> u64 { d.entries[i].hash }
+
 /// The `(key, value)` of entry `i`; requires `i < len`.
 pub fn Dict.at(d: Dict, i: u64) -> ([u8], [u8]) from { d } {
     let klen = klen_at(d, i)

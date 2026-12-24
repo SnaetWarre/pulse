@@ -894,12 +894,12 @@ test "sticky encoding fields track writes without scans" {
         let _ = db.hset(b"hcnt", fb.view_of(), b"v", 1000)?
     }
     assert db.hashes.at[fh.id].big == true
-    // Set encoding reads the sticky enc byte; ZSet reads the sticky big flag.
+    // Set encoding reads the sticky flags; ZSet reads the sticky big flag.
     let fs = db.make(b"s", .Set, 1000)?
     assert db.encoding(b"s", 1000) == .Some("intset")
-    db.sets.at[fs.id].enc = 1u8
+    db.hashes.at[fs.id].ints = false
     assert db.encoding(b"s", 1000) == .Some("listpack")
-    db.sets.at[fs.id].enc = 2u8
+    db.hashes.at[fs.id].big = true
     assert db.encoding(b"s", 1000) == .Some("hashtable")
     let fz = db.make(b"z", .ZSet, 1000)?
     assert db.encoding(b"z", 1000) == .Some("listpack")
@@ -911,16 +911,16 @@ test "copy duplicates set, sorted set and stream values" {
     let db = fresh()
     // Set
     let fs = db.make(b"s", .Set, 1000)?
-    let _ = db.sets.at[fs.id].map.set(b"a", b"")
-    db.sets.at[fs.id].enc = 1u8
+    let _ = db.hashes.at[fs.id].map.set(b"a", b"")
+    db.hashes.at[fs.id].ints = false
     assert db.copy_key(b"s", b"s2", 0, false, 1000) == .Copied
     let fs2 = db.look(b"s2", .Set, 1000)? ?? return
     assert fs2.id != fs.id
-    assert db.sets.at[fs2.id].map.contains(b"a")
-    assert db.sets.at[fs2.id].enc == 1u8
-    let _ = db.sets.at[fs.id].map.remove(b"a")
-    assert !db.sets.at[fs.id].map.contains(b"a")
-    assert db.sets.at[fs2.id].map.contains(b"a")
+    assert db.hashes.at[fs2.id].map.contains(b"a")
+    assert !db.hashes.at[fs2.id].ints
+    let _ = db.hashes.at[fs.id].map.remove(b"a")
+    assert !db.hashes.at[fs.id].map.contains(b"a")
+    assert db.hashes.at[fs2.id].map.contains(b"a")
     // Sorted set
     let fz = db.make(b"z", .ZSet, 1000)?
     let _ = db.zsets.at[fz.id].scores.set(b"m", b"\x00\x00\x00\x00\x00\x00\xf0\x3f")

@@ -1,6 +1,454 @@
-/// Set commands. None exists yet.
+/// Set commands. A set is a hash whose values are empty (`pulse.db.Hash`), so what works the same
+/// for both is in `pulse.cmd_hash`.
 namespace pulse.cmd_set
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
-    .None
+    .Some(match id {
+        pulse.table.C_SADD => cmd_sadd(mut ctx, p, buf, now, mut out)?,
+        pulse.table.C_SADDEX => cmd_saddex(mut ctx, p, buf, now, mut out)?,
+        pulse.table.C_SREM => pulse.cmd_hash.cmd_hdel(mut ctx, mut ses, p, buf, now, mut out, .Set)?,
+        pulse.table.C_SISMEMBER => pulse.cmd_hash.cmd_hexists(mut ctx, mut ses, p, buf, now, mut out, .Set)?,
+        pulse.table.C_SMISMEMBER => cmd_smismember(mut ctx, p, buf, now, mut out)?,
+        pulse.table.C_SCARD => pulse.cmd_hash.cmd_hlen(mut ctx, mut ses, p, buf, now, mut out, .Set)?,
+        pulse.table.C_SMEMBERS => cmd_smembers(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_SPOP => cmd_spop(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_SRANDMEMBER => pulse.cmd_hash.cmd_hrandfield(mut ctx, mut ses, p, buf, now, mut out, .Set)?,
+        pulse.table.C_SMOVE => cmd_smove(mut ctx, p, buf, now, mut out)?,
+        pulse.table.C_SSCAN => pulse.cmd_hash.cmd_hscan(mut ctx, mut ses, p, buf, now, mut out, .Set)?,
+        pulse.table.C_SINTER => combine(mut ctx, ses, p, buf, now, mut out, .Inter)?,
+        pulse.table.C_SUNION => combine(mut ctx, ses, p, buf, now, mut out, .Union)?,
+        pulse.table.C_SDIFF => combine(mut ctx, ses, p, buf, now, mut out, .Diff)?,
+        pulse.table.C_SINTERSTORE => store(mut ctx, p, buf, now, mut out, .Inter, "sinterstore")?,
+        pulse.table.C_SUNIONSTORE => store(mut ctx, p, buf, now, mut out, .Union, "sunionstore")?,
+        pulse.table.C_SDIFFSTORE => store(mut ctx, p, buf, now, mut out, .Diff, "sdiffstore")?,
+        pulse.table.C_SINTERCARD => card(mut ctx, p, buf, now, mut out, .Inter)?,
+        pulse.table.C_SUNIONCARD => card(mut ctx, p, buf, now, mut out, .Union)?,
+        pulse.table.C_SDIFFCARD => card(mut ctx, p, buf, now, mut out, .Diff)?,
+        pulse.table.C_SEXPIRE => pulse.cmd_hash.cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .SecRel, "sexpire", .Set)?,
+        pulse.table.C_SPEXPIRE => pulse.cmd_hash.cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .MsRel, "spexpire", .Set)?,
+        pulse.table.C_SEXPIREAT => pulse.cmd_hash.cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .SecAt, "sexpireat", .Set)?,
+        pulse.table.C_SPEXPIREAT => pulse.cmd_hash.cmd_hexpire(mut ctx, mut ses, p, buf, now, mut out, .MsAt, "spexpireat", .Set)?,
+        pulse.table.C_STTL => pulse.cmd_hash.cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 0, .Set)?,
+        pulse.table.C_SPTTL => pulse.cmd_hash.cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 1, .Set)?,
+        pulse.table.C_SEXPIRETIME => pulse.cmd_hash.cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 2, .Set)?,
+        pulse.table.C_SPEXPIRETIME => pulse.cmd_hash.cmd_htime(mut ctx, mut ses, p, buf, now, mut out, 3, .Set)?,
+        pulse.table.C_SPERSIST => pulse.cmd_hash.cmd_hpersist(mut ctx, mut ses, p, buf, now, mut out, .Set)?,
+        _ => return .None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Members.
+
+/// Whether every member of set `id` is an integer.
+priv fn all_ints(ctx: pulse.ctx.Ctx, id: u32) -> bool {
+    for i in 0..ctx.db.hashes.at[id].map.len() {
+        if pulse.cmd.parse_int(ctx.db.hashes.at[id].map.at(i).0) is .None { return false }
+    }
+    true
+}
+
+/// Whether set `id` is too large for the compact encodings.
+priv fn outgrown(ctx: pulse.ctx.Ctx, id: u32) -> bool {
+    let n = ctx.db.hashes.at[id].map.len()
+    if n > ctx.set_max_entries { return true }
+    for i in 0..n {
+        if ctx.db.hashes.at[id].map.at(i).0.len() > ctx.set_max_value { return true }
+    }
+    false
+}
+
+/// Adds a member to set `id`, and returns whether it is new.
+@inline(always)
+priv fn add(mut ctx: pulse.ctx.Ctx, id: u32, member: [u8]) -> bool {
+    if !ctx.db.hashes.at[id].map.set(member, b"") { return false }
+    if ctx.db.hashes.at[id].big { return true }
+    if !ctx.db.hashes.at[id].ints {
+        ctx.db.hashes.at[id].big = member.len() > ctx.set_max_value || ctx.db.hashes.at[id].map.len() > ctx.set_max_entries
+    } else if pulse.cmd.parse_int(member) is .None {
+        ctx.db.hashes.at[id].ints = false
+        ctx.db.hashes.at[id].big = outgrown(ctx, id)
+    } else if ctx.db.hashes.at[id].map.len() > ctx.set_max_ints {
+        ctx.db.hashes.at[id].ints = false
+        ctx.db.hashes.at[id].big = true
+    }
+    true
+}
+
+/// The set at `k`, made when it is missing, in which case `n` members are about to be added.
+@inline(always)
+priv fn open(mut ctx: pulse.ctx.Ctx, k: [u8], n: u64, now: i64) -> u32 fails { pulse.db.WrongType } {
+    if pulse.cmd_hash.look_live(mut ctx, k, .Set, now)? is .Some(f) { return f.id }
+    let id = ctx.db.make(k, .Set, now)?.id
+    if n > ctx.set_max_ints {
+        ctx.db.hashes.at[id].ints = false
+        ctx.db.hashes.at[id].big = n > ctx.set_max_entries
+    }
+    id
+}
+
+fn cmd_sadd(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 1)
+    let id = open(mut ctx, k, p.argc() - 2u64, now)?
+    let added: i64 = 0
+    for i in 2..p.argc() {
+        if add(mut ctx, id, p.arg(buf, i)) { added += 1 }
+    }
+    if added > 0i64 {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_SET, "sadd", k)
+    }
+    pulse.resp.integer(mut out, added)
+    .Continue
+}
+
+/// SADDEX replies 1 when it changed anything: a member, or when one expires.
+fn cmd_saddex(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(a) = pulse.cmd_hash.parse_ex(p, buf, now, mut out, "saddex") else { return .Continue }
+    let k = p.arg(buf, 1)
+    let members = a.first..a.first + a.count
+    let timed = a.exp != 0u8 && a.exp != 5u8
+    let past = timed && now != 0i64 && a.target <= now
+    let found = pulse.cmd_hash.look_live(mut ctx, k, .Set, now)?
+    let blocked = false
+    if a.cond != 0u8 {
+        for i in members {
+            let there = if found is .Some(f) { ctx.db.hashes.at[f.id].map.contains(p.arg(buf, i)) } else { false }
+            if there == (a.cond == 1u8) { blocked = true; break }
+        }
+    }
+    if blocked || past && found is .None {
+        pulse.resp.integer(mut out, 0)
+        return .Continue
+    }
+    let id = open(mut ctx, k, a.count, now)?
+    let changed = false
+    for i in members {
+        let m = p.arg(buf, i)
+        if past {
+            if ctx.db.hashes.at[id].map.remove(m) { changed = true }
+            continue
+        }
+        if add(mut ctx, id, m) { changed = true }
+        if timed {
+            if ctx.db.hashes.at[id].map.expiry(m) == .Some(a.target) { continue }
+            ctx.db.hash_set_field_expiry(id, m, a.target)
+            changed = true
+        } else if a.exp == 0u8 && ctx.db.hashes.at[id].map.clear_expiry(m) {
+            changed = true
+        }
+    }
+    ctx.db.hash_touch(id)
+    pulse.resp.integer(mut out, if changed { 1 } else { 0 })
+    if !changed { return .Continue }
+    ctx.changed(k)
+    if past {
+        let emptied = drop_empty(mut ctx, k, id, now)
+        ctx.prop_start()
+        ctx.prop_array(2u64 + a.count)
+        ctx.prop_bulk("SREM")
+        ctx.prop_bulk(k)
+        for i in members { ctx.prop_bulk(p.arg(buf, i)) }
+        ctx.event(pulse.ctx.EV_SET, "srem", k)
+        if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
+        return .Continue
+    }
+    ctx.event(pulse.ctx.EV_SET, "sadd", k)
+    if timed {
+        pulse.cmd_hash.mark_timed(mut ctx, id)
+        ctx.prop_start()
+        ctx.prop_array(6u64 + a.count)
+        ctx.prop_bulk("SADDEX")
+        ctx.prop_bulk(k)
+        ctx.prop_bulk("PXAT")
+        ctx.prop_i64(a.target)
+        ctx.prop_bulk("MEMBERS")
+        ctx.prop_i64(a.count.to_i64())
+        for i in members { ctx.prop_bulk(p.arg(buf, i)) }
+        ctx.event(pulse.ctx.EV_SET, "sexpire", k)
+    }
+    .Continue
+}
+
+/// Removes key `k` when its set `id` is empty.
+priv fn drop_empty(mut ctx: pulse.ctx.Ctx, k: [u8], id: u32, now: i64) -> bool {
+    ctx.db.hashes.at[id].map.len() == 0u64 && ctx.db.remove(k, now)
+}
+
+fn cmd_smismember(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let found = pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)?
+    pulse.resp.array(mut out, p.argc() - 2u64)
+    for i in 2..p.argc() {
+        let there = if found is .Some(f) { ctx.db.hashes.at[f.id].map.contains(p.arg(buf, i)) } else { false }
+        pulse.resp.integer(mut out, if there { 1 } else { 0 })
+    }
+    .Continue
+}
+
+/// Writes every member of set `id`. An intset is sorted.
+priv fn reply_all(ctx: pulse.ctx.Ctx, id: u32, mut out: std.bytes.Bytes) {
+    let d = ctx.db.hashes.at[id].map
+    if !ctx.db.hashes.at[id].ints {
+        for i in 0..d.len() { pulse.resp.bulk(mut out, d.at(i).0) }
+        return
+    }
+    let order: Vec<(i64, u64)> = Vec.with_capacity(d.len())
+    for i in 0..d.len() { order.push((pulse.cmd.parse_int(d.at(i).0) ?? 0i64, i)) }
+    order.sort_unstable()
+    for (_, i) in order { pulse.resp.bulk(mut out, d.at(i).0) }
+}
+
+fn cmd_smembers(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(f) = pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? else {
+        pulse.resp.set(mut out, ses.resp, 0)
+        return .Continue
+    }
+    pulse.resp.set(mut out, ses.resp, ctx.db.hashes.at[f.id].map.len())
+    reply_all(ctx, f.id, mut out)
+    .Continue
+}
+
+fn cmd_spop(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    if p.argc() > 3u64 { return pulse.cmd.reply_syntax(mut out) }
+    let many = p.argc() == 3u64
+    let want: i64 = if many { pulse.cmd.parse_int(p.arg(buf, 2)) ?? -1 } else { 1 }
+    if want < 0i64 { return pulse.cmd.reply_pop_range(mut out) }
+    let k = p.arg(buf, 1)
+    let found = pulse.cmd_hash.look_live(mut ctx, k, .Set, now)?
+    let n: u64 = if found is .Some(f) { ctx.db.hashes.at[f.id].map.len() } else { 0 }
+    let take = pulse.cmd.least(want.to_u64(), n)
+    if many { pulse.resp.set(mut out, ses.resp, take) } else if n == 0u64 { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+    if take == 0u64 { return .Continue }
+    let .Some(f) = found else { return .Continue }
+    let id = f.id
+    ctx.changed(k)
+    // The log names the members, since replay would pick others.
+    if take == n {
+        reply_all(ctx, id, mut out)
+        ctx.db.drop_found(f)
+        ctx.prop_start()
+        ctx.prop_array(2)
+        ctx.prop_bulk("DEL")
+        ctx.prop_bulk(k)
+    } else {
+        let log = ctx.db.journaling && !ctx.replay
+        let gone: Vec<Vec<u8>> = []
+        for left in 0..take {
+            let i = ctx.rand() % (n - left)
+            let m = ctx.db.hashes.at[id].map.at(i).0
+            pulse.resp.bulk(mut out, m)
+            if log { gone.push(m.to_vec()) }
+            ctx.db.hashes.at[id].map.remove_index(i)
+        }
+        ctx.db.hash_touch(id)
+        ctx.db.journal_hash_del(k, gone, true)
+        ctx.prop_default = false
+    }
+    ctx.event(pulse.ctx.EV_SET, "spop", k)
+    if take == n { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
+    .Continue
+}
+
+/// SMOVE takes the member's expiry along.
+fn cmd_smove(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let src = p.arg(buf, 1)
+    let dst = p.arg(buf, 2)
+    let m = p.arg(buf, 3)
+    let .Some(s) = pulse.cmd_hash.look_live(mut ctx, src, .Set, now)? else {
+        pulse.resp.integer(mut out, 0)
+        return .Continue
+    }
+    // This may move `s.entry`, but not what `s.id` stands for.
+    let _ = pulse.cmd_hash.look_live(mut ctx, dst, .Set, now)?
+    let expiry = ctx.db.hashes.at[s.id].map.expiry(m)
+    pulse.resp.integer(mut out, if expiry is .Some(_) { 1 } else { 0 })
+    let .Some(at) = expiry else { return .Continue }
+    if src.eq(dst) { return .Continue }
+    let _ = ctx.db.hashes.at[s.id].map.remove(m)
+    ctx.db.hash_touch(s.id)
+    let emptied = drop_empty(mut ctx, src, s.id, now)
+    ctx.changed(src)
+    ctx.event(pulse.ctx.EV_SET, "srem", src)
+    if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", src) }
+    let id = open(mut ctx, dst, 1, now)?
+    let added = add(mut ctx, id, m)
+    if added { ctx.event(pulse.ctx.EV_SET, "sadd", dst) }
+    if at != 0i64 {
+        ctx.db.hash_set_field_expiry(id, m, at)
+        pulse.cmd_hash.mark_timed(mut ctx, id)
+        ctx.event(pulse.ctx.EV_SET, "sexpire", dst)
+    } else if ctx.db.hashes.at[id].map.clear_expiry(m) {
+        ctx.db.hash_touch(id)
+        ctx.event(pulse.ctx.EV_SET, "spersist", dst)
+    } else if !added {
+        return .Continue
+    }
+    ctx.changed(dst)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Intersections, unions and differences.
+
+@derive(Copy, Eq)
+enum Op { Inter, Union, Diff }
+
+/// Stands for a key that doesn't exist.
+priv const MISSING: u32 = 0xffff_ffff
+/// Above this many sets, a union looks members up in what it has so far rather than in every set.
+priv const FEW: u64 = 8
+
+/// Member `at` of set `id`.
+@derive(Copy)
+priv struct Pick {
+    id: u32
+    at: u32
+}
+
+/// The sets at the keys from argument `from` to `to`.
+priv fn sources(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], from: u64, to: u64, now: i64) -> Vec<u32> fails { pulse.db.WrongType } {
+    let ids: Vec<u32> = Vec.with_capacity(to - from)
+    for i in from..to {
+        ids.push(if pulse.cmd_hash.look_live(mut ctx, p.arg(buf, i), .Set, now)? is .Some(f) { f.id } else { MISSING })
+    }
+    ids
+}
+
+priv fn size(ctx: pulse.ctx.Ctx, id: u32) -> u64 { if id == MISSING { 0 } else { ctx.db.hashes.at[id].map.len() } }
+
+/// The members of the result, at most `limit` of them.
+priv fn find(ctx: pulse.ctx.Ctx, ids: Vec<u32>, op: Op, limit: u64) -> Vec<Pick> {
+    let picks: Vec<Pick> = []
+    // Each member of the sets in `walk` is looked up in the sets in `probe`.
+    let walk: Vec<u32> = []
+    let probe: Vec<u32> = []
+    let total: u64 = 0
+    for id in ids {
+        if op == .Inter && size(ctx, id) == 0u64 { return picks }
+        if op == .Diff && walk.len() == 0u64 { walk.push(id); continue }
+        total += size(ctx, id)
+        if size(ctx, id) > 0u64 { probe.push(id) }
+    }
+    if op == .Inter {
+        // Walk the smallest set, and ask the next smallest first.
+        let by_size: Vec<(u64, u32)> = []
+        for id in probe { by_size.push((size(ctx, id), id)) }
+        by_size.sort_unstable()
+        probe.clear()
+        for (_, id) in by_size { if walk.len() == 0u64 { walk.push(id) } else { probe.push(id) } }
+    } else if op == .Union {
+        walk = std.mem.replace(mut probe, [])
+    }
+    if walk.len() == 0u64 || size(ctx, walk[0]) == 0u64 { return picks }
+    // One dict of all that is in the way, when that takes fewer steps than asking set by set.
+    let seen = pulse.dict.Dict.new(ctx.db.key)
+    let gather = op == .Union && walk.len() > FEW
+    if op == .Diff && probe.len() > 1u64 && total < std.u64.saturating_mul(size(ctx, walk[0]), probe.len() - 1u64) {
+        seen.reserve(total)
+        for id in probe {
+            let d = ctx.db.hashes.at[id].map
+            for i in 0..d.len() { let _ = seen.set_hashed(d.at(i).0, b"", d.hash_at(i)) }
+        }
+    }
+    for w in 0..walk.len() {
+        let id = walk[w]
+        let d = ctx.db.hashes.at[id].map
+        for i in 0..d.len() {
+            let m = d.at(i).0
+            let h = d.hash_at(i)
+            let keep = true
+            if gather {
+                keep = seen.set_hashed(m, b"", h)
+            } else if seen.len() > 0u64 {
+                keep = !seen.contains_hashed(m, h)
+            } else if op == .Union {
+                for x in 0..w { if ctx.db.hashes.at[walk[x]].map.contains_hashed(m, h) { keep = false; break } }
+            } else {
+                for x in 0..probe.len() { if ctx.db.hashes.at[probe[x]].map.contains_hashed(m, h) != (op == .Inter) { keep = false; break } }
+            }
+            if !keep { continue }
+            picks.push(Pick { id, at: i.to_u32() })
+            if picks.len() == limit { return picks }
+        }
+    }
+    picks
+}
+
+fn combine(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, op: Op) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let ids = sources(mut ctx, p, buf, 1, p.argc(), now)?
+    let picks = find(ctx, ids, op, std.u64.MAX)
+    pulse.resp.set(mut out, ses.resp, picks.len())
+    for x in picks { pulse.resp.bulk(mut out, ctx.db.hashes.at[x.id].map.at(x.at.to_u64()).0) }
+    .Continue
+}
+
+/// When a member of the result expires: as in the first set for a difference, and at the earliest
+/// time that any set has for it in an intersection, or the latest in a union.
+priv fn expiry_of(ctx: pulse.ctx.Ctx, ids: Vec<u32>, op: Op, m: [u8], h: u64) -> i64 {
+    let best: i64 = 0
+    for id in ids {
+        if id == MISSING { continue }
+        let at = ctx.db.hashes.at[id].map.expiry_hashed(m, h) ?? continue
+        if op == .Diff { return at }
+        if at != 0i64 && (best == 0i64 || (at < best) == (op == .Inter)) { best = at }
+    }
+    best
+}
+
+fn store(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, op: Op, event: str) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let dst = p.arg(buf, 1)
+    let ids = sources(mut ctx, p, buf, 2, p.argc(), now)?
+    let picks = find(ctx, ids, op, std.u64.MAX)
+    pulse.resp.integer(mut out, picks.len().to_i64())
+    if picks.len() == 0u64 {
+        if ctx.db.remove(dst, now) {
+            ctx.changed(dst)
+            ctx.event(pulse.ctx.EV_GENERIC, "del", dst)
+        }
+        return .Continue
+    }
+    let timed = false
+    for id in ids { if id != MISSING && ctx.db.hashes.at[id].map.has_expiries() { timed = true } }
+    // The destination may be one of the sources, so it stays until the result is complete.
+    let result = pulse.dict.Dict.new(ctx.db.key)
+    result.reserve(picks.len())
+    for x in picks {
+        let d = ctx.db.hashes.at[x.id].map
+        let m = d.at(x.at.to_u64()).0
+        let h = d.hash_at(x.at.to_u64())
+        let _ = result.set_hashed(m, b"", h)
+        if timed { let _ = result.set_expiry_hashed(m, expiry_of(ctx, ids, op, m, h), h) }
+    }
+    let id = ctx.db.replace(dst, .Set).id
+    ctx.db.hash_fill(id, move result)
+    if picks.len() > ctx.set_max_ints || !all_ints(ctx, id) {
+        ctx.db.hashes.at[id].ints = false
+        // Too many integers for an intset make a hash table, but an intersection knows its size.
+        ctx.db.hashes.at[id].big = outgrown(ctx, id) || op != .Inter && all_ints(ctx, id)
+    }
+    if ctx.db.hash_has_expiries(id) { pulse.cmd_hash.mark_timed(mut ctx, id) }
+    ctx.changed(dst)
+    ctx.event(pulse.ctx.EV_SET, event, dst)
+    .Continue
+}
+
+/// SINTERCARD, SUNIONCARD and SDIFFCARD. SUNIONCARD's APPROX allows an estimate, but this counts.
+fn card(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, op: Op) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let n = pulse.cmd.parse_int(p.arg(buf, 1)) ?? 0i64
+    if n <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR numkeys should be greater than 0") }
+    if n.to_u64() > p.argc() - 2u64 { return pulse.cmd.fail_with(mut out, "ERR Number of keys can't be greater than number of args") }
+    let limit: i64 = 0
+    let i = 2u64 + n.to_u64()
+    while i < p.argc() {
+        let o = p.arg(buf, i)
+        if op == .Union && pulse.cmd.name_is(o, "APPROX") { i += 1u64; continue }
+        if !pulse.cmd.name_is(o, "LIMIT") || i + 1u64 >= p.argc() { return pulse.cmd.reply_syntax(mut out) }
+        limit = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) ?? -1
+        if limit < 0i64 { return pulse.cmd.fail_with(mut out, "ERR LIMIT can't be negative") }
+        i += 2u64
+    }
+    let ids = sources(mut ctx, p, buf, 2, 2u64 + n.to_u64(), now)?
+    let picks = find(ctx, ids, op, if limit == 0i64 { std.u64.MAX } else { limit.to_u64() })
+    pulse.resp.integer(mut out, picks.len().to_i64())
+    .Continue
 }

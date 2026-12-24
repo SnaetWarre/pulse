@@ -185,6 +185,9 @@ pub struct Ctx {
     pub hash_lp_entries: u64 = 512
     pub hash_lp_value: u64 = 64
     pub list_lp_size: i64 = -2
+    pub set_max_ints: u64 = 512
+    pub set_max_entries: u64 = 128
+    pub set_max_value: u64 = 64
     pub zset_max_entries: u64 = 128
     pub zset_max_value: u64 = 64
     /// State of `rand`.
@@ -322,6 +325,9 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "proto-max-bulk-len") { ctx.max_bulk_len = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-entries") { ctx.hash_lp_entries = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-value") { ctx.hash_lp_value = ctx.config_u64(name) }
+    if eq_ci(name, "set-max-intset-entries") { ctx.set_max_ints = ctx.config_u64(name) }
+    if eq_ci(name, "set-max-listpack-entries") { ctx.set_max_entries = ctx.config_u64(name) }
+    if eq_ci(name, "set-max-listpack-value") { ctx.set_max_value = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
@@ -505,9 +511,9 @@ pub fn Ctx.drain_expired(mut ctx: Ctx) {
         let e = gone[i]
         let k = e.key.view_of()
         ctx.dirty += 1
-        if e.fields {
+        if e.what != .Key {
             ctx.wake(e.db, k)
-            ctx.event_in(e.db, EV_HASH, "hexpired", k)
+            if e.what == .Field { ctx.event_in(e.db, EV_HASH, "hexpired", k) } else { ctx.event_in(e.db, EV_SET, "sexpired", k) }
             if e.emptied { ctx.event_in(e.db, EV_GENERIC, "del", k) }
         } else {
             ctx.wake_blocked(e.db, k)

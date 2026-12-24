@@ -77,9 +77,10 @@ fn strlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
 
 ### Values
 
-A key's value lives in the pool of its type: `ctx.db.lists`, `hashes`, `sets`, `zsets`, `streams`. A new type adds a pool and an arm in `release` and `new_value` in `db.blood`.
+A key's value lives in the pool of its type: `ctx.db.lists`, `hashes`, `zsets`, `streams`. A set is a hash with empty values, so it is in `hashes` and shares the code for expiry per field. A new type adds a pool and an arm in `release` and `new_value` in `db.blood`.
 
-- `ctx.db.look(k, .Set, now)?` finds a value and returns `Option<Found>`. Its `id` is the position in the pool: `ctx.db.sets.at[f.id].map`.
+- `ctx.db.look(k, .Set, now)?` finds a value and returns `Option<Found>`. Its `id` is the position in the pool: `ctx.db.hashes.at[f.id].map`.
+- `pulse.cmd_hash.look_live(mut ctx, k, .Set, now)?` does the same for a hash or a set, and first removes the fields that expired. Commands use this one.
 - `ctx.db.make(k, .Set, now)?` also creates an empty value when there is no such key.
 - `ctx.db.replace(k, .Set)` drops what was there, for `STORE` commands.
 - `ctx.db.drop_found(f)` removes a key whose value became empty. An empty list, hash, set or sorted set never stays.
@@ -120,14 +121,17 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, sorted set, stream and key commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream and key commands.
 
-- `DUMP`, `RESTORE`, `RESTORE-ASKING` and `MIGRATE` are missing. So is the set type, and with it the options of `SORT` and `ZUNIONSTORE` that read a set.
-- `SCAN`, `HSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
+- `DUMP`, `RESTORE`, `RESTORE-ASKING` and `MIGRATE` are missing.
+- `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
+- Set commands may return members in another order, which Redis leaves open. `SMEMBERS` on a small set of integers sorts them, as Redis does.
+- `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.
+- `OBJECT ENCODING` can differ after `SDIFFSTORE` with many keys.
 - `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed.
 - `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
-- The largest negative count of `HRANDFIELD` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
+- The largest negative count of `HRANDFIELD` and `SRANDMEMBER` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
 - `CONFIG SET` accepts only UTF-8 text, also for `requirepass`.
 - `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.
 - A floating-point argument of more than about 5,000 characters is refused.

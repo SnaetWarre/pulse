@@ -46,6 +46,6 @@ jobs:
           redis-cli -p 7999 -3 --json command docs > redis8/command-docs.json
           redis-cli -p 7999 shutdown nosave
           export REDIS8="$PWD/redis8"
-          for family in strings bitmaps lists hashes zsets streams; do
+          for family in strings bitmaps lists hashes sets zsets streams; do
             python3 tests/compat/run.py --pulse ./pulse --family $family --score
           done

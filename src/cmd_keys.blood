@@ -401,10 +401,11 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     }
 
     let (kind, id) = ctx.db.look_any(p.arg(buf, 1), now) ?? (pulse.db.Kind.List, NO_VALUE)
+    if kind == .Set && pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? is .None { id = NO_VALUE }
     let n: u64 = if id == NO_VALUE { 0 } else {
         match kind {
             .List => ctx.db.lists.at[id].items.len(),
-            .Set => ctx.db.sets.at[id].map.len(),
+            .Set => ctx.db.hashes.at[id].map.len(),
             .ZSet => ctx.db.zsets.at[id].order.len(),
             _ => fail pulse.db.WrongType {},
         }
@@ -427,7 +428,7 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         let e = if nosort && desc { n - 1 - j } else { j }
         let at = text.len()
         match kind {
-            .Set => text.push_bytes(ctx.db.sets.at[id].map.at(e).0),
+            .Set => text.push_bytes(ctx.db.hashes.at[id].map.at(e).0),
             .ZSet => if ctx.db.zsets.at[id].order.at(e) is .Some(pair) { text.push_bytes(pair.1) },
             _ => if ctx.db.lists.at[id].items.get(e) is .Some(item) { text.push_bytes(item.view_of()) },
         }
