@@ -13,32 +13,63 @@ pub struct Fieldset {
     pub order: Vec<u64> = []
 }
 
-/// A key watched by a session.
+/// A key that a client watches.
 pub struct WatchKey {
-    pub sid: u64
-    pub db: u64
-    pub expire_ms: i64
-    pub dirty: bool = false
-    pub key: Vec<u8> = []
+    db: u64
+    /// When it expires, 0 for never. That changes it without anyone doing so.
+    expire_ms: i64
+    key: Vec<u8> = []
 }
 
-/// A blocked session waiting for one of `keys` in database `db`.
-pub struct BlockedEntry {
-    pub sid: u64
-    pub fd: i32
-    pub db: u64
+/// What a blocked client waits for.
+pub struct Wait {
+    /// Counts up with every wait: who has a lower one is served first. 0 when it doesn't wait.
+    turn: u64 = 0
+    db: u64 = 0
     /// When it gives up, 0 for never.
-    pub deadline_ms: i64
+    deadline_ms: i64 = 0
     /// When to try again without a change to its keys, 0 for never.
-    pub retry_ms: i64 = 0
+    retry_ms: i64 = 0
     /// The type of value it waits for. None: any change to its keys may end the wait.
-    pub kind: Option<pulse.db.Kind>
-    pub ready: bool = false
+    kind: Option<pulse.db.Kind> = .None
+    /// It is in `Ctx.due` or `Ctx.held_back`.
+    ready: bool = false
     /// It takes over entries that others leave pending (XREADGROUP with CLAIM).
-    pub claims: bool = false
+    claims: bool = false
     /// Its command writes, so CLIENT PAUSE WRITE holds it back.
-    pub writes: bool = false
-    pub keys: Vec<Vec<u8>> = []
+    writes: bool = false
+    keys: Vec<Vec<u8>> = []
+}
+
+/// A client in a list. The list is in order of `sid`, and the client may be gone from `slot`.
+@derive(Copy)
+pub struct Who {
+    /// Its id. In a list of clients that wait it is the turn of the wait instead.
+    pub sid: u64
+    pub slot: u64
+}
+
+/// Where `sid` is in a list, or belongs.
+pub fn place(who: Vec<Who>, sid: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = who.len()
+    // The newest have the highest numbers.
+    if hi > 0 && who[hi - 1].sid < sid { return hi }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if who[mid].sid < sid { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Who cares about a key.
+priv struct Interest {
+    watchers: Vec<Who> = []
+    waiters: Vec<Who> = []
+    /// How many of `waiters` wait for any change, and not for a type of value.
+    any: u64 = 0
+    /// The key is in `Ctx.signalled`.
+    signalled: bool = false
 }
 
 /// What the server knows of a connection besides its `Session`: what other clients may see or change.
@@ -60,6 +91,10 @@ pub struct Client {
     pub blocked: bool = false
     /// Its command waits for the end of a pause.
     pub postponed: bool = false
+    pub wait: Wait = Wait {}
+    /// The keys it watches, and whether one changed. It watches none from then on.
+    pub watched: Vec<WatchKey> = []
+    pub spoiled: bool = false
     // The rest is what the session was like when it last ran something. See `note`.
     pub db: u64 = 0
     pub resp: u8 = 2
@@ -67,7 +102,6 @@ pub struct Client {
     pub no_touch: bool = false
     /// Commands in its MULTI, -1 outside one.
     pub queued: i64 = -1
-    pub watching: u64 = 0
     /// The command it ran last, `NO_COMMAND` when there was none or it doesn't exist.
     pub last_cmd: u64 = NO_COMMAND
     pub traffic: Traffic = Traffic {}
@@ -149,31 +183,6 @@ pub enum Errand {
     Unblock
 }
 
-/// Counts names by hash, so one lookup tells that nobody asked about a name.
-pub struct Names {
-    counts: Vec<u32> = []
-}
-
-priv const NAME_SLOTS: u64 = 16384
-
-/// Reads the end of a long name only: names that go together tend to start the same.
-priv fn name_slot(name: [u8]) -> u64 {
-    let h = name.len().wrapping_mul(0x9e37_79b9_7f4a_7c15)
-    for i in name.len().saturating_sub(32)..name.len() { h = (h ^ name[i].to_u64()).wrapping_mul(0x100_0000_01b3) }
-    (h ^ (h >> 32)) & (NAME_SLOTS - 1)
-}
-
-fn Names.add(mut n: Names, name: [u8]) {
-    if n.counts.len() == 0 { for _ in 0..NAME_SLOTS { n.counts.push(0) } }
-    n.counts[name_slot(name)] += 1
-}
-
-/// Takes back one `add` of the same name.
-fn Names.drop(mut n: Names, name: [u8]) { n.counts[name_slot(name)] -= 1 }
-
-/// False when `name` was not added. True may be wrong.
-fn Names.may_have(n: Names, name: [u8]) -> bool { n.counts.len() > 0 && n.counts[name_slot(name)] > 0 }
-
 /// One connection's state. Owned by the connection, passed to command handlers.
 pub struct Session {
     pub id: u64 = 0
@@ -209,8 +218,6 @@ pub struct Session {
     pub in_exec: bool = false
     /// How many commands EXEC is running.
     pub exec_len: u64 = 0
-    /// How many keys it watches (in the context's watch list).
-    pub watching: u64 = 0
     pub block_args: Vec<Vec<u8>> = []
     /// HIMPORT fieldsets prepared on this connection.
     pub fieldsets: Vec<Fieldset> = []
@@ -263,13 +270,24 @@ pub struct Ctx {
     rng: u64 = 0
     pub db: pulse.db.Db
     pub config: Vec<ConfigEntry> = []
-    pub watches: Vec<WatchKey> = []
-    pub blocked: Vec<BlockedEntry> = []
     /// Everyone connected, with free places in between. Place 0 is nobody.
     pub clients: Vec<Client> = []
     free_clients: Vec<u64> = []
-    /// The keys in `watches` and `blocked`.
-    wanted: Names = Names {}
+    /// The keys that clients watch or wait for, by database.
+    interests: Vec<std.SecureMap<Vec<u8>, Interest>> = []
+    /// The turn of the last client that began to wait.
+    turns: u64 = 0
+    /// When a client that waits needs attention, by its slot.
+    timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    /// Keys that changed and that someone waits for, in the order they did.
+    signalled: std.VecDeque<(u64, Vec<u8>)> = std.VecDeque.new()
+    /// The one of those whose waiters are served now, and the turn of the last one that was.
+    serving: Option<(u64, Vec<u8>)> = .None
+    served_to: u64 = 0
+    /// Clients that try again whatever happened to their keys.
+    due: std.VecDeque<Who> = std.VecDeque.new()
+    /// Clients that a pause keeps from what they wait for.
+    held_back: Vec<Who> = []
     pub track: pulse.track.Table
     /// The client whose command runs, 0 for none.
     pub actor: u64 = 0
@@ -485,7 +503,6 @@ pub fn Ctx.note(mut ctx: Ctx, ses: Session, active: bool) {
     ctx.clients[i].no_evict = ses.no_evict
     ctx.clients[i].no_touch = ses.no_touch
     ctx.clients[i].queued = if ses.multi { ses.multi_queue.len().to_i64() } else if ses.in_exec { ses.exec_len.to_i64() } else { -1 }
-    ctx.clients[i].watching = ses.watching
     ctx.clients[i].last_cmd = ses.last_cmd
     ctx.clients[i].traffic = ses.traffic
     if active { ctx.clients[i].active_ms = ctx.now_ms }
@@ -494,8 +511,8 @@ pub fn Ctx.note(mut ctx: Ctx, ses: Session, active: bool) {
 /// Removes the client in `slot` from every registry, unless `sid` has left it already.
 pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     if sid == 0 || ctx.clients[slot].id != sid { return }
-    if ctx.clients[slot].watching > 0 { ctx.remove_watches(sid) }
-    if ctx.clients[slot].blocked { ctx.remove_blocked(sid) }
+    ctx.remove_watches(slot)
+    ctx.remove_blocked(slot)
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }
     pulse.track.stop(mut ctx, slot)
     ctx.clients[slot] = Client {}
@@ -511,32 +528,64 @@ pub fn Ctx.pop_postponed(mut ctx: Ctx) -> Option<(i32, u64)> {
     .None
 }
 
-/// Removes all watches owned by a session.
-pub fn Ctx.remove_watches(mut ctx: Ctx, sid: u64) {
-    let i: u64 = 0
-    while i < ctx.watches.len() {
-        if ctx.watches[i].sid == sid {
-            ctx.wanted.drop(ctx.watches[i].key.view_of())
-            let _ = ctx.watches.try_remove(i)
-        } else {
-            i += 1
-        }
+/// The place in `interests[db]` of a key that someone cares about.
+priv fn Ctx.interest(ctx: Ctx, db: u64, key: [u8]) -> Option<u64> {
+    if db >= ctx.interests.len() || ctx.interests[db].len() == 0 { return .None }
+    ctx.interests[db].index_of_slice_opt(key)
+}
+
+/// The same for any key, which someone is about to care about.
+priv fn Ctx.new_interest(mut ctx: Ctx, db: u64, key: [u8]) -> u64 {
+    ctx.db.hooked = true
+    while ctx.interests.len() <= db { ctx.interests.push(std.SecureMap.with_key<Vec<u8>, Interest>(ctx.db.key)) }
+    ctx.interest(db, key) ?? ctx.interests[db].put(key.to_vec(), Interest {})
+}
+
+/// Forgets a key that nobody cares about any more.
+priv fn Ctx.tidy(mut ctx: Ctx, db: u64, key: [u8], t: u64) {
+    let here = ctx.interests[db].values_view()
+    if here[t].watchers.len() + here[t].waiters.len() == 0 { let _ = ctx.interests[db].remove(key.to_vec()) }
+}
+
+/// Ends all watches of the client in `slot`.
+pub fn Ctx.remove_watches(mut ctx: Ctx, slot: u64) {
+    ctx.clients[slot].spoiled = false
+    ctx.drop_watches(slot)
+}
+
+priv fn Ctx.drop_watches(mut ctx: Ctx, slot: u64) {
+    if ctx.clients[slot].watched.len() == 0 { return }
+    let sid = ctx.clients[slot].id
+    for w in std.mem.take(mut ctx.clients[slot].watched) {
+        let .Some(t) = ctx.interest(w.db, w.key.view_of()) else { continue }
+        let here = ctx.interests[w.db].values_view_mut()
+        let at = place(here[t].watchers, sid)
+        if at < here[t].watchers.len() && here[t].watchers[at].sid == sid { let _ = here[t].watchers.try_remove(at) }
+        ctx.tidy(w.db, w.key.view_of(), t)
     }
 }
 
-/// Removes a session from the blocked registry.
-pub fn Ctx.remove_blocked(mut ctx: Ctx, sid: u64) {
-    for i in 0..ctx.blocked.len() {
-        if ctx.blocked[i].sid == sid {
-            ctx.drop_blocked(i)
-            return
-        }
-    }
+/// A key that the client in `slot` watches changed: its EXEC will fail, whatever happens to the others.
+priv fn Ctx.spoil(mut ctx: Ctx, slot: u64) {
+    ctx.clients[slot].spoiled = true
+    ctx.drop_watches(slot)
 }
 
-priv fn Ctx.drop_blocked(mut ctx: Ctx, i: u64) {
-    for j in 0..ctx.blocked[i].keys.len() { ctx.wanted.drop(ctx.blocked[i].keys[j].view_of()) }
-    let _ = ctx.blocked.try_remove(i)
+/// Ends the wait of the client in `slot`, if there is one.
+pub fn Ctx.remove_blocked(mut ctx: Ctx, slot: u64) {
+    if ctx.clients[slot].wait.turn == 0 { return }
+    let w = std.mem.replace(mut ctx.clients[slot].wait, Wait {})
+    ctx.timers.set(slot, .None)
+    for k in w.keys {
+        let .Some(t) = ctx.interest(w.db, k.view_of()) else { continue }
+        let here = ctx.interests[w.db].values_view_mut()
+        let at = place(here[t].waiters, w.turn)
+        if at < here[t].waiters.len() && here[t].waiters[at].sid == w.turn {
+            let _ = here[t].waiters.try_remove(at)
+            if w.kind is .None { here[t].any -= 1 }
+        }
+        ctx.tidy(w.db, k.view_of(), t)
+    }
 }
 
 /// Records that a command changed `key`, for the log and for clients that watch or wait for it.
@@ -565,28 +614,25 @@ pub fn Ctx.wake(mut ctx: Ctx, dbi: u64, key: [u8]) {
         ctx.announce_expired()
         pulse.track.changed(mut ctx, key, ctx.actor, false)
     }
-    if !ctx.wanted.may_have(key) { return }
-    for i in 0..ctx.watches.len() {
-        if ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
-            ctx.watches[i].dirty = true
-        }
+    let .Some(t) = ctx.interest(dbi, key) else { return }
+    if ctx.interests[dbi].values_view()[t].watchers.len() > 0 {
+        let here = ctx.interests[dbi].values_view_mut()
+        for w in std.mem.take(mut here[t].watchers) { ctx.spoil(w.slot) }
     }
     ctx.wake_blocked(dbi, key)
 }
 
 /// Lets the clients that wait for `key` in database `dbi` try again.
 pub fn Ctx.wake_blocked(mut ctx: Ctx, dbi: u64, key: [u8]) {
-    if !ctx.wanted.may_have(key) { return }
-    for i in 0..ctx.blocked.len() {
-        if ctx.blocked[i].db == dbi && !ctx.blocked[i].ready && BlockedEntry.has_key(ctx.blocked[i], key) {
-            ctx.blocked[i].ready = true
-            ctx.db.news = true
-        }
-    }
+    let .Some(t) = ctx.interest(dbi, key) else { return }
+    let here = ctx.interests[dbi].values_view_mut()
+    if here[t].waiters.len() == 0 || here[t].signalled { return }
+    here[t].signalled = true
+    ctx.signalled.push_back((dbi, key.to_vec()))
+    ctx.db.news = true
 }
 
 /// Counts the keys and hash fields that expired since the last call, and tells those who asked to know.
-/// A watch needs nothing from this: it knows when its key expires.
 pub fn Ctx.drain_expired(mut ctx: Ctx) {
     // Nothing seems to change during a pause.
     if ctx.pause_until_ms == 0 { ctx.announce_expired() }
@@ -605,17 +651,16 @@ priv fn Ctx.announce_expired(mut ctx: Ctx) {
             if e.emptied { ctx.event_in(e.db, EV_GENERIC, "del", k) }
         } else {
             if ctx.track.active() { pulse.track.changed(mut ctx, k, ctx.actor, true) }
+            if ctx.interest(e.db, k) is .Some(t) {
+                for w in ctx.interests[e.db].values_view()[t].watchers.clone() {
+                    // To those who began to watch after it expired, nothing changed.
+                    if ctx.is_spoiled(w.slot) { ctx.spoil(w.slot) }
+                }
+            }
             ctx.wake_blocked(e.db, k)
             ctx.event_in(e.db, EV_EXPIRED, "expired", k)
         }
     }
-}
-
-fn BlockedEntry.has_key(b: BlockedEntry, key: [u8]) -> bool {
-    for i in 0..b.keys.len() {
-        if b.keys[i].view_of().eq(key) { return true }
-    }
-    false
 }
 
 /// Classes of keyspace events, as in `notify-keyspace-events`.
@@ -798,6 +843,13 @@ pub fn Ctx.pause(mut ctx: Ctx, until_ms: i64, all: bool) {
 pub fn Ctx.end_pause(mut ctx: Ctx) {
     ctx.pause_until_ms = 0
     ctx.pause_all = false
+    let held = std.mem.take(mut ctx.held_back)
+    held.sort_by(|a: Who, b: Who| -> std.Ordering { a.sid.cmp(b.sid) })
+    for w in held {
+        if ctx.clients[w.slot].wait.turn != w.sid || !ctx.clients[w.slot].wait.ready { continue }
+        ctx.set_timer(w.slot)
+        ctx.due.push_back(w)
+    }
     // The clients it held back carry on after the current one. See `pop_postponed`.
     while ctx.postponed.pop_front() is .Some(o) {
         if ctx.clients[o.slot].id == o.sid { ctx.clients[o.slot].blocked = false }
@@ -824,45 +876,43 @@ fn name_is(a: [u8], lit: str) -> bool {
 /// be replaced. A watched key that is in neither doesn't change.
 pub fn Ctx.replacing(mut ctx: Ctx, a: u64, b: u64) {
     let home = ctx.db.active
-    for i in 0..ctx.watches.len() {
-        if ctx.watches[i].dirty || ctx.watches[i].db != a && ctx.watches[i].db != b { continue }
-        for d in [a, b] {
-            let _ = ctx.db.use_db(d)
-            if ctx.db.find(ctx.watches[i].key.view_of(), ctx.now_ms) is .Some(_) { ctx.watches[i].dirty = true }
+    for d in [a, b] {
+        if d >= ctx.interests.len() || ctx.interests[d].len() == 0 { continue }
+        for name in ctx.interests[d].keys() {
+            let k = name.view_of()
+            let there = false
+            for from in [a, b] {
+                let _ = ctx.db.use_db(from)
+                if ctx.db.find(k, ctx.now_ms) is .Some(_) { there = true }
+            }
+            // As in Redis, these clients go on to count as watching.
+            if there && ctx.interest(d, k) is .Some(t) {
+                for w in ctx.interests[d].values_view()[t].watchers { ctx.clients[w.slot].spoiled = true }
+            }
+            ctx.wake_blocked(d, k)
         }
     }
     let _ = ctx.db.use_db(home)
-    for w in mut ctx.blocked {
-        if w.db == a || w.db == b { w.ready = true; ctx.db.news = true }
-    }
 }
 
-/// True when any watched key of `ses` changed or expired.
-pub fn Ctx.watches_dirty(ctx: Ctx, ses: Session) -> bool {
-    for i in 0..ctx.watches.len() {
-        if ctx.watches[i].sid == ses.id {
-            if ctx.watches[i].dirty { return true }
-            if ctx.watches[i].expire_ms != 0 && ctx.watches[i].expire_ms <= ctx.now_ms { return true }
-        }
-    }
+/// Whether a key that the client in `slot` watches changed or expired.
+pub fn Ctx.is_spoiled(ctx: Ctx, slot: u64) -> bool {
+    if ctx.clients[slot].spoiled { return true }
+    for w in ctx.clients[slot].watched { if w.expire_ms != 0 && w.expire_ms <= ctx.now_ms { return true } }
     false
 }
 
 /// Adds a watch for `key` in the active database.
-pub fn Ctx.watch(mut ctx: Ctx, mut ses: Session, key: [u8]) {
-    ctx.db.hooked = true
-    let dbi = ctx.db.active
-    for i in 0..ctx.watches.len() {
-        if ctx.watches[i].sid == ses.id && ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
-            return
-        }
-    }
-    let exp = ctx.db.expiry(key, ctx.now_ms) ?? 0
-    ctx.wanted.add(key)
-    ctx.watches.push(WatchKey {
-        sid: ses.id, db: dbi, expire_ms: exp, dirty: false, key: key.to_vec(),
-    })
-    ses.watching += 1
+pub fn Ctx.watch(mut ctx: Ctx, ses: Session, key: [u8]) {
+    if ctx.clients[ses.slot].spoiled { return }
+    let db = ctx.db.active
+    let expire_ms = ctx.db.expiry(key, ctx.now_ms) ?? 0
+    let t = ctx.new_interest(db, key)
+    let here = ctx.interests[db].values_view_mut()
+    let at = place(here[t].watchers, ses.id)
+    if at < here[t].watchers.len() && here[t].watchers[at].sid == ses.id { return }
+    here[t].watchers.insert(at, Who { sid: ses.id, slot: ses.slot }) ?? ()
+    ctx.clients[ses.slot].watched.push(WatchKey { db, expire_ms, key: key.to_vec() })
 }
 
 /// Starts an explicit propagation override for the current command.
@@ -883,40 +933,61 @@ pub fn Ctx.prop_i64(mut ctx: Ctx, x: i64) {
     pulse.resp.bulk(mut ctx.override, b.view_of())
 }
 
-/// Blocks `ses` until one of `keys` holds a value of type `kind` (see `BlockedEntry`), or `deadline_ms`
-/// passes (0 for never).
+/// Blocks `ses` until one of `keys` holds a value of type `kind` (see `Wait`), or `deadline_ms` passes
+/// (0 for never).
 pub fn Ctx.block(mut ctx: Ctx, mut ses: Session, move keys: Vec<Vec<u8>>, kind: Option<pulse.db.Kind>, deadline_ms: i64) {
-    ctx.db.hooked = true
     ctx.db.news = true
     ses.blocked = true
-    // Its entry is still there, with its place in the queue.
+    // It still has its place in the queue.
     if ses.retrying { return }
     ses.block_deadline_ms = deadline_ms
-    for i in 0..keys.len() { ctx.wanted.add(keys[i].view_of()) }
-    if ctx.clients[ses.slot].id == ses.id { ctx.clients[ses.slot].blocked = true }
-    ctx.blocked.push(BlockedEntry { sid: ses.id, fd: ses.fd, db: ctx.db.active, deadline_ms, kind, writes: pulse.table.FLAGS[ses.last_cmd] & pulse.table.FLAG_WRITE != 0, keys: move keys })
+    ctx.turns += 1
+    let db = ctx.db.active
+    let who = Who { sid: ctx.turns, slot: ses.slot }
+    for k in keys {
+        let t = ctx.new_interest(db, k.view_of())
+        let here = ctx.interests[db].values_view_mut()
+        let n = here[t].waiters.len()
+        // The same key twice.
+        if n > 0 && here[t].waiters[n - 1].sid == who.sid { continue }
+        here[t].waiters.push(who)
+        if kind is .None { here[t].any += 1 }
+    }
+    let writes = pulse.table.FLAGS[ses.last_cmd] & pulse.table.FLAG_WRITE != 0
+    ctx.clients[ses.slot].blocked = true
+    ctx.clients[ses.slot].wait = Wait { turn: who.sid, db, deadline_ms, kind, writes, keys: move keys }
+    ctx.set_timer(ses.slot)
+}
+
+/// Sets the timer of the client in `slot` to when its wait needs attention next.
+priv fn Ctx.set_timer(mut ctx: Ctx, slot: u64) {
+    let at = ctx.clients[slot].wait.deadline_ms
+    let retry = ctx.clients[slot].wait.retry_ms
+    if retry != 0 && (at == 0 || retry < at) { at = retry }
+    ctx.timers.set(slot, if at == 0 { .None } else { .Some(at.to_u64()) })
 }
 
 /// Makes a blocked session try again at `at_ms` (0 for never) and after `wake_claimers`.
 pub fn Ctx.wait_to_claim(mut ctx: Ctx, ses: Session, at_ms: i64) {
-    for i in 0..ctx.blocked.len() {
-        if ctx.blocked[i].sid == ses.id {
-            ctx.blocked[i].claims = true
-            ctx.blocked[i].retry_ms = at_ms
-        }
-    }
+    ctx.clients[ses.slot].wait.claims = true
+    ctx.clients[ses.slot].wait.retry_ms = at_ms
+    ctx.set_timer(ses.slot)
 }
 
 /// Lets those who wait to claim entries of stream `key` look again at which are pending.
 pub fn Ctx.wake_claimers(mut ctx: Ctx, key: [u8]) {
-    if !ctx.wanted.may_have(key) { return }
-    let dbi = ctx.db.active
-    for i in 0..ctx.blocked.len() {
-        if ctx.blocked[i].claims && ctx.blocked[i].db == dbi && BlockedEntry.has_key(ctx.blocked[i], key) {
-            ctx.blocked[i].ready = true
-            ctx.db.news = true
-        }
+    let db = ctx.db.active
+    let .Some(t) = ctx.interest(db, key) else { return }
+    for w in ctx.interests[db].values_view()[t].waiters.clone() {
+        if ctx.clients[w.slot].wait.claims { ctx.try_again(w) }
     }
+}
+
+priv fn Ctx.try_again(mut ctx: Ctx, w: Who) {
+    if ctx.clients[w.slot].wait.ready { return }
+    ctx.clients[w.slot].wait.ready = true
+    ctx.due.push_back(w)
+    ctx.db.news = true
 }
 
 /// Unblocks a session locally and from the registry.
@@ -928,74 +999,119 @@ pub fn Ctx.unblock(mut ctx: Ctx, mut ses: Session) {
     ses.silent_wait = false
     ses.block_deadline_ms = 0
     ses.block_args.clear()
-    if ctx.clients[ses.slot].id == ses.id { ctx.clients[ses.slot].blocked = false; ctx.clients[ses.slot].postponed = false }
-    ctx.remove_blocked(ses.id)
+    if ctx.clients[ses.slot].id != ses.id { return }
+    ctx.clients[ses.slot].blocked = false
+    ctx.clients[ses.slot].postponed = false
+    ctx.remove_blocked(ses.slot)
 }
 
-/// Whether running the command of blocked client `i` again can end its wait.
-priv fn Ctx.can_serve(mut ctx: Ctx, i: u64) -> bool {
-    let .Some(kind) = ctx.blocked[i].kind else { return true }
-    let _ = ctx.db.use_db(ctx.blocked[i].db)
-    for j in 0..ctx.blocked[i].keys.len() {
-        if ctx.db.kind_of(ctx.blocked[i].keys[j].view_of(), ctx.now_ms) == .Some(kind) { return true }
+/// Whether running the command of the blocked client in `slot` again can end its wait.
+priv fn Ctx.can_serve(mut ctx: Ctx, slot: u64) -> bool {
+    let .Some(kind) = ctx.clients[slot].wait.kind else { return true }
+    let _ = ctx.db.use_db(ctx.clients[slot].wait.db)
+    for j in 0..ctx.clients[slot].wait.keys.len() {
+        if ctx.db.kind_of(ctx.clients[slot].wait.keys[j].view_of(), ctx.now_ms) == .Some(kind) { return true }
     }
     false
 }
 
-/// Whether a pause holds back blocked client `i`.
-priv fn Ctx.held(ctx: Ctx, i: u64) -> bool { ctx.pause_until_ms != 0 && (ctx.pause_all || ctx.blocked[i].writes) }
+/// Whether a pause holds back the blocked client in `slot`.
+priv fn Ctx.held(ctx: Ctx, slot: u64) -> bool { ctx.pause_until_ms != 0 && (ctx.pause_all || ctx.clients[slot].wait.writes) }
 
-/// Whether client `sid` only waits for the end of a pause, because its key is there.
-pub fn Ctx.gets_its_key(ctx: Ctx, sid: u64) -> bool {
-    for i in 0..ctx.blocked.len() { if ctx.blocked[i].sid == sid { return ctx.blocked[i].ready && ctx.held(i) } }
-    false
+/// Whether the client in `slot` only waits for the end of a pause, because its key is there.
+pub fn Ctx.gets_its_key(ctx: Ctx, slot: u64) -> bool { ctx.clients[slot].wait.ready && ctx.held(slot) }
+
+/// The connection and session of the next blocked client whose command should run again. Keys go in
+/// the order they changed, and for each the one that waits longest goes first.
+pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<(i32, u64)> {
+    loop {
+        while ctx.due.pop_front() is .Some(w) {
+            if ctx.clients[w.slot].wait.turn != w.sid { continue }
+            // It gets its turn after the pause, even when its time is up before that.
+            if ctx.held(w.slot) { ctx.held_back.push(w); continue }
+            ctx.clients[w.slot].wait.ready = false
+            if ctx.can_serve(w.slot) { return .Some((ctx.clients[w.slot].fd, ctx.clients[w.slot].id)) }
+        }
+        if ctx.next_waiter() is .Some(slot) { return .Some((ctx.clients[slot].fd, ctx.clients[slot].id)) }
+        let .Some((db, key)) = ctx.signalled.pop_front() else { return .None }
+        let .Some(t) = ctx.interest(db, key.view_of()) else { continue }
+        // Serving someone can change the key again.
+        let here = ctx.interests[db].values_view_mut()
+        here[t].signalled = false
+        ctx.serving = .Some((db, move key))
+        ctx.served_to = 0
+    }
 }
 
-/// The connection and session of the next blocked client whose command should run again: the one that
-/// waits longest goes first.
-pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<(i32, u64)> {
-    for i in 0..ctx.blocked.len() {
-        if !ctx.blocked[i].ready { continue }
-        if ctx.held(i) {
-            // It gets its turn after the pause, even when its time is up before that.
-            ctx.blocked[i].ready = ctx.can_serve(i)
-            continue
+/// The next client that can have what is in the key that is `serving`.
+priv fn Ctx.next_waiter(mut ctx: Ctx) -> Option<u64> {
+    let .Some((db, key)) = std.mem.replace(mut ctx.serving, .None) else { return .None }
+    let .Some(t) = ctx.interest(db, key.view_of()) else { return .None }
+    let _ = ctx.db.use_db(db)
+    let kind = ctx.db.kind_of(key.view_of(), ctx.now_ms)
+    // Once the key is empty, most who wait for it need no look.
+    if kind is .None && ctx.pause_until_ms == 0 && ctx.interests[db].values_view()[t].any == 0 { return .None }
+    let at = place(ctx.interests[db].values_view()[t].waiters, ctx.served_to + 1)
+    while at < ctx.interests[db].values_view()[t].waiters.len() {
+        let w = ctx.interests[db].values_view()[t].waiters[at]
+        at += 1
+        let wants = ctx.clients[w.slot].wait.kind
+        let fits = wants is .None || wants == kind
+        if !ctx.held(w.slot) {
+            if !fits { continue }
+            ctx.served_to = w.sid
+            ctx.serving = .Some((db, move key))
+            return .Some(w.slot)
         }
-        ctx.blocked[i].ready = false
-        if ctx.can_serve(i) { return .Some((ctx.blocked[i].fd, ctx.blocked[i].sid)) }
+        let was = ctx.clients[w.slot].wait.ready
+        let now = fits || was && ctx.can_serve(w.slot)
+        ctx.clients[w.slot].wait.ready = now
+        if now && !was { ctx.held_back.push(w) }
+        if was && !now { ctx.set_timer(w.slot) }
     }
     .None
 }
 
 /// Removes and returns a blocked client whose time is up. Those due for another try become ready.
 pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
-    for i in 0..ctx.blocked.len() {
-        let e = ctx.blocked[i]
-        if e.ready && ctx.held(i) { continue }
-        if e.deadline_ms != 0 && e.deadline_ms <= now_ms {
-            let who = (e.fd, e.sid)
-            ctx.drop_blocked(i)
-            return .Some(who)
+    while ctx.timers.pop_due(now_ms.to_u64()) is .Some(slot) {
+        // The end of the pause sets its timer again.
+        if ctx.gets_its_key(slot) { continue }
+        let at = ctx.clients[slot].wait.deadline_ms
+        if at != 0 && at <= now_ms {
+            ctx.remove_blocked(slot)
+            return .Some((ctx.clients[slot].fd, ctx.clients[slot].id))
         }
-        if e.retry_ms != 0 && e.retry_ms <= now_ms {
-            ctx.blocked[i].retry_ms = 0
-            ctx.blocked[i].ready = true
-            ctx.db.news = true
-        }
+        ctx.clients[slot].wait.retry_ms = 0
+        ctx.set_timer(slot)
+        ctx.try_again(Who { sid: ctx.clients[slot].wait.turn, slot })
     }
     .None
 }
 
 /// When the next blocked client needs attention or the pause ends, 0 for never.
 pub fn Ctx.next_wake(ctx: Ctx) -> i64 {
-    let first = ctx.pause_until_ms
-    for i in 0..ctx.blocked.len() {
-        if ctx.blocked[i].ready && ctx.held(i) { continue }
-        for at in [ctx.blocked[i].deadline_ms, ctx.blocked[i].retry_ms] {
-            if at != 0 && (first == 0 || at < first) { first = at }
+    let .Some(due) = ctx.timers.next() else { return ctx.pause_until_ms }
+    let at = due.to_i64()
+    if ctx.pause_until_ms != 0 && ctx.pause_until_ms < at { ctx.pause_until_ms } else { at }
+}
+
+/// How many clients wait with a timeout.
+pub fn Ctx.timed_count(ctx: Ctx) -> u64 { ctx.timers.len() }
+
+/// How many keys clients watch, wait for, and wait for in a way that the end of the key ends too.
+pub fn Ctx.interest_counts(ctx: Ctx) -> (u64, u64, u64) {
+    let watched: u64 = 0
+    let waited: u64 = 0
+    let any: u64 = 0
+    for db in ctx.interests {
+        for k in db.values_view() {
+            if k.watchers.len() > 0 { watched += 1 }
+            if k.waiters.len() > 0 { waited += 1 }
+            if k.any > 0 { any += 1 }
         }
     }
-    first
+    (watched, waited, any)
 }
 
 /// Number of blocked clients.
@@ -1008,15 +1124,8 @@ pub fn Ctx.blocked_count(ctx: Ctx) -> u64 {
 /// How many clients have subscriptions, or else how many watch a key.
 pub fn Ctx.count_clients(ctx: Ctx, subscribers: bool) -> u64 {
     let n: u64 = 0
-    for i in 1..ctx.clients.len() { if if subscribers { ctx.is_subscriber(i) } else { ctx.clients[i].watching > 0 } { n += 1 } }
+    for i in 1..ctx.clients.len() { if if subscribers { ctx.is_subscriber(i) } else { ctx.clients[i].watched.len() > 0 } { n += 1 } }
     n
-}
-
-/// The ids of the sessions that watch a key which changed.
-pub fn Ctx.spoiled_watchers(ctx: Ctx) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for w in ctx.watches { if w.dirty || w.expire_ms != 0 && w.expire_ms <= ctx.now_ms { out.push(w.sid) } }
-    out
 }
 
 /// The place of the client with this id.

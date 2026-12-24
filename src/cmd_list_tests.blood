@@ -152,7 +152,7 @@ test "blocking list commands set block state and parse timeout" {
     let out = std.bytes.Bytes.new()
     let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, 1000, mut out)
     assert ses.blocked
-    assert ctx.blocked.len() == 1 && ctx.blocked[0].keys.len() == 2
+    assert ctx.blocked_count() == 1 && ctx.interest_counts().1 == 2
     assert ses.block_deadline_ms == 1050i64
     assert out.len() == 0u64
     pulse.cmd.give_back(mut ctx, mut db)

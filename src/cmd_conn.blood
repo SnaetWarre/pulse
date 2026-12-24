@@ -171,8 +171,8 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     .Continue
 }
 
-/// One line of CLIENT LIST. `spoiled` is whether a key it watches changed.
-fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64, spoiled: bool) {
+/// One line of CLIENT LIST.
+fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64) {
     let c = ctx.clients[slot]
     let t = c.traffic
     b.push_str("id="); b.push_u64(c.id)
@@ -190,7 +190,7 @@ fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64, spoiled: b
     if c.tracking.on { b.push_byte('t') }
     if c.tracking.broken { b.push_byte('R') }
     if c.tracking.bcast { b.push_byte('B') }
-    if spoiled { b.push_byte('d') }
+    if c.spoiled { b.push_byte('d') }
     if c.no_evict { b.push_byte('e') }
     if c.no_touch { b.push_byte('T') }
     if b.len() == from { b.push_byte('N') }
@@ -199,7 +199,7 @@ fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64, spoiled: b
     b.push_str(" psub="); b.push_u64(ctx.sub_count(slot, pulse.ctx.PATTERN))
     b.push_str(" ssub="); b.push_u64(ctx.sub_count(slot, pulse.ctx.SHARD))
     b.push_str(" multi="); b.push_i64(c.queued)
-    b.push_str(" watch="); b.push_u64(if spoiled { 0 } else { c.watching })
+    b.push_str(" watch="); b.push_u64(c.watched.len())
     b.push_str(" qbuf="); b.push_u64(t.input)
     b.push_str(" qbuf-free="); b.push_u64(t.input_cap - t.input)
     b.push_str(" argv-mem=0 multi-mem=0 rbs="); b.push_u64(t.output_cap)
@@ -262,7 +262,7 @@ fn client_setinfo(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
 fn client_info(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     ctx.note(ses, true)
     let b = std.bytes.Bytes.with_capacity(512)
-    client_line(mut b, ctx, ses.slot, ctx.watches_dirty(ses))
+    client_line(mut b, ctx, ses.slot)
     pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
     .Continue
 }
@@ -311,9 +311,8 @@ fn client_list(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         return pulse.cmd.reply_syntax(mut out)
     }
     ctx.note(ses, true)
-    let spoiled = ctx.spoiled_watchers()
     let b = std.bytes.Bytes.with_capacity(512 * slots.len())
-    for i in slots { client_line(mut b, ctx, i, spoiled.contains(ctx.clients[i].id)) }
+    for i in slots { client_line(mut b, ctx, i) }
     pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
     .Continue
 }
@@ -410,9 +409,9 @@ fn client_unblock(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     }
     let .Some(id) = pulse.cmd.parse_int(p.arg(buf, 2)) else { return pulse.cmd.reply_not_integer(mut out) }
     let done = false
-    if ctx.client_by_id(id) is .Some(slot) && ctx.clients[slot].blocked && !ctx.clients[slot].postponed && !ctx.gets_its_key(id.to_u64()) {
+    if ctx.client_by_id(id) is .Some(slot) && ctx.clients[slot].blocked && !ctx.clients[slot].postponed && !ctx.gets_its_key(slot) {
         ctx.clients[slot].blocked = false
-        ctx.remove_blocked(ctx.clients[slot].id)
+        ctx.remove_blocked(slot)
         ctx.order(slot, what)
         done = true
     }
@@ -669,8 +668,7 @@ const CLIENT_HELP: [str; 58] = [
 
 fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ses.multi { pulse.cmd_tx.abandon(mut ctx, mut ses) }
-    ctx.remove_watches(ses.id)
-    ses.watching = 0
+    ctx.remove_watches(ses.slot)
     ses.resp = 2
     ctx.clients[ses.slot].resp = 2
     pulse.track.stop(mut ctx, ses.slot)

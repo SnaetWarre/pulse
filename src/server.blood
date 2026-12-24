@@ -896,8 +896,7 @@ priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
         // Before anyone's time is up, the keys that came during the pause go to those who wait for them.
         settle(mut ctx, mut conns, mut list, std.u64.MAX, now_ms, lim)
     }
-    while ctx.blocked.len() > 0 {
-        let .Some((fd, sid)) = ctx.pop_timeout(now_ms) else { break }
+    while ctx.pop_timeout(now_ms) is .Some((fd, sid)) {
         let .Some(i) = slot_of(conns, fd, sid) else { continue }
         if !conns[i].session.silent_wait { pulse.resp.null_array_resp(mut conns[i].outbox, conns[i].session.resp) }
         ctx.unblock(mut conns[i].session)
