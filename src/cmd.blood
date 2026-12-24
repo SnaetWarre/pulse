@@ -232,6 +232,10 @@ fn finish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
 @inline(always)
 pub fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
+/// The larger of two counts.
+@inline(always)
+pub fn most(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
 fn upper_of(name: str) -> str {
     let b = std.bytes.Bytes.with_capacity(name.len)
     for i in 0..name.len {
@@ -416,6 +420,9 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
         return .None
     }
+    if ctx.db.over() && !ctx.make_room() && (flags & pulse.table.FLAG_DENYOOM != 0 || id == pulse.table.C_EXEC && ses.multi_grows) {
+        return refuse(mut ctx, mut ses, mut out, id, "OOM command not allowed when used memory > 'maxmemory'.")
+    }
     if ses.monitor && (flags & pulse.table.FLAG_READONLY != 0 || writes(id)) {
         return refuse(mut ctx, mut ses, mut out, id, "ERR Replica can't interact with the keyspace")
     }
@@ -433,6 +440,7 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         if !ses.multi_error {
             ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) })
             if writes(id) { ses.multi_writes = true }
+            if flags & pulse.table.FLAG_DENYOOM != 0 { ses.multi_grows = true }
         }
         pulse.resp.simple(mut out, "QUEUED")
         return .None
@@ -507,7 +515,7 @@ pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
     let top = p.command(buf)
     if top is .Some(id) {
         let span = pulse.table.SPAN[id].to_u64()
-        if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 {
+        if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 && !ctx.db.over() {
             ses.last_cmd = id
             // A large command doesn't hide behind small ones of the same kind.
             if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }

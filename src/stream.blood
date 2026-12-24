@@ -595,6 +595,8 @@ priv fn copy_bytes(s: [u8]) -> Vec<u8> {
 
 /// A stream key's value: entries, ID bookkeeping, groups, and the IDMP configuration.
 pub struct Stream {
+    /// How much of `Db.held` is this value's.
+    pub counted: u64 = 0
     priv key: std.crypto.SipKey
     priv blocks: Vec<Block> = []
     /// Number of logically dropped blocks at the front of `blocks`; amortized compaction keeps
@@ -614,6 +616,32 @@ pub struct Stream {
     priv iids_tracked: u64 = 0
     priv iids_added: u64 = 0
     priv iids_duplicates: u64 = 0
+}
+
+priv fn Block.size(b: Block) -> u64 {
+    pulse.dict.block_size(b.ids.cap() * 16) + pulse.dict.block_size(b.offsets.cap() * 4) + pulse.dict.block_size(b.data.cap())
+        + pulse.dict.block_size(b.names.cap()) + pulse.dict.block_size(b.name_ends.cap() * 4) + pulse.dict.block_size(b.lead.cap() * 4)
+}
+
+/// About the memory that the stream takes, without the struct itself. It looks at a few blocks and
+/// counts the others as their average.
+pub fn Stream.size(s: Stream) -> u64 {
+    let total = pulse.dict.block_size(s.blocks.cap() * std.mem.size_of<Block>())
+    let n = s.blocks.len() - s.block_head
+    if n > 0 { total += s.blocks[s.blocks.len() - 1].size() }
+    if n > 1 {
+        let full = n - 1
+        let looks: u64 = if full < 4 { full } else { 4 }
+        let sum: u64 = 0
+        for i in 0..looks { sum += s.blocks[s.block_head + i * full / looks].size() }
+        total += sum / looks * full
+    }
+    // A pending entry is in the list of its group and in that of its consumer.
+    for g in s.groups {
+        if !g.alive { continue }
+        total += std.mem.size_of<Group>() + g.name.len() + g.pel.len() * 120 + g.due.len() * 64 + g.consumers.len() * 160
+    }
+    total + s.producers.len() * 200 + s.iids_tracked * 128
 }
 
 pub fn Stream.new(key: std.crypto.SipKey) -> Stream {

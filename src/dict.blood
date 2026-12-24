@@ -86,6 +86,27 @@ pub struct Dict {
     /// The expiries again as (time, key hash), earliest first. An expiry that has since changed
     /// leaves its old pair behind, which is dropped when it comes to the top.
     due: std.BinaryHeap<std.Reverse<(i64, u64)>> = std.BinaryHeap.new()
+    /// The memory that the `blob`s take.
+    heap: u64 = 0
+}
+
+/// The memory that a block for `n` bytes takes in the C library: a header, and steps of 16 bytes.
+@inline(always)
+pub fn block_size(n: u64) -> u64 {
+    if n == 0 { 0 } else if n <= 24 { 32 } else { n.wrapping_add(23) & ~15u64 }
+}
+
+/// About the memory of `n` strings that are `bytes` long together, each in its own block.
+pub fn strings_size(n: u64, bytes: u64) -> u64 {
+    let least = n * 32
+    let sum = bytes + n * 16
+    if sum > least { sum } else { least }
+}
+
+/// The memory that the dict takes, without the struct itself.
+pub fn Dict.size(d: Dict) -> u64 {
+    d.heap + block_size(d.entries.cap() * std.mem.size_of<Entry>()) + block_size(d.slots.cap() * 8)
+        + block_size(d.expiries.cap() * 8) + block_size(d.due.len() * 16)
 }
 
 pub fn Dict.new(key: std.crypto.SipKey) -> Dict {
@@ -341,6 +362,14 @@ priv fn first_due(mut d: Dict) -> Option<(i64, u64)> {
 
 /// Replaces the value of entry `i`, keeping its key and expiry.
 priv fn replace_value(mut d: Dict, i: u64, v: [u8]) {
+    let before = d.entries[i].blob.cap()
+    put_value(mut d, i, v)
+    let after = d.entries[i].blob.cap()
+    if after != before { d.heap = d.heap + block_size(after) - block_size(before) }
+}
+
+@inline(always)
+priv fn put_value(mut d: Dict, i: u64, v: [u8]) {
     let klen = klen_at(d, i)
     let want = std.u64.saturating_add(klen, v.len())
     let is_inline = d.entries[i].blob.len() == 0
@@ -396,6 +425,7 @@ priv fn replace_value(mut d: Dict, i: u64, v: [u8]) {
 /// Removes entry `i`, moving the last entry into the hole. The slot table closes the probe gap
 /// by backward shifting and is dropped once the dict shrinks back to compact size.
 priv fn remove_at(mut d: Dict, i: u64) {
+    d.heap -= block_size(d.entries[i].blob.cap())
     let n = d.entries.len()
     let last = n - 1
     if d.expiries.len() != 0 {
@@ -479,7 +509,9 @@ pub fn Dict.set_hashed(mut d: Dict, k: [u8], v: [u8], h: u64) -> bool {
     }
     let need = std.u64.saturating_add(n, 1)
     if need > SMALL_MAX { ensure_slots(mut d, need) }
-    d.entries.push(make_entry(h, k, v))
+    let e = make_entry(h, k, v)
+    d.heap += block_size(e.blob.cap())
+    d.entries.push(move e)
     if d.expiries.len() != 0 { d.expiries.push(0) }
     if d.slots.len() != 0 { link(mut d.slots, h, n) }
     true
@@ -553,6 +585,7 @@ pub fn Dict.value_mut(mut d: Dict, k: [u8]) -> Option<[u8]> from { d } {
 
 /// Removes every entry and frees the storage; the key stays.
 pub fn Dict.clear(mut d: Dict) {
+    d.heap = 0
     d.entries = []
     d.slots = []
     d.volatile = 0

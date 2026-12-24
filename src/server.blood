@@ -153,6 +153,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     ctx.aof_on = cfg.aof is .Some(_)
     if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
     ctx.process = pulse.process.Facts.read()
+    ctx.process.memory = system_memory()
+    ctx.startup_bytes = std.perf.heap_bytes()
+    ctx.db.other += ctx.startup_bytes
     ctx.run_id = ctx.new_run_id()
     ctx.replid = ctx.new_run_id()
     let laddr = make_laddr(ctx.host, port)
@@ -211,6 +214,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
 
         if now_ns >= next_sweep {
             ctx.process.refresh()
+            if ctx.pause_until_ms == 0 { ctx.tend_memory() }
             if ctx.pause_until_ms == 0 && ctx.sweeping { ctx.db.tend(now_ms, 20000) }
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             if !listener_watched {
@@ -682,6 +686,16 @@ priv fn close_raw(fd: i32) needs { std.sys.Net } {
 priv fn close_registered(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     close_raw(fd)
+}
+
+/// The memory of this machine in bytes, 0 when unknown.
+priv fn system_memory() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read("/proc/meminfo") ?? return 0
+    let i: u64 = 0
+    while i < text.len() && (text[i] < '0' || text[i] > '9') { i += 1 }
+    let kb: u64 = 0
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' { kb = kb * 10 + (text[i] - '0').to_u64(); i += 1 }
+    kb * 1024
 }
 
 priv const PROTECTED: str = "-DENIED Redis is running in protected mode because protected mode is enabled and no password is set for the default user. In this mode only clients on the same machine can connect. To allow others, set a password with 'requirepass', or turn this off with 'protected-mode no'. Without a password anyone who reaches the port can read and delete everything.\r\n"
