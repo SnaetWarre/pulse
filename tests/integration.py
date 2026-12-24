@@ -1844,6 +1844,28 @@ def waiting_counts(ctx):
                 w.close()
         expect("left", a, [0, 0, 0, 0, 0, 0])
 
+    # Two may claim the same entry at the same time. The one that has waited longest gets it.
+    with ctx.conn(srv) as a:
+        for _ in range(8):
+            early = ctx.conn(srv)
+            early.command("PING")
+            with ctx.conn(srv) as first:
+                first.command("PING")
+                early.close()
+                wait_until(lambda: len(client_fields(a)) == 2)
+                with ctx.conn(srv) as second:
+                    second.command("PING")
+                    a.command("DEL", "claim")
+                    a.command("XADD", "claim", "1-1", "f", "v")
+                    a.command("XGROUP", "CREATE", "claim", "g", "0")
+                    a.command("XREADGROUP", "GROUP", "g", "z", "STREAMS", "claim", ">")
+                    for name, conn in (("first", first), ("second", second)):
+                        conn.send(resp("XREADGROUP", "GROUP", "g", name, "BLOCK", "0", "CLAIM", "150", "STREAMS", "claim", ">"))
+                    holder = lambda: [x for x in ("z", "first", "second") if a.command("XPENDING", "claim", "g", "-", "+", "1", x)[0] != b"*0\r\n"]
+                    wait_until(lambda: holder() != ["z"])
+                    ctx.check("order", holder() == ["first"], f"{holder()}")
+            wait_until(lambda: len(client_fields(a)) == 1)
+
 
 @test("tracker_behind", checks=("whole", "after"), timeout=60)
 def tracker_behind(ctx):

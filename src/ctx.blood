@@ -286,6 +286,8 @@ pub struct Ctx {
     served_to: u64 = 0
     /// Clients that try again whatever happened to their keys.
     due: std.VecDeque<Who> = std.VecDeque.new()
+    /// Clients whose time is up, as far as `pop_timeout` has not returned them.
+    late: std.VecDeque<Who> = std.VecDeque.new()
     /// Clients that a pause keeps from what they wait for.
     held_back: Vec<Who> = []
     pub track: pulse.track.Table
@@ -844,7 +846,6 @@ pub fn Ctx.end_pause(mut ctx: Ctx) {
     ctx.pause_until_ms = 0
     ctx.pause_all = false
     let held = std.mem.take(mut ctx.held_back)
-    held.sort_by(|a: Who, b: Who| -> std.Ordering { a.sid.cmp(b.sid) })
     for w in held {
         if ctx.clients[w.slot].wait.turn != w.sid || !ctx.clients[w.slot].wait.ready { continue }
         ctx.set_timer(w.slot)
@@ -907,6 +908,8 @@ pub fn Ctx.watch(mut ctx: Ctx, ses: Session, key: [u8]) {
     if ctx.clients[ses.slot].spoiled { return }
     let db = ctx.db.active
     let expire_ms = ctx.db.expiry(key, ctx.now_ms) ?? 0
+    // If this just removed the key, that is nothing the client should hear of.
+    ctx.drain_expired()
     let t = ctx.new_interest(db, key)
     let here = ctx.interests[db].values_view_mut()
     let at = place(here[t].watchers, ses.id)
@@ -1022,18 +1025,11 @@ priv fn Ctx.held(ctx: Ctx, slot: u64) -> bool { ctx.pause_until_ms != 0 && (ctx.
 pub fn Ctx.gets_its_key(ctx: Ctx, slot: u64) -> bool { ctx.clients[slot].wait.ready && ctx.held(slot) }
 
 /// The connection and session of the next blocked client whose command should run again. Keys go in
-/// the order they changed, and for each the one that waits longest goes first.
+/// the order they changed, and for each the one that waits longest goes first. Those in `due` go last.
 pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<(i32, u64)> {
     loop {
-        while ctx.due.pop_front() is .Some(w) {
-            if ctx.clients[w.slot].wait.turn != w.sid { continue }
-            // It gets its turn after the pause, even when its time is up before that.
-            if ctx.held(w.slot) { ctx.held_back.push(w); continue }
-            ctx.clients[w.slot].wait.ready = false
-            if ctx.can_serve(w.slot) { return .Some((ctx.clients[w.slot].fd, ctx.clients[w.slot].id)) }
-        }
         if ctx.next_waiter() is .Some(slot) { return .Some((ctx.clients[slot].fd, ctx.clients[slot].id)) }
-        let .Some((db, key)) = ctx.signalled.pop_front() else { return .None }
+        let .Some((db, key)) = ctx.signalled.pop_front() else { break }
         let .Some(t) = ctx.interest(db, key.view_of()) else { continue }
         // Serving someone can change the key again.
         let here = ctx.interests[db].values_view_mut()
@@ -1041,6 +1037,14 @@ pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<(i32, u64)> {
         ctx.serving = .Some((db, move key))
         ctx.served_to = 0
     }
+    while ctx.due.pop_front() is .Some(w) {
+        if ctx.clients[w.slot].wait.turn != w.sid { continue }
+        // It gets its turn after the pause, even when its time is up before that.
+        if ctx.held(w.slot) { ctx.held_back.push(w); continue }
+        ctx.clients[w.slot].wait.ready = false
+        if ctx.can_serve(w.slot) { return .Some((ctx.clients[w.slot].fd, ctx.clients[w.slot].id)) }
+    }
+    .None
 }
 
 /// The next client that can have what is in the key that is `serving`.
@@ -1074,17 +1078,22 @@ priv fn Ctx.next_waiter(mut ctx: Ctx) -> Option<u64> {
 
 /// Removes and returns a blocked client whose time is up. Those due for another try become ready.
 pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
+    let again: Vec<Who> = []
     while ctx.timers.pop_due(now_ms.to_u64()) is .Some(slot) {
-        // The end of the pause sets its timer again.
-        if ctx.gets_its_key(slot) { continue }
+        let w = Who { sid: ctx.clients[slot].wait.turn, slot }
         let at = ctx.clients[slot].wait.deadline_ms
-        if at != 0 && at <= now_ms {
-            ctx.remove_blocked(slot)
-            return .Some((ctx.clients[slot].fd, ctx.clients[slot].id))
-        }
+        if at != 0 && at <= now_ms { ctx.late.push_back(w); continue }
         ctx.clients[slot].wait.retry_ms = 0
         ctx.set_timer(slot)
-        ctx.try_again(Who { sid: ctx.clients[slot].wait.turn, slot })
+        again.push(w)
+    }
+    again.sort_by(|a: Who, b: Who| -> std.Ordering { a.sid.cmp(b.sid) })
+    for w in again { ctx.try_again(w) }
+    while ctx.late.pop_front() is .Some(w) {
+        // The end of the pause sets its timer again.
+        if ctx.clients[w.slot].wait.turn != w.sid || ctx.gets_its_key(w.slot) { continue }
+        ctx.remove_blocked(w.slot)
+        return .Some((ctx.clients[w.slot].fd, ctx.clients[w.slot].id))
     }
     .None
 }
