@@ -1,0 +1,65 @@
+namespace pulse.geo
+
+priv fn eqp(a: str, b: str) needs { std.test.Asserts } { assert a == b }
+
+test "geo encode and decode reference points" {
+    assert encode(0.0, 0.0) == 3377699720527872u64
+    assert encode(1.0, 0.0) == 3377736806566050u64
+    assert encode(0.0, 1.0) == 3377785620988224u64
+    assert encode(13.361389, 38.115556) == 3479099956230698u64
+    assert encode(-180.0, -85.05112878) == 0u64
+    assert encode(180.0, 85.05112878) == 13510798882111488u64
+    let p = decode(0x892cc84f8c752u64)
+    let out: str = ""
+    push_coord(mut out, p.lon)
+    out.push(" ")
+    push_coord(mut out, p.lat)
+    eqp(out, "54.336412847042084 -72.72955392943828")
+    let q = decode(0x2be99e2a44bf93u64)
+    // score above 2^53 is first rounded to double by ZADD; decode(integer) still supports it
+    assert q.lon == 180.0f64
+}
+
+test "geo distance and geohash" {
+    let a = decode(3479099956230698u64)
+    let b = decode(3479447370796909u64)
+    let out: str = ""
+    push_distance(mut out, distance(a, b), .Meters)
+    eqp(out, "166274.1516")
+    assert geohash(3479099956230698u64) == "sqc8b49rny0"
+    assert geohash(3479447370796909u64) == "sqdtr74hyu0"
+    assert geohash_lonlat(0.0, 0.0) == "s0000000000"
+    assert geohash_lonlat(180.0, 85.05112878) == "bp05b5048p0"
+}
+
+test "geo shapes" {
+    let center = Point { lon: 0.0, lat: 60.0 }
+    let p = Point { lon: 2.05, lat: 61.0 }
+    assert in_box(p, center, 222640.0, 222640.0, .Meters)
+    assert !in_box(p, center, 200000.0, 222640.0, .Meters)
+    let q = Point { lon: 0.7, lat: 0.7 }
+    assert in_radius(q, Point { lon: 0.0, lat: 0.0 }, 111320.0, .Meters)
+    assert !in_radius(Point { lon: 0.8, lat: 0.8 }, Point { lon: 0.0, lat: 0.0 }, 111320.0, .Meters)
+    let r = ranges(Rect { min_lon: -0.001, min_lat: -0.001, max_lon: 0.001, max_lat: 0.001 })
+    assert r.len() > 0u64
+    let sc = encode(0.0, 0.0)
+    let hit = false
+    for z in r {
+        if sc >= z.lo && sc <= z.hi { hit = true }
+    }
+    assert hit
+}
+
+test "geo ranges cover box points" {
+    let center = Point { lon: 92.13535631768445, lat: 30.35976009871635 }
+    let r = box_rect(center, 56.429668700240484, 76.27951594766286, .Miles)
+    assert r.min_lon < 92.3 && r.max_lon > 92.3 && r.min_lat < 30.0 && r.max_lat > 30.0
+    let rs = ranges(r)
+    assert rs.len() > 0u64
+    let sc = 4016712860191047u64
+    let hit = false
+    for z in rs {
+        if sc >= z.lo && sc <= z.hi { hit = true }
+    }
+    assert hit
+}
