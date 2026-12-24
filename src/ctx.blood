@@ -6,6 +6,12 @@ pub struct Queued {
     pub args: Vec<Vec<u8>> = []
 }
 
+/// A session-local named, sorted field list for HIMPORT.
+pub struct Fieldset {
+    pub name: Vec<u8> = []
+    pub fields: Vec<Vec<u8>> = []
+}
+
 /// A key watched by a session.
 pub struct WatchKey {
     pub sid: u64
@@ -96,6 +102,8 @@ pub struct Session {
     pub sub_patterns: Vec<Vec<u8>> = []
     pub block_keys: Vec<Vec<u8>> = []
     pub block_args: Vec<Vec<u8>> = []
+    /// HIMPORT fieldsets prepared on this connection.
+    pub fieldsets: Vec<Fieldset> = []
     /// Flags.
     pub no_evict: bool = false
     pub no_touch: bool = false
@@ -122,6 +130,8 @@ pub struct Ctx {
     // Hot fields first, packed into the first cache line with the active database's hot header.
     pub prop_default: bool = false
     pub has_override: bool = false
+    /// Per-server pseudo-random state for HRANDFIELD and friends.
+    pub rng: u64 = 0x9e37_79b9_7f4a_7c15
     pub has_hooks: bool = false
     pub password_set: bool = false
     pub notify_flags: u32 = 0
@@ -160,7 +170,9 @@ pub struct Ctx {
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
-    Ctx { db: move db, start_ms: now_ms, now_ms, now_us: now_ms * 1000 }
+    let seed = now_ms.to_u64() ^ 0x9e37_79b9_7f4a_7c15u64
+    let rng = if seed == 0u64 { 0x9e37_79b9_7f4a_7c15u64 } else { seed }
+    Ctx { db: move db, start_ms: now_ms, now_ms, now_us: now_ms * 1000, rng }
 }
 
 /// Case-insensitive ASCII equality against a literal.

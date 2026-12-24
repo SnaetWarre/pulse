@@ -1,0 +1,194 @@
+namespace pulse.cmd_list
+
+priv fn new_db() -> pulse.db.Db {
+    pulse.db.Db.new(std.crypto.SipKey.from_bytes([11; 16]))
+}
+
+priv fn rq(args: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req)
+    assert step is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec(mut db, p, req, now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
+    let got = run(mut db, req, now)
+    assert std.bytes.eq(got.view_of(), want)
+}
+
+test "push pop pushx and markers" {
+    let db = new_db()
+    expect(mut db, rq(["LPUSH", "l", "a", "b", "c"]), 10, b":3\r\n")
+    expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 10, b"*3\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n")
+    expect(mut db, rq(["RPUSHX", "missing", "x"]), 10, b":0\r\n")
+    expect(mut db, rq(["EXISTS", "missing"]), 10, b":0\r\n")
+    expect(mut db, rq(["RPUSHX", "l", "d", "e"]), 10, b":5\r\n")
+    expect(mut db, rq(["LPUSHX", "l", "z"]), 10, b":6\r\n")
+    expect(mut db, rq(["LPOP", "l"]), 10, b"$1\r\nz\r\n")
+    expect(mut db, rq(["LPOP", "l", "2"]), 10, b"*2\r\n$1\r\nc\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["RPOP", "l", "0"]), 10, b"*0\r\n")
+    expect(mut db, rq(["RPOP", "l", "5"]), 10, b"*3\r\n$1\r\ne\r\n$1\r\nd\r\n$1\r\na\r\n")
+    expect(mut db, rq(["EXISTS", "l"]), 10, b":0\r\n")
+    expect(mut db, rq(["LPOP", "missing"]), 10, b"$-1\r\n")
+    expect(mut db, rq(["LPOP", "missing", "2"]), 10, b"*-1\r\n")
+    expect(mut db, rq(["LPOP", "missing", "0"]), 10, b"*-1\r\n")
+    expect(mut db, rq(["LPOP", "missing", "abc"]), 10, b"-ERR value is out of range, must be positive\r\n")
+    expect(mut db, rq(["LLEN", "l"]), 10, b":0\r\n")
+}
+
+test "lindex lset linsert lrem ltrim lpos" {
+    let db = new_db()
+    expect(mut db, rq(["RPUSH", "l", "a", "b", "c"]), 10, b":3\r\n")
+    expect(mut db, rq(["LINDEX", "l", "0"]), 10, b"$1\r\na\r\n")
+    expect(mut db, rq(["LINDEX", "l", "-1"]), 10, b"$1\r\nc\r\n")
+    expect(mut db, rq(["LINDEX", "l", "-4"]), 10, b"$-1\r\n")
+    expect(mut db, rq(["LINDEX", "missing", "abc"]), 10, b"$-1\r\n")
+    expect(mut db, rq(["LSET", "l", "1", "B"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["LSET", "l", "9", "B"]), 10, b"-ERR index out of range\r\n")
+    expect(mut db, rq(["LSET", "missing", "abc", "B"]), 10, b"-ERR no such key\r\n")
+    expect(mut db, rq(["LINSERT", "l", "after", "B", "C"]), 10, b":4\r\n")
+    expect(mut db, rq(["LINSERT", "l", "BEFORE", "zzz", "x"]), 10, b":-1\r\n")
+    expect(mut db, rq(["LINSERT", "l", "NOPE", "B", "x"]), 10, b"-ERR syntax error\r\n")
+    expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 10, b"*4\r\n$1\r\na\r\n$1\r\nB\r\n$1\r\nC\r\n$1\r\nc\r\n")
+    expect(mut db, rq(["RPUSH", "r", "a", "b", "a", "c", "a"]), 10, b":5\r\n")
+    expect(mut db, rq(["LREM", "r", "2", "a"]), 10, b":2\r\n")
+    expect(mut db, rq(["LRANGE", "r", "0", "-1"]), 10, b"*3\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\na\r\n")
+    expect(mut db, rq(["LREM", "r", "-1", "a"]), 10, b":1\r\n")
+    expect(mut db, rq(["LREM", "r", "0", "missing"]), 10, b":0\r\n")
+    expect(mut db, rq(["LTRIM", "l", "1", "-2"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 10, b"*2\r\n$1\r\nB\r\n$1\r\nC\r\n")
+    expect(mut db, rq(["LTRIM", "l", "9", "12"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["EXISTS", "l"]), 10, b":0\r\n")
+    expect(mut db, rq(["LTRIM", "missing", "0", "1"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["RPUSH", "p", "a", "b", "a", "c", "a"]), 10, b":5\r\n")
+    expect(mut db, rq(["LPOS", "p", "a"]), 10, b":0\r\n")
+    expect(mut db, rq(["LPOS", "p", "a", "RANK", "2"]), 10, b":2\r\n")
+    expect(mut db, rq(["LPOS", "p", "a", "RANK", "-1"]), 10, b":4\r\n")
+    expect(mut db, rq(["LPOS", "p", "a", "COUNT", "0"]), 10, b"*3\r\n:0\r\n:2\r\n:4\r\n")
+    expect(mut db, rq(["LPOS", "p", "a", "RANK", "-1", "COUNT", "2"]), 10, b"*2\r\n:4\r\n:2\r\n")
+    expect(mut db, rq(["LPOS", "p", "a", "MAXLEN", "2"]), 10, b":0\r\n")
+    expect(mut db, rq(["LPOS", "p", "a", "RANK", "-1", "MAXLEN", "2"]), 10, b":4\r\n")
+    expect(mut db, rq(["LPOS", "p", "a", "RANK", "0"]), 10, b"-ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list\r\n")
+    expect(mut db, rq(["LPOS", "missing", "a"]), 10, b"$-1\r\n")
+    expect(mut db, rq(["LPOS", "missing", "a", "COUNT", "1"]), 10, b"*0\r\n")
+}
+
+test "moves with expired destination do not reuse stale Found" {
+    let db = new_db()
+    // The source is the newest key; the destination expires and is removed while looking it up.
+    expect(mut db, rq(["RPUSH", "dst", "old"]), 1000, b":1\r\n")
+    expect(mut db, rq(["PEXPIREAT", "dst", "1500"]), 1000, b":1\r\n")
+    expect(mut db, rq(["RPUSH", "src", "a"]), 1000, b":1\r\n")
+    expect(mut db, rq(["LMOVE", "src", "dst", "LEFT", "LEFT"]), 2000, b"$1\r\na\r\n")
+    expect(mut db, rq(["LRANGE", "dst", "0", "-1"]), 2000, b"*1\r\n$1\r\na\r\n")
+    expect(mut db, rq(["EXISTS", "src"]), 2000, b":0\r\n")
+    expect(mut db, rq(["RPUSH", "dst2", "old"]), 1000, b":1\r\n")
+    expect(mut db, rq(["PEXPIREAT", "dst2", "1500"]), 1000, b":1\r\n")
+    expect(mut db, rq(["RPUSH", "src2", "b"]), 1000, b":1\r\n")
+    expect(mut db, rq(["RPOPLPUSH", "src2", "dst2"]), 2000, b"$1\r\nb\r\n")
+    expect(mut db, rq(["LRANGE", "dst2", "0", "-1"]), 2000, b"*1\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["RPUSH", "dst3", "old"]), 1000, b":1\r\n")
+    expect(mut db, rq(["PEXPIREAT", "dst3", "1500"]), 1000, b":1\r\n")
+    expect(mut db, rq(["RPUSH", "src3", "x", "y"]), 1000, b":2\r\n")
+    expect(mut db, rq(["LMOVEM", "src3", "dst3", "LEFT", "RIGHT", "COUNT", "2", "BULK"]), 2000, b"*2\r\n$1\r\nx\r\n$1\r\ny\r\n")
+    expect(mut db, rq(["LRANGE", "dst3", "0", "-1"]), 2000, b"*2\r\n$1\r\nx\r\n$1\r\ny\r\n")
+    expect(mut db, rq(["EXISTS", "src3"]), 2000, b":0\r\n")
+}
+
+test "lmove rpoplpush lmovem lmpop" {
+    let db = new_db()
+    expect(mut db, rq(["RPUSH", "src", "a", "b", "c", "d"]), 10, b":4\r\n")
+    expect(mut db, rq(["LMOVE", "src", "dst", "LEFT", "RIGHT"]), 10, b"$1\r\na\r\n")
+    expect(mut db, rq(["RPOPLPUSH", "src", "dst"]), 10, b"$1\r\nd\r\n")
+    expect(mut db, rq(["LRANGE", "dst", "0", "-1"]), 10, b"*2\r\n$1\r\nd\r\n$1\r\na\r\n")
+    expect(mut db, rq(["LMOVE", "missing", "wrong", "LEFT", "LEFT"]), 10, b"$-1\r\n")
+    expect(mut db, rq(["LMOVE", "src", "src", "LEFT", "RIGHT"]), 10, b"$1\r\nb\r\n")
+    expect(mut db, rq(["LRANGE", "src", "0", "-1"]), 10, b"*2\r\n$1\r\nc\r\n$1\r\nb\r\n")
+    // LMOVEM: OBO reverses on LEFT->LEFT; BULK keeps source order.
+    expect(mut db, rq(["DEL", "m", "md"]), 10, b":0\r\n")
+    expect(mut db, rq(["RPUSH", "m", "1", "2", "3", "4"]), 10, b":4\r\n")
+    expect(mut db, rq(["LMOVEM", "m", "md", "LEFT", "LEFT", "COUNT", "2", "OBO"]), 10, b"*2\r\n$1\r\n2\r\n$1\r\n1\r\n")
+    expect(mut db, rq(["LRANGE", "m", "0", "-1"]), 10, b"*2\r\n$1\r\n3\r\n$1\r\n4\r\n")
+    expect(mut db, rq(["LMOVEM", "m", "md", "RIGHT", "RIGHT", "COUNT", "5", "BULK"]), 10, b"*2\r\n$1\r\n3\r\n$1\r\n4\r\n")
+    expect(mut db, rq(["LRANGE", "md", "0", "-1"]), 10, b"*4\r\n$1\r\n2\r\n$1\r\n1\r\n$1\r\n3\r\n$1\r\n4\r\n")
+    expect(mut db, rq(["RPUSH", "e", "a", "b"]), 10, b":2\r\n")
+    expect(mut db, rq(["LMOVEM", "e", "md", "LEFT", "RIGHT", "EXACTLY", "5", "BULK"]), 10, b"*-1\r\n")
+    expect(mut db, rq(["LMOVEM", "e", "md", "LEFT", "RIGHT", "COUNT", "0", "BULK"]), 10, b"-ERR count should be greater than 0\r\n")
+    expect(mut db, rq(["LMOVEM", "e", "md", "LEFT", "RIGHT", "COUNT", "1"]), 10, b"-ERR syntax error\r\n")
+    // LMPOP chooses the first non-empty key and respects COUNT.
+    expect(mut db, rq(["RPUSH", "l1", "a", "b", "c"]), 10, b":3\r\n")
+    expect(mut db, rq(["LMPOP", "2", "missing", "l1", "RIGHT", "COUNT", "2"]), 10, b"*2\r\n$2\r\nl1\r\n*2\r\n$1\r\nc\r\n$1\r\nb\r\n")
+    expect(mut db, rq(["LMPOP", "2", "missing", "missing2", "LEFT"]), 10, b"*-1\r\n")
+    expect(mut db, rq(["LMPOP", "0", "LEFT"]), 10, b"-ERR wrong number of arguments for 'lmpop' command\r\n")
+    expect(mut db, rq(["LMPOP", "1", "l1", "LEFT", "COUNT", "0"]), 10, b"-ERR count should be greater than 0\r\n")
+}
+
+test "blocking list commands set block state and parse timeout" {
+    let db = new_db()
+    let req = rq(["BLPOP", "q1", "q2", "0.05"])
+    let p = pulse.resp.Parser.new()
+    assert p.next(req) is .Ready
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, 1000, mut out)
+    assert ses.blocked
+    assert ses.block_keys.len() == 2u64
+    assert ses.block_deadline_ms == 1050i64
+    assert out.len() == 0u64
+    pulse.cmd.give_back(mut ctx, mut db)
+    // A non-empty list returns immediately, and a bad timeout is an error.
+    expect(mut db, rq(["RPUSH", "q", "x"]), 1000, b":1\r\n")
+    expect(mut db, rq(["BRPOP", "q", "1"]), 1000, b"*2\r\n$1\r\nq\r\n$1\r\nx\r\n")
+    expect(mut db, rq(["BLPOP", "q", "-1"]), 1000, b"-ERR timeout is negative\r\n")
+    expect(mut db, rq(["BLPOP", "q", "inf"]), 1000, b"-ERR timeout is out of range\r\n")
+    expect(mut db, rq(["BLMOVE", "q", "d", "LEFT", "LEFT", "abc"]), 1000, b"-ERR timeout is not a float or out of range\r\n")
+}
+
+test "list encoding tracks large values and removals" {
+    let db = new_db()
+    let mut_big = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 8190 {
+        mut_big.push_byte('a')
+        i += 1
+    }
+    let req = std.bytes.Bytes.new()
+    req.push_str("*3\r\n$5\r\nRPUSH\r\n$1\r\nl\r\n$8190\r\n")
+    req.push_bytes(mut_big.view_of())
+    req.push_str("\r\n")
+    let _ = run(mut db, req.view_of(), 10)
+    expect(mut db, rq(["OBJECT", "ENCODING", "l"]), 10, b"$9\r\nquicklist\r\n")
+    // Removing the huge item makes it compact again.
+    expect(mut db, rq(["RPUSH", "l", "x"]), 10, b":2\r\n")
+    expect(mut db, rq(["LTRIM", "l", "1", "1"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["OBJECT", "ENCODING", "l"]), 10, b"$8\r\nlistpack\r\n")
+}
+
+test "list storage rejects wrong types" {
+    let db = new_db()
+    expect(mut db, rq(["SET", "s", "v"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["LPUSH", "s", "a"]), 10, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["LPUSHX", "s", "a"]), 10, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["LINDEX", "s", "abc"]), 10, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+    expect(mut db, rq(["LPOS", "s", "a"]), 10, b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n")
+}
