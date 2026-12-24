@@ -254,7 +254,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
                                         conns.push(conn_dead())
                                     }
                                     let nc = conn_new(fd)
-                                    nc.session = ctx.new_session(fd, sock_text(fd, false, "127.0.0.1:0"), sock_text(fd, true, laddr))
+                                    nc.session = ctx.new_session(fd, sock_text(fd, false, "?:0"), sock_text(fd, true, laddr))
                                     conns[fd.to_u64()] = move nc
                                     client_count += 1
                                 } else {
@@ -689,7 +689,7 @@ priv const PROTECTED: str = "-DENIED Redis is running in protected mode because 
 /// Why a client that just connected can't stay, or nothing.
 priv fn refusal(mut ctx: pulse.ctx.Ctx, fd: i32, clients: u64) -> Option<str> needs { std.os.Libc } {
     let full = clients >= ctx.max_clients
-    if !full && (ctx.password_set || sock_text(fd, false, "127.").starts_with("127.") || (ctx.config_get(b"protected-mode") ?? "yes") == "no") { return .None }
+    if !full && (ctx.password_set || sock_text(fd, false, "").starts_with("127.") || (ctx.config_get(b"protected-mode") ?? "yes") == "no") { return .None }
     ctx.refused += 1
     .Some(if full { "-ERR max number of clients reached\r\n" } else { PROTECTED })
 }

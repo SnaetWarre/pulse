@@ -1930,6 +1930,17 @@ def protected_mode(ctx):
                 if address:
                     with Conn(address, port) as far:
                         ctx.check("denied", far.read_reply_raw()[0].startswith(b"-DENIED Redis is running in protected mode"), "no password")
+                    # One that hung up before it was accepted has no address any more. What it sent must not run.
+                    proc.send_signal(signal.SIGSTOP)
+                    for i in range(5):
+                        gone = socket.create_connection((address, port))
+                        gone.sendall(resp("SET", f"sneaked:{i}", "1"))
+                        gone.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        gone.close()
+                    proc.send_signal(signal.SIGCONT)
+                    time.sleep(0.2)
+                    ctx.check("denied", c.command("DBSIZE")[0] == b":0\r\n", "nothing written")
+                    c.command("CONFIG", "RESETSTAT")
                     c.command("CONFIG", "SET", "protected-mode", "no")
                     with Conn(address, port) as far:
                         ctx.check("allowed", far.command("PING")[0] == b"+PONG\r\n", "protected-mode no")
@@ -1940,7 +1951,7 @@ def protected_mode(ctx):
                 refused = lambda: int(re.search(rb"rejected_connections:(\d+)", c.command("INFO", "stats")[1][1])[1])
                 wait_until(lambda: c.command("INFO", "clients")[1][1].count(b"connected_clients:1\r") == 1)
                 before = refused()
-                ctx.check("counted", before == (1 if address else 0), f"{before}")
+                ctx.check("counted", before == 0, f"{before}")
                 with Conn("127.0.0.1", port) as second, Conn("127.0.0.1", port) as third:
                     ctx.check("counted", third.read_reply_raw()[0] == b"-ERR max number of clients reached\r\n" and refused() == before + 1, "maxclients")
                 c.command("CONFIG", "RESETSTAT")

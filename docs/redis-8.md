@@ -143,6 +143,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `aclfile`, `unixsocket`, `tls-port`, `user`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default. `CONFIG REWRITE` is missing.
 - `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
 - With `protected-mode`, clients from other machines get a shorter `DENIED` message.
+- `CONFIG GET dir` keeps symbolic links as they were given.
 - `--port 0` picks a free port. Redis refuses to start.
 - Redis checks a few values more at startup: `array-slice-size`, `proc-title-template` and `locale-collate`.
 - A client with `MONITOR` that falls more than 32 MiB behind is disconnected, as a subscriber is. Redis has no limit for it by default.

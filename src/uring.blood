@@ -121,7 +121,7 @@ priv fn serve_uring(
                         conns.push(conn_dead())
                     }
                     let nc = conn_new(fd)
-                    nc.session = ctx.new_session(fd, sock_text(fd, false, "127.0.0.1:0"), sock_text(fd, true, laddr))
+                    nc.session = ctx.new_session(fd, sock_text(fd, false, "?:0"), sock_text(fd, true, laddr))
                     conns[fd.to_u64()] = move nc
                     client_count += 1
                     queue_send(mut touched, mut conns[fd.to_u64()])
