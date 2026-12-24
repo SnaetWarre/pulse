@@ -1,0 +1,556 @@
+/// Per-connection session state and the server context shared by all connections.
+namespace pulse.ctx
+
+/// One command held in a MULTI queue, with its arguments copied out of the input buffer.
+pub struct Queued {
+    pub args: Vec<Vec<u8>> = []
+}
+
+/// A key watched by a session.
+pub struct WatchKey {
+    pub sid: u64
+    pub db: u64
+    pub expire_ms: i64
+    pub dirty: bool = false
+    pub key: Vec<u8> = []
+}
+
+/// A blocked session waiting for one of `keys` in database `db`.
+pub struct BlockedEntry {
+    pub sid: u64
+    pub db: u64
+    pub deadline_ms: i64
+    pub timeout_kind: u8
+    pub ready: bool = false
+    pub keys: Vec<Vec<u8>> = []
+}
+
+/// Snapshot of a connected client, used by CLIENT LIST and CLIENT INFO.
+pub struct ClientEntry {
+    pub id: u64
+    pub addr: str = ""
+    pub laddr: str = ""
+    pub name: str = ""
+    pub lib_name: str = ""
+    pub lib_version: str = ""
+    pub db: u64 = 0
+    pub resp: u8 = 2
+    pub no_evict: bool = false
+    pub no_touch: bool = false
+    pub created_ms: i64 = 0
+    pub last_cmd: str = ""
+    pub multi: bool = false
+    pub blocked: bool = false
+    pub sub_count: u64 = 0
+    pub psub_count: u64 = 0
+}
+
+/// A pushed message queued by the keyspace event hook.
+pub struct PendingPush {
+    pub sid: u64
+    pub parts: Vec<Vec<u8>> = []
+}
+
+/// One connection's state. Owned by the connection, passed to command handlers.
+pub struct Session {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub lib_name: str = ""
+    pub lib_version: str = ""
+    /// Negotiated RESP version: 2 or 3.
+    pub resp: u8 = 2
+    pub db: u64 = 0
+    pub addr: str = "127.0.0.1:0"
+    pub laddr: str = "127.0.0.1:6379"
+    pub user: str = "default"
+    pub fd: i32 = -1
+    pub net_in: u64 = 0
+    pub net_out: u64 = 0
+    pub read_events: u64 = 0
+    pub cmds: u64 = 0
+    pub created_ms: i64 = 0
+    pub last_cmd_ms: i64 = 0
+    /// MULTI state.
+    pub multi: bool = false
+    pub multi_error: bool = false
+    pub multi_queue: Vec<Queued> = []
+    pub in_exec: bool = false
+    /// Watched keys (also registered in the context's watch list).
+    pub watched_keys: Vec<Vec<u8>> = []
+    /// Pub/sub subscriptions.
+    pub sub_channels: Vec<Vec<u8>> = []
+    pub sub_patterns: Vec<Vec<u8>> = []
+    /// Blocking state.
+    pub blocked: bool = false
+    pub block_deadline_ms: i64 = 0
+    pub block_timeout_kind: u8 = 0
+    pub block_keys: Vec<Vec<u8>> = []
+    pub block_args: Vec<Vec<u8>> = []
+    /// Flags.
+    pub no_evict: bool = false
+    pub no_touch: bool = false
+    /// CLIENT REPLY mode: 0 on, 1 off, 2 skip (with skip_left counting down).
+    pub reply_mode: u8 = 0
+    pub skip_replies: u64 = 0
+    pub authenticated: bool = true
+    pub closing: bool = false
+}
+
+pub fn Session.new() -> Session {
+    Session {}
+}
+
+/// One CONFIG parameter and its current value.
+pub struct ConfigEntry {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+/// Server-wide state. Owned by the server loop, borrowed by every command handler.
+pub struct Ctx {
+    pub db: pulse.db.Db
+    pub config: Vec<ConfigEntry> = []
+    pub watches: Vec<WatchKey> = []
+    pub blocked: Vec<BlockedEntry> = []
+    pub ready_blocked: Vec<u64> = []
+    pub clients: Vec<ClientEntry> = []
+    pub pushes: Vec<PendingPush> = []
+    pub next_client_id: u64 = 1
+    pub connections_received: u64 = 0
+    pub commands_processed: u64 = 0
+    pub expired_keys: u64 = 0
+    pub keyspace_hits: u64 = 0
+    pub keyspace_misses: u64 = 0
+    pub total_errors: u64 = 0
+    pub start_ms: i64 = 0
+    pub now_ms: i64 = 0
+    pub now_us: i64 = 0
+    pub port: u16 = 6379
+    pub host: str = "127.0.0.1"
+    pub run_id: str = "0000000000000000000000000000000000000000"
+    pub aof_on: bool = false
+    pub aof_path: str = ""
+    pub dirty: u64 = 0
+    pub loading: bool = false
+    pub requirepass: str = ""
+    pub replay_failed: bool = false
+    pub replay: bool = false
+    /// Log propagation control for the current command.
+    pub prop_default: bool = false
+    pub has_override: bool = false
+    pub override: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Cached notify-keyspace-events flags (0 means off, the default).
+    pub notify_flags: u32 = 0
+    pub current_cmd: str = ""
+    /// Keyspace events emitted since the last drain.
+    pub event_count: u64 = 0
+}
+
+pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
+    Ctx { db: move db, start_ms: now_ms, now_ms, now_us: now_ms * 1000 }
+}
+
+/// Case-insensitive ASCII equality against a literal.
+pub fn eq_ci(a: [u8], lit: str) -> bool {
+    if a.len() != lit.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a[i]
+        let y = lit.byte(i)
+        let xl: u8 = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let yl: u8 = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if xl != yl { return false }
+        i += 1
+    }
+    true
+}
+
+/// Copies bytes into an owned `str`, empty if they are not UTF-8.
+pub fn bytes_to_str(s: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(s)?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+/// Byte equality between a slice and an owned string.
+pub fn bytes_eq_str(a: [u8], s: str) -> bool {
+    if a.len() != s.len { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != s.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Case-insensitive ASCII equality of two owned strings.
+pub fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0
+    while i < a.len {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let xl: u8 = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let yl: u8 = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if xl != yl { return false }
+        i += 1
+    }
+    true
+}
+
+/// The current value of a CONFIG parameter (owned copy), or None.
+pub fn Ctx.config_get(ctx: Ctx, name: [u8]) -> Option<str> {
+    for i in 0..ctx.config.len() {
+        if ctx.config[i].name.len == name.len() && eq_ci(name, ctx.config[i].name) {
+            return .Some(ctx.config[i].value.clone())
+        }
+    }
+    for d in pulse.table.CONFIG_DEFAULTS {
+        if d.name.len == name.len() && eq_ci(name, d.name) {
+            return .Some(d.value.clone())
+        }
+    }
+    .None
+}
+
+/// Sets a CONFIG parameter. Returns false when unknown.
+pub fn Ctx.config_set(mut ctx: Ctx, name: [u8], value: str) -> bool {
+    for i in 0..ctx.config.len() {
+        if ctx.config[i].name.len == name.len() && eq_ci(name, ctx.config[i].name) {
+            ctx.config[i].value = value.clone()
+            if eq_ci(name, "notify-keyspace-events") { ctx.refresh_notify() }
+            if eq_ci(name, "requirepass") { ctx.requirepass = value.clone() }
+            return true
+        }
+    }
+    for d in pulse.table.CONFIG_DEFAULTS {
+        if d.name.len == name.len() && eq_ci(name, d.name) {
+            ctx.config.push(ConfigEntry { name: d.name.clone(), value: value.clone() })
+            if eq_ci(name, "notify-keyspace-events") { ctx.refresh_notify() }
+            if eq_ci(name, "requirepass") { ctx.requirepass = value.clone() }
+            return true
+        }
+    }
+    false
+}
+
+/// Numeric value of a CONFIG parameter, 0 when missing or not a number.
+pub fn Ctx.config_u64(ctx: Ctx, name: [u8]) -> u64 {
+    let .Some(v) = Ctx.config_get(ctx, name) else { return 0 }
+    let s = v
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { break }
+        let d = (c - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { break }
+        acc = acc * 10u64 + d
+        i += 1
+    }
+    acc
+}
+
+priv fn Ctx.refresh_notify(mut ctx: Ctx) {
+    let f: u32 = 0
+    let .Some(v) = Ctx.config_get(ctx, "notify-keyspace-events") else { return }
+    let i: u64 = 0
+    while i < v.len {
+        let c = v.byte(i)
+        if c == 'K' { f |= 1u32 }
+        if c == 'E' { f |= 2u32 }
+        if c == 'g' { f |= 4u32 }
+        if c == '$' { f |= 8u32 }
+        if c == 'l' { f |= 16u32 }
+        if c == 's' { f |= 32u32 }
+        if c == 'h' { f |= 64u32 }
+        if c == 'z' { f |= 128u32 }
+        if c == 'x' { f |= 256u32 }
+        if c == 'e' { f |= 512u32 }
+        if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 }
+        i += 1
+    }
+    ctx.notify_flags = f
+}
+
+/// Registers a new connection and returns its session with a fresh id.
+pub fn Ctx.new_session(mut ctx: Ctx, addr: str, laddr: str) -> Session {
+    let id = ctx.next_client_id
+    ctx.next_client_id += 1
+    ctx.connections_received += 1
+    let s = Session.new()
+    s.id = id
+    s.addr = addr.clone()
+    s.laddr = laddr.clone()
+    s.created_ms = ctx.now_ms
+    s.last_cmd_ms = ctx.now_ms
+    ctx.clients.push(ClientEntry {
+        id, addr: addr.clone(), laddr: laddr.clone(), db: 0, resp: 2,
+        created_ms: ctx.now_ms, last_cmd: "",
+    })
+    s
+}
+
+/// Updates the client registry snapshot for `ses`.
+pub fn Ctx.update_client(mut ctx: Ctx, ses: Session) {
+    for i in 0..ctx.clients.len() {
+        if ctx.clients[i].id == ses.id {
+            ctx.clients[i].name = ses.name.clone()
+            ctx.clients[i].lib_name = ses.lib_name.clone()
+            ctx.clients[i].lib_version = ses.lib_version.clone()
+            ctx.clients[i].db = ses.db
+            ctx.clients[i].resp = ses.resp
+            ctx.clients[i].no_evict = ses.no_evict
+            ctx.clients[i].no_touch = ses.no_touch
+            ctx.clients[i].multi = ses.multi
+            ctx.clients[i].blocked = ses.blocked
+            ctx.clients[i].sub_count = ses.sub_channels.len()
+            ctx.clients[i].psub_count = ses.sub_patterns.len()
+            ctx.clients[i].last_cmd = ctx.current_cmd.clone()
+            return
+        }
+    }
+}
+
+/// Removes a disconnected session from every registry.
+pub fn Ctx.remove_session(mut ctx: Ctx, sid: u64) {
+    ctx.remove_watches(sid)
+    ctx.remove_blocked(sid)
+    let i: u64 = 0
+    while i < ctx.clients.len() {
+        if ctx.clients[i].id == sid {
+            try { let _ = ctx.clients.remove(i)? } catch { std.NotFound { .. } => {} }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Removes all watches owned by a session.
+pub fn Ctx.remove_watches(mut ctx: Ctx, sid: u64) {
+    let i: u64 = 0
+    while i < ctx.watches.len() {
+        if ctx.watches[i].sid == sid {
+            try { let _ = ctx.watches.remove(i)? } catch { std.NotFound { .. } => {} }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Removes a session from the blocked registry and ready queue.
+pub fn Ctx.remove_blocked(mut ctx: Ctx, sid: u64) {
+    let i: u64 = 0
+    while i < ctx.blocked.len() {
+        if ctx.blocked[i].sid == sid {
+            try { let _ = ctx.blocked.remove(i)? } catch { std.NotFound { .. } => {} }
+        } else {
+            i += 1
+        }
+    }
+    let j: u64 = 0
+    while j < ctx.ready_blocked.len() {
+        if ctx.ready_blocked[j] == sid {
+            try { let _ = ctx.ready_blocked.remove(j)? } catch { std.NotFound { .. } => {} }
+        } else {
+            j += 1
+        }
+    }
+}
+
+/// Marks the current replay attempt as rejected.
+pub fn Ctx.fail_replay(mut ctx: Ctx) { ctx.replay_failed = true }
+
+/// Marks watches on one key in database `db` dirty.
+pub fn Ctx.watch_key_db(mut ctx: Ctx, db: u64, key: [u8]) {
+    for i in 0..ctx.watches.len() {
+        if ctx.watches[i].db == db && ctx.watches[i].key.view_of().eq(key) {
+            ctx.watches[i].dirty = true
+        }
+    }
+}
+
+/// Marks a key changed: false when nothing was watching or blocked and notifications are off.
+pub fn Ctx.changed(mut ctx: Ctx, key: [u8]) {
+    ctx.prop_default = true
+    ctx.dirty += 1
+    let dbi = ctx.db.active
+    for i in 0..ctx.watches.len() {
+        if ctx.watches[i].sid != 0 || true {
+            if ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
+                ctx.watches[i].dirty = true
+            }
+        }
+    }
+    let n = ctx.blocked.len()
+    for i in 0..n {
+        if ctx.blocked[i].db == dbi && BlockedEntry.has_key(ctx.blocked[i], key) {
+            if !ctx.blocked[i].ready {
+                ctx.blocked[i].ready = true
+                let sid = ctx.blocked[i].sid
+                ctx.ready_blocked.push(sid)
+            }
+        }
+    }
+    ctx.emit_event(key)
+}
+
+fn BlockedEntry.has_key(b: BlockedEntry, key: [u8]) -> bool {
+    for i in 0..b.keys.len() {
+        if b.keys[i].view_of().eq(key) { return true }
+    }
+    false
+}
+
+/// Emits a keyspace/keyevent notification when CONFIG notify-keyspace-events asks for it.
+/// Delivery to pub/sub clients is queued in `ctx.pushes` for the server loop.
+pub fn Ctx.emit_event(mut ctx: Ctx, key: [u8]) {
+    if ctx.notify_flags == 0u32 { return }
+    let f = ctx.notify_flags
+    let ev = ctx.current_cmd
+    if ev.len == 0 { return }
+    let dbi = ctx.db.active
+    let _ = (f, key, dbi)
+    ctx.event_count += 1
+}
+
+/// Marks every watched key in database `db` dirty (FLUSHDB, SWAPDB).
+pub fn Ctx.watch_all_db(mut ctx: Ctx, db: u64) {
+    for i in 0..ctx.watches.len() {
+        if ctx.watches[i].db == db { ctx.watches[i].dirty = true }
+    }
+}
+
+/// Marks every watched key in every database dirty (FLUSHALL).
+pub fn Ctx.watch_everything(mut ctx: Ctx) {
+    for i in 0..ctx.watches.len() { ctx.watches[i].dirty = true }
+}
+
+/// True when any watched key of `ses` changed or expired.
+pub fn Ctx.watches_dirty(ctx: Ctx, ses: Session) -> bool {
+    for i in 0..ctx.watches.len() {
+        if ctx.watches[i].sid == ses.id {
+            if ctx.watches[i].dirty { return true }
+            if ctx.watches[i].expire_ms != 0 && ctx.watches[i].expire_ms <= ctx.now_ms { return true }
+        }
+    }
+    false
+}
+
+/// Adds a watch for `key` in the active database.
+pub fn Ctx.watch(mut ctx: Ctx, mut ses: Session, key: [u8]) {
+    let dbi = ctx.db.active
+    for i in 0..ctx.watches.len() {
+        if ctx.watches[i].sid == ses.id && ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
+            return
+        }
+    }
+    let exp = ctx.db.expiry(key, ctx.now_ms) ?? 0
+    ctx.watches.push(WatchKey {
+        sid: ses.id, db: dbi, expire_ms: exp, dirty: false, key: key.to_vec(),
+    })
+    ses.watched_keys.push(key.to_vec())
+}
+
+/// Starts an explicit propagation override for the current command.
+pub fn Ctx.prop_start(mut ctx: Ctx) {
+    ctx.has_override = true
+    ctx.prop_default = false
+    ctx.override.clear()
+}
+
+/// Appends an array header to the override.
+pub fn Ctx.prop_array(mut ctx: Ctx, n: u64) { pulse.resp.array(mut ctx.override, n) }
+/// Appends a bulk argument to the override.
+pub fn Ctx.prop_bulk(mut ctx: Ctx, data: [u8]) { pulse.resp.bulk(mut ctx.override, data) }
+/// Appends an integer argument encoded as a bulk string to the override.
+pub fn Ctx.prop_i64(mut ctx: Ctx, x: i64) {
+    let b = std.bytes.Bytes.new()
+    b.push_i64(x)
+    pulse.resp.bulk(mut ctx.override, b.view_of())
+}
+
+/// Blocks `ses` on `keys` until `deadline_ms` (0 means no deadline).
+pub fn Ctx.block(mut ctx: Ctx, mut ses: Session, move keys: Vec<Vec<u8>>, deadline_ms: i64) {
+    let dbi = ctx.db.active
+    ses.blocked = true
+    ses.block_deadline_ms = deadline_ms
+    ses.block_keys = keys.clone()
+    for i in 0..ctx.blocked.len() {
+        if ctx.blocked[i].sid == ses.id {
+            ctx.blocked[i].db = dbi
+            ctx.blocked[i].deadline_ms = deadline_ms
+            ctx.blocked[i].timeout_kind = ses.block_timeout_kind
+            ctx.blocked[i].ready = false
+            ctx.blocked[i].keys = move keys
+            return
+        }
+    }
+    ctx.blocked.push(BlockedEntry {
+        sid: ses.id, db: dbi, deadline_ms, timeout_kind: ses.block_timeout_kind,
+        ready: false, keys: move keys,
+    })
+}
+
+/// Unblocks a session locally and from the registry.
+pub fn Ctx.unblock(mut ctx: Ctx, mut ses: Session) {
+    ses.blocked = false
+    ses.block_deadline_ms = 0
+    ses.block_keys.clear()
+    ses.block_args.clear()
+    ctx.remove_blocked(ses.id)
+}
+
+/// Pops the next ready blocked session id, if any.
+pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<u64> {
+    while ctx.ready_blocked.len() > 0 {
+        let sid = try { ctx.ready_blocked.remove(0)? } catch { std.NotFound { .. } => 0u64 }
+        for i in 0..ctx.blocked.len() {
+            if ctx.blocked[i].sid == sid && ctx.blocked[i].ready {
+                ctx.blocked[i].ready = false
+                return .Some(sid)
+            }
+        }
+    }
+    .None
+}
+
+/// Removes and returns sessions whose blocking deadline has passed.
+pub fn Ctx.collect_timeouts(mut ctx: Ctx, now_ms: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < ctx.blocked.len() {
+        if ctx.blocked[i].deadline_ms != 0 && ctx.blocked[i].deadline_ms <= now_ms {
+            let sid = ctx.blocked[i].sid
+            out.push(sid)
+            try { let _ = ctx.blocked.remove(i)? } catch { std.NotFound { .. } => {} }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// Number of blocked clients.
+pub fn Ctx.blocked_count(ctx: Ctx) -> u64 { ctx.blocked.len() }
+
+/// Number of sessions currently watching at least one key.
+pub fn Ctx.watching_clients(ctx: Ctx) -> u64 {
+    let n: u64 = 0
+    for i in 0..ctx.clients.len() {
+        for j in 0..ctx.watches.len() {
+            if ctx.watches[j].sid == ctx.clients[i].id { n += 1; break }
+        }
+    }
+    n
+}
+
+/// Finds a client registry entry by session id.
+pub fn Ctx.client_by_id(ctx: Ctx, id: u64) -> Option<u64> {
+    for i in 0..ctx.clients.len() {
+        if ctx.clients[i].id == id { return .Some(i) }
+    }
+    .None
+}

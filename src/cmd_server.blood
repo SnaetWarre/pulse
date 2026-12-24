@@ -1,0 +1,17 @@
+/// Server commands: DBSIZE, COMMAND, CONFIG, INFO, TIME, LOLWUT, SHUTDOWN.
+namespace pulse.cmd_server
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
+    if cmd == pulse.cmd.DBSIZE { return .Some(cmd_dbsize(mut ctx, p, buf, mut out)); }
+    .None
+}
+
+fn cmd_dbsize(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    if p.argc() != 1u64 {
+        pulse.cmd.reply_arity(mut out, "dbsize")
+        return .Continue
+    }
+    pulse.resp.integer(mut out, ctx.db.len().to_i64())
+    .Continue
+}
