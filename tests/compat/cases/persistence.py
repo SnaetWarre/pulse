@@ -88,7 +88,7 @@ def _aof_restart_custom(worker):
             rr = cr.read_reply(timeout=2.0)
             ok, detail = harness.compare_replies(
                 rt, rr,
-                near(3000, "TTL after restart counts wall-clock seconds elapsed"))
+                near(1, "TTL after restart counts wall-clock seconds elapsed"))
             if not ok:
                 raise CaseFailure(
                     "differential mismatch at 'main TTL expiring'",

@@ -1,5 +1,6 @@
 from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
                      silent, unordered, near, shape, member_of, raw_bulk)
+from harness import picks
 
 FAMILY = "module"
 
@@ -130,8 +131,9 @@ def build():
             "VRANDMEMBER count returns random order")),
         cmd("VRANDMEMBER", "v", "10", cmp=unordered(
             "VRANDMEMBER count above size returns all in random order")),
-        cmd("VRANDMEMBER", "v", "-3", cmp=shape(
-            "VRANDMEMBER negative count returns random members with repeats")),
+        cmd("VRANDMEMBER", "v", "-3", cmp=picks(
+            ["a", "b", "c"],
+            "VRANDMEMBER negative count returns random members with repeats", repeats=True)),
         cmd("VRANDMEMBER", "v", "0"),
         cmd("VRANDMEMBER", "v", "abc"),
         cmd("VRANDMEMBER", "v", "1", "BOGUS"),

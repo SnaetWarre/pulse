@@ -1,5 +1,6 @@
 from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
                      silent, unordered, near, shape, member_of, raw_bulk)
+from harness import picks
 
 FAMILY = "hashes"
 
@@ -106,14 +107,17 @@ def build():
             "HRANDFIELD with count returns fields in random order", recursive=True)),
         cmd("HRANDFIELD", "h", "10", cmp=unordered(
             "HRANDFIELD with count larger than size is random order")),
-        cmd("HRANDFIELD", "h", "-5", cmp=shape(
-            "HRANDFIELD with negative count returns 5 random fields with repeats")),
+        cmd("HRANDFIELD", "h", "-5", cmp=picks(
+            ["a", "b", "c"],
+            "HRANDFIELD with negative count returns 5 random fields with repeats", repeats=True)),
         cmd("HRANDFIELD", "h", "3", "WITHVALUES", cmp=unordered(
             "HRANDFIELD WITHVALUES order is random", pairs=True)),
-        cmd("HRANDFIELD", "h", "1", "WITHVALUES", cmp=shape(
+        cmd("HRANDFIELD", "h", "1", "WITHVALUES", cmp=picks(
+            [("a", "1"), ("b", "2"), ("c", "3")],
             "HRANDFIELD 1 WITHVALUES picks a random field/value pair")),
-        cmd("HRANDFIELD", "h", "-3", "WITHVALUES", cmp=shape(
-            "HRANDFIELD negative WITHVALUES repeats random pairs")),
+        cmd("HRANDFIELD", "h", "-3", "WITHVALUES", cmp=picks(
+            [("a", "1"), ("b", "2"), ("c", "3")],
+            "HRANDFIELD negative WITHVALUES repeats random pairs", repeats=True)),
         cmd("HRANDFIELD", "h", "0"),
         cmd("HRANDFIELD", "h", "abc"),
         cmd("HRANDFIELD", "h", "1", "BOGUS"),

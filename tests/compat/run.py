@@ -194,10 +194,13 @@ def compute_score(results, all_names, family_commands, selected_families,
     for fam in all_fams:
         cmds = set(family_commands.get(fam, [])) & allowed_cmds
         cmd_pass = 0
+        failing = []
         for cmd in sorted(cmds):
             rs = results_by_cmd.get(cmd, [])
             if rs and all(x.status == "pass" for x in rs):
                 cmd_pass += 1
+            else:
+                failing.append(cmd)
         fam_results = results_by_fam.get(fam, [])
         case_pass = sum(1 for x in fam_results if x.status == "pass")
         fam_out[fam] = {
@@ -205,6 +208,7 @@ def compute_score(results, all_names, family_commands, selected_families,
             "commands_total": len(cmds),
             "cases_passing": case_pass,
             "cases_total": len(fam_results),
+            "commands_failing": failing,
         }
         total_cmd_pass += cmd_pass
         total_cmd += len(cmds)

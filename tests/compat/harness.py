@@ -389,31 +389,59 @@ def member_of(allowed, reason):
     return {"name": "member_of", "reason": reason, "allowed": allowed}
 
 
-def _canon(node):
-    tag, val = node
-    if tag == b"%" and val is not None:
-        pairs = sorted(_canon(k) + b"=>" + _canon(v) for k, v in val)
-        return b"%" + b"|".join(pairs)
-    if tag in (b"*", b"~", b">") and val is not None:
-        items = sorted(_canon(x) for x in val)
-        return tag + b"[" + b"|".join(items) + b"]"
-    if tag == b"|" and val is not None:
-        return b"|" + _canon((b"%", val))
-    return tag + b":" + repr(val).encode()
+def picks(allowed, reason, repeats=False):
+    """Random picks: the reference's structure and count, and only items from `allowed`, a list of
+    values or of tuples such as (field, value). Without `repeats` no item comes twice."""
+    _need_reason("picks", reason)
+    rows = [a if isinstance(a, tuple) else (a,) for a in allowed]
+    return {"name": "picks", "reason": reason, "repeats": repeats,
+            "allowed": {tuple(_to_bytes(v) for v in row) for row in rows}}
 
 
-def _canon_pairs(node):
+def _leaves(node):
+    tag, val = node
+    if isinstance(val, list):
+        shapes, values = [], []
+        for x in val:
+            s, v = _leaves(x)
+            shapes.append(s)
+            values += v
+        return (tag, tuple(shapes)), values
+    return (tag, val is None), [] if val is None else [_to_bytes(val)]
+
+
+def _picks_ok(node, spec):
+    values = _leaves(node)[1]
+    width = len(next(iter(spec["allowed"])))
+    rows = [tuple(values[i:i + width]) for i in range(0, len(values), width)]
+    return all(r in spec["allowed"] for r in rows) and (
+        spec["repeats"] or len(set(rows)) == len(rows))
+
+
+def _canon(node, top=True):
+    """Text form that ignores the order of the outermost aggregate only."""
     tag, val = node
     if tag == b"%" and val is not None:
-        pairs = sorted(_canon(k) + b"=>" + _canon(v) for k, v in val)
-        return b"%" + b"|".join(pairs)
+        items = [_canon(k, False) + b"=>" + _canon(v, False) for k, v in val]
+    elif tag in (b"*", b"~", b">") and val is not None:
+        items = [_canon(x, False) for x in val]
+    else:
+        return tag + b":" + repr(val).encode()
+    return tag + b"[" + b"|".join(sorted(items) if top else items) + b"]"
+
+
+def _canon_pairs(node, recursive):
+    tag, val = node
+    inner = _canon_recursive if recursive else (lambda x: _canon(x, False))
+    if tag == b"%" and val is not None:
+        return b"%" + b"|".join(sorted(inner(k) + b"=>" + inner(v) for k, v in val))
     if tag in (b"*",) and val is not None:
         # Flat [field, value, field, value...] array as in RESP2 HGETALL.
         if len(val) % 2 != 0:
             return None
         pairs = []
         for i in range(0, len(val), 2):
-            pairs.append(_canon(val[i]) + b"=>" + _canon(val[i + 1]))
+            pairs.append(inner(val[i]) + b"=>" + inner(val[i + 1]))
         pairs.sort()
         return b"pair-array[" + b"|".join(pairs) + b"]"
     return None
@@ -431,11 +459,40 @@ def _canon_recursive(node):
     return _canon(node)
 
 
+_NAMES = re.compile(rb"(?m)^# .*|[A-Za-z_][\w.\-]*(?=[=:])")
+_BINARY = re.compile(rb"[^\t\r\n -~]")
+_HEX = re.compile(rb"[0-9a-f]+")
+_RUN_ID = re.compile(rb"[0-9a-f]{40}")
+# One line per command or error, in no order: only their field names count.
+_STAT = re.compile(rb"(?m)^(cmdstat|errorstat|latency_percentiles_usec)_[^:]*:")
+_WORD = re.compile(rb"[A-Za-z][A-Za-z_.\- ]*")
+
+
+def _text_shape_equal(a, b):
+    """Same field names in the same order, and the same words where the text is only words."""
+    if a is None or b is None or not a or not b:
+        return a == b
+    if _BINARY.search(a) or _BINARY.search(b):
+        return len(a) == len(b)
+    if len(a) == len(b) and _HEX.fullmatch(a) and _HEX.fullmatch(b):
+        return True
+    if _WORD.fullmatch(a) or _WORD.fullmatch(b):
+        return a == b
+    return _names(a) == _names(b)
+
+
+def _names(text):
+    names = _NAMES.findall(_STAT.sub(rb"\1:", text))
+    return list(dict.fromkeys(names)) if _STAT.search(text) else names
+
+
 def _shape_equal(a, b):
     ta, va = a
     tb, vb = b
     if ta != tb:
         return False
+    if ta in (b"-", b"+"):
+        return _RUN_ID.sub(b"", va) == _RUN_ID.sub(b"", vb)
     if ta in (b"*", b"~", b">"):
         if va is None or vb is None:
             return va is None and vb is None
@@ -457,7 +514,7 @@ def _shape_equal(a, b):
                 return False
         return True
     if ta in (b"$", b"!", b"="):
-        return (va is None) == (vb is None)
+        return _text_shape_equal(va, vb)
     return True
 
 
@@ -470,74 +527,43 @@ def _shape_sig(node, depth=0):
         return "%" + ("null" if val is None else "")
     if tag in (b"$", b"!", b"="):
         return tag.decode() + ("null" if val is None else "str")
+    if tag == b"-":
+        return "-" + repr(val)
     return tag.decode()
 
 
-def _numeric(node):
-    tag, val = node
-    if tag == b":":
-        try:
-            return int(val)
-        except Exception:
-            return None
-    if tag == b"$" and val is not None:
-        try:
-            s = val.decode("ascii")
-            if any(c in s for c in ".eE"):
-                return float(s)
-            return int(s)
-        except Exception:
-            return None
-    if tag == b"," and val is not None:
-        try:
-            return float(val.decode("ascii"))
-        except Exception:
-            return None
-    return None
+_TIME_FIELDS = {b"idle", b"inactive", b"seen-time", b"active-time"}
+_STREAM_ID = re.compile(rb"\d+-\d+")
 
 
 def _near_equal(nt, nr, ms):
-    """Compare replies numerically within ms; recurse through aggregates."""
-    tt, vt = nt
-    tr, vr = nr
+    """Equal, except that times may differ by `ms`. Times are integers, but not the counters next
+    to them: in a reply with names only `_TIME_FIELDS`, and in a pending entry not the last item."""
+    (tt, vt), (tr, vr) = nt, nr
     if tt != tr:
         return False, f"type {tt!r} vs {tr!r}"
-    a = _numeric(nt)
-    b = _numeric(nr)
-    if a is not None and b is not None:
-        if abs(a - b) <= ms:
+    if tt == b":":
+        # A negative number is an answer of its own (-1: no TTL, -2: no key).
+        if vt == vr or (vt >= 0 and vr >= 0 and abs(vt - vr) <= ms):
             return True, ""
-        return False, f"{a} vs {b} differ by {abs(a - b)}"
-    if tt in (b"*", b"~", b">"):
-        if vt is None or vr is None:
-            if vt is None and vr is None:
-                return True, ""
-            return False, "null vs non-null array"
-        if len(vt) != len(vr):
-            return False, f"array lengths {len(vt)} vs {len(vr)}"
-        for x, y in zip(vt, vr):
-            ok, d = _near_equal(x, y, ms)
-            if not ok:
-                return False, d
-        return True, ""
-    if tt == b"%":
-        if vt is None or vr is None:
-            if vt is None and vr is None:
-                return True, ""
-            return False, "null vs non-null map"
-        if len(vt) != len(vr):
-            return False, f"map lengths {len(vt)} vs {len(vr)}"
-        mb = {_canon(k): v for k, v in vr}
-        for k, v in vt:
-            if _canon(k) not in mb:
-                return False, "map keys differ"
-            ok, d = _near_equal(v, mb[_canon(k)], ms)
-            if not ok:
-                return False, d
-        return True, ""
-    if nt == nr:
-        return True, ""
-    return False, "non-numeric values differ"
+        return False, f"{vt} vs {vr}"
+    if tt == b"%" and vt is not None and vr is not None:
+        vt = [x for pair in vt for x in pair]
+        vr = [x for pair in vr for x in pair]
+    if not isinstance(vt, list) or not isinstance(vr, list):
+        return nt == nr, "values differ"
+    if len(vt) != len(vr):
+        return False, f"lengths {len(vt)} vs {len(vr)}"
+    text = [x[1] if x[0] in (b"$", b"+") else None for x in vr]
+    named = len(vr) > 1 and len(vr) % 2 == 0 and all(text[0::2])
+    pending = bool(text and text[0] and _STREAM_ID.fullmatch(text[0]))
+    for i, (x, y) in enumerate(zip(vt, vr)):
+        exact = y[0] == b":" and (
+            i == len(vr) - 1 if pending else named and text[i - 1] not in _TIME_FIELDS)
+        ok, d = (x == y, "a counter or value differs") if exact else _near_equal(x, y, ms)
+        if not ok:
+            return False, d
+    return True, ""
 
 
 def compare_replies(target_raw, ref_raw, cmp_spec):
@@ -561,10 +587,10 @@ def compare_replies(target_raw, ref_raw, cmp_spec):
     except Exception as e:
         return False, f"could not parse reply for {name}: {e}"
     if name == "unordered":
-        if cmp_spec.get("recursive"):
+        if cmp_spec.get("recursive") and not cmp_spec.get("pairs"):
             ct, cr = _canon_recursive(nt), _canon_recursive(nr)
         elif cmp_spec.get("pairs"):
-            pt, pr = _canon_pairs(nt), _canon_pairs(nr)
+            pt, pr = (_canon_pairs(n, cmp_spec["recursive"]) for n in (nt, nr))
             ct = pt if pt is not None else _canon(nt)
             cr = pr if pr is not None else _canon(nr)
         else:
@@ -573,6 +599,16 @@ def compare_replies(target_raw, ref_raw, cmp_spec):
             return True, ""
         return False, (
             f"unordered mismatch ({cmp_spec['reason']}): "
+            f"target={_show(target_raw)} reference={_show(ref_raw)}"
+        )
+    if name == "picks":
+        if nt[0] == b"-" or nr[0] == b"-":
+            return nt == nr, first_diff(target_raw, ref_raw)
+        if (_leaves(nt)[0] == _leaves(nr)[0] and _picks_ok(nt, cmp_spec)
+                and _picks_ok(nr, cmp_spec)):
+            return True, ""
+        return False, (
+            f"picks mismatch ({cmp_spec['reason']}): "
             f"target={_show(target_raw)} reference={_show(ref_raw)}"
         )
     if name == "near":
@@ -636,7 +672,12 @@ class Step:
     data: object = None
 
 
+_IN_SECONDS = {"TTL", "EXPIRETIME", "HTTL", "HEXPIRETIME", "STTL", "SEXPIRETIME", "OBJECT"}
+
+
 def cmd(*args, conn="main", cmp=None, timeout=None):
+    if cmp and cmp["name"] == "near" and str(args[0]).upper() in _IN_SECONDS:
+        cmp = {**cmp, "ms": 1}
     return Step("cmd", tuple(args), conn, cmp, timeout)
 
 
@@ -1192,6 +1233,7 @@ class Worker:
                 else:
                     raise CaseFailure(
                         f"unknown step kind {st.kind!r}", history=history)
+            self._compare_end(clients, history)
         except Resp3HandshakeError as e:
             result_status = "fail"
             message = str(e)
@@ -1247,6 +1289,29 @@ class Worker:
             result_status, duration, message, history,
             target_reply, reference_reply, diff, comparator_name,
         )
+
+    def _compare_end(self, clients, history):
+        """After the last step both servers must still run, and every connection must be in the
+        same state: a PING finds extra bytes, a closed connection, and a half-read reply."""
+        for name, pair in clients.items():
+            seen = []
+            for c in pair:
+                try:
+                    c.send_raw(resp("PING"))
+                    seen.append(c.read_reply(timeout=0.3))
+                except (ReadTimeout, ConnClosed, ProtocolError, OSError) as e:
+                    seen.append(type(e).__name__.encode())
+            if seen[0] != seen[1]:
+                raise CaseFailure(
+                    f"connection {name} is in another state after the last step",
+                    history=history, target_reply=seen[0], reference_reply=seen[1],
+                    diff=first_diff(seen[0], seen[1]), fault_side="target")
+        if self.target.alive() != self.reference.alive():
+            dead = self.reference if self.target.alive() else self.target
+            raise CaseFailure(
+                f"only one of the servers is still running, the other exited "
+                f"{dead.proc.returncode}: {dead.log_text()[-600:]}",
+                history=history, fault_side="target")
 
     def _compare_step(self, st, raw_t, raw_r, history, case):
         ok, detail = compare_replies(raw_t, raw_r, st.cmp)

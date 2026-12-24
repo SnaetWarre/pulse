@@ -38,8 +38,8 @@ def build():
         cmd("HELLO", "4"),
         cmd("HELLO", "abc"),
         cmd("HELLO", "3", "BOGUS", "x"),
-        cmd("HELLO", "3", "AUTH", "default", "wrong"),
-        cmd("HELLO"),
+        cmd("HELLO", "3", "AUTH", "default", "wrong", cmp=shape("client id")),
+        cmd("HELLO", cmp=shape("client id")),
     ]))
 
     cases.append(C("client-identity", "client|setname", [

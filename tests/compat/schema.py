@@ -117,6 +117,7 @@ def flatten_docs(docs=None):
 # other invocations (errors, limits, options) get exact byte comparison.
 DYNAMIC_BASIC = {
     "time": shape("server time changes between the two servers"),
+    "object|idletime": near(1, "the clock may tick between the two servers"),
     "lastsave": shape("last save timestamp is server state"),
     "info": shape("INFO counters and process data change during the run"),
     "client|id": shape("client id is assigned by the server"),
@@ -140,10 +141,10 @@ DYNAMIC_BASIC = {
     "backup|list": shape("backup list reports this server's backup files"),
     "hotkeys|get": shape("hotkey statistics are timing and sampling dependent"),
     "hello": shape("HELLO reply contains the server-assigned client id"),
-    "command": unordered("COMMAND returns the full command table without a promised order"),
-    "command|info": unordered("COMMAND INFO returns entries in unspecified order"),
+    "command": unordered("COMMAND returns the full command table without a promised order", recursive=True),
+    "command|info": unordered("COMMAND INFO returns entries in unspecified order", recursive=True),
     "command|list": unordered("COMMAND LIST returns names in unspecified order"),
-    "command|docs": unordered("COMMAND DOCS returns entries in unspecified order", pairs=True),
+    "command|docs": unordered("COMMAND DOCS returns entries in unspecified order", pairs=True, recursive=True),
     "latency|histogram": shape("latency histogram depends on observed events",
                                ignore_lengths=True),
 }

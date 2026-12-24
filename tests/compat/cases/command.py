@@ -13,15 +13,15 @@ def build():
 
     cases.append(C("command-core", "command", [
         cmd("COMMAND", cmp=unordered(
-            "COMMAND returns the full command table in unspecified order")),
+            "COMMAND returns the full command table in unspecified order", recursive=True)),
         cmd("COMMAND", "COUNT"),
         cmd("COMMAND", "COUNT", "extra"),
         cmd("COMMAND", "INFO", "GET"),
         cmd("COMMAND", "INFO", "GET", "SET", "NOSUCHCOMMAND"),
         cmd("COMMAND", "INFO", cmp=unordered(
-            "COMMAND INFO with no args returns entries in unspecified order")),
+            "COMMAND INFO with no args returns entries in unspecified order", recursive=True)),
         cmd("COMMAND", "INFO", cmp=unordered(
-            "COMMAND INFO with no args returns entries in unspecified order")),
+            "COMMAND INFO with no args returns entries in unspecified order", recursive=True)),
         cmd("COMMAND", "INFO", "get"),
         cmd("COMMAND", "HELP"),
         cmd("COMMAND", "BOGUS"),
@@ -32,9 +32,9 @@ def build():
         cmd("COMMAND", "DOCS", "GET", "SET"),
         cmd("COMMAND", "DOCS", "GET", "NOSUCHCOMMAND"),
         cmd("COMMAND", "DOCS", cmp=unordered(
-            "COMMAND DOCS returns entries in unspecified order", pairs=True)),
+            "COMMAND DOCS returns entries in unspecified order", pairs=True, recursive=True)),
         cmd("COMMAND", "DOCS", cmp=unordered(
-            "COMMAND DOCS returns entries in unspecified order", pairs=True)),
+            "COMMAND DOCS returns entries in unspecified order", pairs=True, recursive=True)),
         cmd("COMMAND", "DOCS", "a", "b"),
     ]))
 

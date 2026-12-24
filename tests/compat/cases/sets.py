@@ -1,5 +1,6 @@
 from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
                      silent, unordered, near, shape, member_of, raw_bulk)
+from harness import picks
 
 FAMILY = "sets"
 
@@ -113,7 +114,8 @@ def build():
             "SPOP count larger than size returns the random remaining member")),
         cmd("EXISTS", "s"),
         cmd("SADD", "s2", "a", "b", "c", "d"),
-        cmd("SPOP", "s2", "2", cmp=shape(
+        cmd("SPOP", "s2", "2", cmp=picks(
+            ["a", "b", "c", "d"],
             "SPOP with count 2 returns a random 2-element array")),
         cmd("SPOP", "s2", "0"),
         cmd("SPOP", "s2", "-1"),
@@ -131,8 +133,9 @@ def build():
             "SRANDMEMBER with count returns a random-order subset")),
         cmd("SRANDMEMBER", "t", "10", cmp=unordered(
             "SRANDMEMBER count larger than size returns all in random order")),
-        cmd("SRANDMEMBER", "t", "-5", cmp=shape(
-            "SRANDMEMBER negative count returns 5 random members with repeats")),
+        cmd("SRANDMEMBER", "t", "-5", cmp=picks(
+            ["a", "b", "c"],
+            "SRANDMEMBER negative count returns 5 random members with repeats", repeats=True)),
         cmd("SRANDMEMBER", "t", "0"),
         cmd("SRANDMEMBER", "missing"),
         cmd("SRANDMEMBER", "missing", "2"),

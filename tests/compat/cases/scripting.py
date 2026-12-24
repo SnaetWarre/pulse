@@ -164,8 +164,7 @@ def build():
     cases.append(C("function-dump-restore", "function|restore", [
         cmd("FUNCTION", "FLUSH"),
         cmd("FUNCTION", "LOAD", FUNC_LIB),
-        cmd("FUNCTION", "DUMP", cmp=shape(
-            "FUNCTION DUMP serializes libraries in an implementation-defined order/payload")),
+        cmd("FUNCTION", "DUMP"),
         cmd("FUNCTION", "RESTORE", "not a payload"),
     ], cleanup=cleanup_sf))
 

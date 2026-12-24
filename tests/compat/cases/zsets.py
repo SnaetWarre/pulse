@@ -1,5 +1,6 @@
 from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
                      silent, unordered, near, shape, member_of, raw_bulk)
+from harness import picks
 
 FAMILY = "zsets"
 
@@ -251,9 +252,11 @@ def build():
             "ZRANDMEMBER count returns random order")),
         cmd("ZRANDMEMBER", "z", "10", cmp=unordered(
             "ZRANDMEMBER count above size returns all in random order")),
-        cmd("ZRANDMEMBER", "z", "-4", cmp=shape(
-            "ZRANDMEMBER negative count returns 4 random members with repeats")),
-        cmd("ZRANDMEMBER", "z", "3", "WITHSCORES", cmp=shape(
+        cmd("ZRANDMEMBER", "z", "-4", cmp=picks(
+            ["a", "b", "c"],
+            "ZRANDMEMBER negative count returns 4 random members with repeats", repeats=True)),
+        cmd("ZRANDMEMBER", "z", "3", "WITHSCORES", cmp=picks(
+            [("a", "1"), ("b", "2"), ("c", "3")],
             "ZRANDMEMBER WITHSCORES returns random member/score pairs")),
         cmd("ZRANDMEMBER", "z", "0"),
         cmd("ZRANDMEMBER", "z", "abc"),
