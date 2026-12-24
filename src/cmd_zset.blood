@@ -1496,6 +1496,33 @@ fn read_sources(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], first: 
     .Some(all)
 }
 
+/// The sources from `first` on, with a set that is given again left out.
+fn distinct(sources: Vec<Source>, first: u64) -> Vec<Source> {
+    let rest: Vec<Source> = Vec.with_capacity(sources.len())
+    for i in first..sources.len() { rest.push(sources[i]) }
+    rest.sort_by(|a: Source, b: Source| -> std.Ordering { source_key(a).cmp(source_key(b)) })
+    let once: Vec<Source> = Vec.with_capacity(rest.len())
+    for i in 0..rest.len() { if i == 0u64 || source_key(rest[i]) != source_key(rest[i - 1u64]) { once.push(rest[i]) } }
+    once
+}
+
+/// Tells sources apart.
+fn source_key(s: Source) -> u64 { s.id.to_u64() * 4u64 + (if s.zset { 2u64 } else { 0u64 }) + (if s.set { 1u64 } else { 0u64 }) }
+
+/// The position of a member in a source, by its hash.
+@inline(always)
+fn source_index(ctx: pulse.ctx.Ctx, s: Source, member: [u8], h: u64) -> Option<u64> {
+    if s.zset { return ctx.db.zsets.at[s.id].scores.index_hashed(member, h) }
+    if s.set { return ctx.db.hashes.at[s.id].map.index_hashed(member, h) }
+    .None
+}
+
+/// The hash of member `i` of a source.
+@inline(always)
+fn source_hash(ctx: pulse.ctx.Ctx, s: Source, i: u64) -> u64 {
+    if s.set { ctx.db.hashes.at[s.id].map.hash_at(i) } else { ctx.db.zsets.at[s.id].scores.hash_at(i) }
+}
+
 /// Member `i` of a source and its score.
 @inline(always)
 fn source_at(ctx: pulse.ctx.Ctx, s: Source, i: u64) -> ([u8], f64) from { ctx } {
@@ -1691,11 +1718,27 @@ fn cmd_zdiff(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         withscores = true
     }
     let z = pulse.db.ZSet { scores: pulse.dict.Dict.new(ctx.db.key), order: pulse.zset.ZSet.new() }
-    for i in 0..sources[0].len {
-        let (m, score) = source_at(ctx, sources[0], i)
+    let first = sources[0]
+    let others = distinct(sources, 1)
+    let total: u64 = 0
+    for s in others { total += s.len }
+    // Mark what the others share with the first when that is less work than asking each of them.
+    let taken: Vec<bool> = []
+    if total < std.u64.saturating_mul(first.len, others.len()) {
+        for _ in 0..first.len { taken.push(false) }
+        for s in others {
+            for i in 0..s.len { if source_index(ctx, first, source_at(ctx, s, i).0, source_hash(ctx, s, i)) is .Some(x) { taken[x] = true } }
+        }
+    }
+    for i in 0..first.len {
+        let (m, score) = source_at(ctx, first, i)
         let elsewhere = false
-        for j in 1..nk {
-            if source_get(ctx, sources[j], m) is .Some(_) { elsewhere = true; break }
+        if taken.len() > 0u64 {
+            elsewhere = taken[i]
+        } else {
+            for j in 0..others.len() {
+                if source_get(ctx, others[j], m) is .Some(_) { elsewhere = true; break }
+            }
         }
         if !elsewhere { let _ = z.scores.set(m, score_bytes(score)) }
     }
@@ -1706,7 +1749,7 @@ fn cmd_zdiff(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 
 fn cmd_zintercard(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let .Some(nk) = parse_numkeys(p, buf, 1u64, "zintercard", mut out) else { return .Continue }
-    let .Some(sources) = read_sources(mut ctx, p, buf, 2u64, nk, now, mut out)? else { return .Continue }
+    let .Some(given) = read_sources(mut ctx, p, buf, 2u64, nk, now, mut out)? else { return .Continue }
     let limit = std.u64.MAX
     let i = 2u64 + nk
     while i < p.argc() {
@@ -1716,13 +1759,14 @@ fn cmd_zintercard(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         limit = if lim == 0i64 { std.u64.MAX } else { lim.to_u64() }
         i += 2u64
     }
+    let sources = distinct(given, 0)
     sources.sort_by(|a: Source, b: Source| -> std.Ordering { a.len.cmp(b.len) })
     let count: u64 = 0
     for i in 0..sources[0].len {
         if count >= limit { break }
         let (m, _) = source_at(ctx, sources[0], i)
         let everywhere = true
-        for j in 1..nk {
+        for j in 1..sources.len() {
             if source_get(ctx, sources[j], m) is .None { everywhere = false; break }
         }
         if everywhere { count += 1u64 }

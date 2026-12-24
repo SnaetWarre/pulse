@@ -3245,6 +3245,29 @@ def set_union_many_keys(ctx):
 
 
 @test(
+    "sort_repeated_long_weight",
+    checks=("reply", "memory"),
+    timeout=30,
+)
+def sort_repeated_long_weight(ctx):
+    srv = ctx.start_pulse()
+
+    def peak_kb():
+        with open(f"/proc/{srv.proc.pid}/status", "r", encoding="ascii") as f:
+            return next(int(line.split()[1]) for line in f if line.startswith("VmHWM"))
+
+    with ctx.conn(srv) as c:
+        c.command("SET", "w_1", "x" * 1_000_000)
+        c.command("SET", "w_2", "x" * 999_999 + "a")
+        c.command("RPUSH", "l", *["1", "2"] * 200)
+        before = peak_kb()
+        _, got = c.command("SORT", "l", "BY", "w_*", "ALPHA")
+        ctx.check("reply", [x[1] for x in got[1]] == [b"2"] * 200 + [b"1"] * 200, f"got={got!r}"[:300])
+        grown = peak_kb() - before
+        ctx.check("memory", grown < 60_000, f"the peak grew by {grown} kB")
+
+
+@test(
     "set_expiry_cost_growth",
     checks=("sismember", "sadd", "scard"),
     pulse_only=True,

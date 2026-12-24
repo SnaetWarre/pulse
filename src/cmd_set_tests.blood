@@ -635,6 +635,16 @@ test "differences agree however they are worked out" {
     expect(mut db, rq(["SDIFFCARD", "3", "all", "one", "low", "LIMIT", "7"]), 1000, b":7\r\n")
     expect(mut db, rq(["SDIFFCARD", "4", "all", "one", "low", "low", "LIMIT", "1000"]), 1000, b":200\r\n")
     expect(mut db, rq(["SDIFFCARD", "5", "all", "none", "all", "one", "one"]), 1000, b":0\r\n")
+    // The sorted set commands, with sets and sorted sets among the sources.
+    expect(mut db, rq(["ZADD", "scored", "1", "m7", "2", "m8", "3", "other"]), 1000, b":3\r\n")
+    expect(mut db, rq(["ZDIFFSTORE", "o", "4", "all", "low", "one", "low"]), 1000, b":200\r\n")
+    expect(mut db, rq(["ZDIFFSTORE", "o", "3", "all", "scored", "scored"]), 1000, b":298\r\n")
+    expect(mut db, rq(["ZDIFFSTORE", "o", "3", "all", "low", "wide"]), 1000, b":0\r\n")
+    expect(mut db, rq(["ZDIFFSTORE", "o", "2", "all", "all"]), 1000, b":0\r\n")
+    expect(mut db, rq(["ZDIFF", "3", "scored", "all", "none", "WITHSCORES"]), 1000, b"*2\r\n$5\r\nother\r\n$1\r\n3\r\n")
+    expect(mut db, rq(["ZINTERCARD", "4", "all", "low", "all", "low"]), 1000, b":100\r\n")
+    expect(mut db, rq(["ZINTERCARD", "3", "scored", "all", "scored"]), 1000, b":2\r\n")
+    expect(mut db, rq(["ZINTERCARD", "3", "all", "none", "all"]), 1000, b":0\r\n")
 }
 
 test "stored results keep the expiry that Redis gives them" {
