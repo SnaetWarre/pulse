@@ -74,10 +74,10 @@ jobs:
           name: pulse
       - run: chmod +x pulse
       - name: Compare with Redis 8.12.2
-        run: |
-          for family in strings bitmaps lists hashes sets zsets streams geo hyperloglog; do
-            python3 tests/compat/run.py --pulse ./pulse --family $family --score
-          done
+        run: >
+          python3 tests/compat/run.py --pulse ./pulse --score --expected tests/compat/expected_failures.txt
+          --family strings,bitmaps,lists,blocking,hashes,sets,zsets,streams,geo,hyperloglog
+          --family keys,transactions,pubsub,client,server
 
   codecs:
     needs: redis
