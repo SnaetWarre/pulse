@@ -189,6 +189,7 @@ pub struct Ctx {
     pub set_max_entries: u64 = 128
     pub set_max_value: u64 = 64
     pub zset_max_entries: u64 = 128
+    pub hll_sparse_max: u64 = 3000
     pub zset_max_value: u64 = 64
     /// State of `rand`.
     rng: u64 = 0
@@ -328,6 +329,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "set-max-intset-entries") { ctx.set_max_ints = ctx.config_u64(name) }
     if eq_ci(name, "set-max-listpack-entries") { ctx.set_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "set-max-listpack-value") { ctx.set_max_value = ctx.config_u64(name) }
+    if eq_ci(name, "hll-sparse-max-bytes") { ctx.hll_sparse_max = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }

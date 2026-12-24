@@ -1,6 +1,168 @@
-/// HyperLogLog commands. None exists yet.
+/// HyperLogLog commands. A value is a string.
 namespace pulse.cmd_hll
 
+priv const MSG_INVALID: [u8] = b"WRONGTYPE Key is not a valid HyperLogLog string value."
+priv const MSG_CORRUPT: [u8] = b"INVALIDOBJ Corrupted HLL object detected"
+
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
-    .None
+    // Each of these replies before it changes anything, so nothing has to be undone.
+    .Some(try {
+        match id {
+            pulse.table.C_PFADD => cmd_pfadd(mut ctx, p, buf, now, mut out)?,
+            pulse.table.C_PFCOUNT => cmd_pfcount(mut ctx, p, buf, now, mut out)?,
+            pulse.table.C_PFMERGE => cmd_pfmerge(mut ctx, p, buf, now, mut out)?,
+            pulse.table.C_PFDEBUG => cmd_pfdebug(mut ctx, p, buf, now, mut out)?,
+            pulse.table.C_PFSELFTEST => { pulse.resp.simple(mut out, "OK"); .Continue },
+            _ => return .None,
+        }
+    } catch {
+        pulse.hll.Corrupt { .. } => { pulse.resp.error(mut out, MSG_CORRUPT); .Continue },
+        pulse.db.WrongType { .. } => fail pulse.db.WrongType {},
+    })
+}
+
+fn invalid(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.error(mut out, MSG_INVALID)
+    .Continue
+}
+
+fn cmd_pfadd(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType, pulse.hll.Corrupt } {
+    let k = p.arg(buf, 1)
+    let (changed, dense) = (false, false)
+    if ctx.db.str_mut(k, now)? is .Some(h) {
+        if !pulse.hll.is_valid(h) { return invalid(mut out) }
+        if pulse.hll.is_dense(h) {
+            dense = true
+            for i in 2..p.argc() { if pulse.hll.dense_add(mut h, p.arg(buf, i)) { changed = true } }
+        }
+    }
+    if !dense {
+        let h = pulse.hll.create()
+        if ctx.db.get(k, now)? is .Some(old) { h = old.to_vec() } else { changed = true }
+        for i in 2..p.argc() { if pulse.hll.add(mut h, p.arg(buf, i), ctx.hll_sparse_max)? { changed = true } }
+        if changed { ctx.db.str_put(k, h, now)? }
+    }
+    if changed {
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_STRING, "pfadd", k)
+    }
+    pulse.resp.integer(mut out, if changed { 1 } else { 0 })
+    .Continue
+}
+
+fn cmd_pfcount(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType, pulse.hll.Corrupt } {
+    if p.argc() == 2 {
+        let k = p.arg(buf, 1)
+        let n: u64 = 0
+        let fresh = false
+        if ctx.db.str_mut(k, now)? is .Some(h) {
+            if !pulse.hll.is_valid(h) { return invalid(mut out) }
+            if pulse.hll.cached(h) is .Some(c) {
+                n = c
+            } else {
+                n = pulse.hll.count(h)?
+                pulse.hll.write_cache(mut h, n)
+                fresh = true
+            }
+        }
+        if fresh {
+            // The log only takes commands that write, so it gets the bytes of the count.
+            let count: [u8; 8] = [0u8; 8]
+            std.bytes.store_u64_le_slice(mut count, 0, n)
+            ctx.changed(k)
+            ctx.prop_start()
+            ctx.prop_array(4)
+            ctx.prop_bulk(b"SETRANGE")
+            ctx.prop_bulk(k)
+            ctx.prop_bulk(b"8")
+            ctx.prop_bulk(count)
+        }
+        pulse.resp.integer(mut out, n.to_i64())
+        return .Continue
+    }
+    let regs: Vec<u8> = Vec.with_capacity(pulse.hll.REGS)
+    regs.resize_u8(pulse.hll.REGS, 0)
+    for i in 1..p.argc() {
+        if ctx.db.get(p.arg(buf, i), now)? is .Some(h) {
+            if !pulse.hll.is_valid(h) { return invalid(mut out) }
+            pulse.hll.raise(mut regs, h)?
+        }
+    }
+    pulse.resp.integer(mut out, pulse.hll.count_regs(regs).to_i64())
+    .Continue
+}
+
+/// The destination counts as a source when it exists.
+fn cmd_pfmerge(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType, pulse.hll.Corrupt } {
+    let regs: Vec<u8> = Vec.with_capacity(pulse.hll.REGS)
+    regs.resize_u8(pulse.hll.REGS, 0)
+    let dense = false
+    for i in 1..p.argc() {
+        if ctx.db.get(p.arg(buf, i), now)? is .Some(h) {
+            if !pulse.hll.is_valid(h) { return invalid(mut out) }
+            if pulse.hll.is_dense(h) { dense = true }
+            pulse.hll.raise(mut regs, h)?
+        }
+    }
+    let dst = p.arg(buf, 1)
+    let old = if ctx.db.get(dst, now)? is .Some(h) { h.to_vec() } else { pulse.hll.create() }
+    // What has nothing to gain keeps its bytes, but not its count.
+    let merged = if !dense && pulse.hll.has_all(old, regs)? { old.clone() } else { pulse.hll.from_regs(regs, dense, ctx.hll_sparse_max) }
+    for i in 5u64..16u64 { merged[i] = old[i] }
+    merged[15] = old[15] | 0x80u8
+    ctx.db.str_put(dst, merged, now)?
+    ctx.changed(dst)
+    ctx.event(pulse.ctx.EV_STRING, "pfadd", dst)
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}
+
+fn cmd_pfdebug(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType, pulse.hll.Corrupt } {
+    let (what, k) = (p.arg(buf, 1), p.arg(buf, 2))
+    if pulse.cmd.name_is(what, "SIMD") {
+        if pulse.cmd.name_is(k, "ON") { pulse.resp.simple(mut out, "enabled") }
+        else if pulse.cmd.name_is(k, "OFF") { pulse.resp.simple(mut out, "disabled") }
+        else { return pulse.cmd.fail_with(mut out, "ERR Argument must be ON or OFF") }
+        return .Continue
+    }
+    let .Some(found) = ctx.db.get(k, now)? else { return pulse.cmd.fail_with(mut out, "ERR The specified key does not exist") }
+    if !pulse.hll.is_valid(found) { return invalid(mut out) }
+    let h = found.to_vec()
+    let dense = pulse.hll.is_dense(h)
+    if pulse.cmd.name_is(what, "ENCODING") {
+        pulse.resp.simple(mut out, if dense { "dense" } else { "sparse" })
+    } else if pulse.cmd.name_is(what, "DECODE") {
+        if dense { return pulse.cmd.fail_with(mut out, "ERR HLL encoding is not sparse") }
+        let text: str = ""
+        let i: u64 = 16
+        while i < h.len() {
+            let run = pulse.hll.run_at(h, i)
+            if i > 16u64 { text.push(" ") }
+            text.push(if run.val != 0u8 { "v:${run.val},${run.len}" } else if run.size == 1u64 { "z:${run.len}" } else { "Z:${run.len}" })
+            i += run.size
+        }
+        pulse.resp.bulk_str(mut out, text)
+    } else if pulse.cmd.name_is(what, "TODENSE") || pulse.cmd.name_is(what, "GETREG") {
+        // Both leave the value packed.
+        if !dense {
+            ctx.db.str_put(k, pulse.hll.pack(h)?, now)?
+            ctx.touched()
+        }
+        if pulse.cmd.name_is(what, "TODENSE") {
+            pulse.resp.integer(mut out, if dense { 0 } else { 1 })
+            return .Continue
+        }
+        let regs: Vec<u8> = Vec.with_capacity(pulse.hll.REGS)
+        regs.resize_u8(pulse.hll.REGS, 0)
+        pulse.hll.raise(mut regs, h)?
+        pulse.resp.array(mut out, pulse.hll.REGS)
+        for r in regs { pulse.resp.integer(mut out, r.to_i64()) }
+    } else {
+        let text = std.bytes.Bytes.new()
+        text.push_str("ERR Unknown PFDEBUG subcommand '")
+        pulse.cmd.push_cstr(mut text, what)
+        text.push_str("'")
+        pulse.resp.error(mut out, text.view_of())
+    }
+    .Continue
 }

@@ -1,6 +1,365 @@
-/// Geospatial commands. None exists yet.
+/// Geospatial commands. A place is a member of a sorted set, whose score is a geohash of 52 bits.
 namespace pulse.cmd_geo
 
+priv const MSG_FLOAT: str = "ERR value is not a valid float"
+priv const MSG_UNIT: str = "ERR unsupported unit provided. please use M, KM, FT, MI"
+priv const MSG_MEMBER: str = "ERR could not decode requested zset member"
+
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_GEOADD => cmd_geoadd(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_GEOPOS => cmd_geopos(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_GEOHASH => cmd_geohash(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_GEODIST => cmd_geodist(mut ctx, ses, p, buf, now, mut out)?,
+        pulse.table.C_GEOSEARCH => cmd_search(mut ctx, ses, p, buf, now, mut out, .Search)?,
+        pulse.table.C_GEOSEARCHSTORE => cmd_search(mut ctx, ses, p, buf, now, mut out, .SearchStore)?,
+        pulse.table.C_GEORADIUS => cmd_search(mut ctx, ses, p, buf, now, mut out, .Radius)?,
+        pulse.table.C_GEORADIUS_RO => cmd_search(mut ctx, ses, p, buf, now, mut out, .RadiusRo)?,
+        pulse.table.C_GEORADIUSBYMEMBER => cmd_search(mut ctx, ses, p, buf, now, mut out, .ByMember)?,
+        pulse.table.C_GEORADIUSBYMEMBER_RO => cmd_search(mut ctx, ses, p, buf, now, mut out, .ByMemberRo)?,
+        _ => return .None,
+    })
+}
+
+/// The longitude and latitude in arguments `i` and `i + 1`; replies when they are wrong.
+fn read_point(p: pulse.resp.Parser, buf: [u8], i: u64, mut out: std.bytes.Bytes) -> Option<pulse.geo.Point> {
+    let (x, y) = (pulse.num.parse_double(p.arg(buf, i)), pulse.num.parse_double(p.arg(buf, i + 1u64)))
+    let .Some(lon) = x else { let _ = pulse.cmd.fail_with(mut out, MSG_FLOAT); return .None }
+    let .Some(lat) = y else { let _ = pulse.cmd.fail_with(mut out, MSG_FLOAT); return .None }
+    if lon < pulse.geo.LON_MIN || lon > pulse.geo.LON_MAX || lat < pulse.geo.LAT_MIN || lat > pulse.geo.LAT_MAX {
+        let text: str = "ERR invalid longitude,latitude pair "
+        text.push_f64(lon, 6u8)
+        text.push(",")
+        text.push_f64(lat, 6u8)
+        let _ = pulse.cmd.fail_with(mut out, text)
+        return .None
+    }
+    .Some(pulse.geo.Point { lon, lat })
+}
+
+/// Does what ZADD does with the scores of the places.
+fn cmd_geoadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let (nx, xx) = (false, false)
+    let i: u64 = 2
+    while i < argc {
+        let o = p.arg(buf, i)
+        if pulse.cmd.name_is(o, "NX") { nx = true }
+        else if pulse.cmd.name_is(o, "XX") { xx = true }
+        else if !pulse.cmd.name_is(o, "CH") { break }
+        i += 1
+    }
+    if i == argc || (argc - i) % 3 != 0 || nx && xx { return pulse.cmd.reply_syntax(mut out) }
+    let request = std.bytes.Bytes.new()
+    pulse.resp.array(mut request, i + (argc - i) / 3 * 2)
+    pulse.resp.bulk(mut request, b"ZADD")
+    for j in 1..i { pulse.resp.bulk(mut request, p.arg(buf, j)) }
+    while i < argc {
+        let .Some(at) = read_point(p, buf, i, mut out) else { return .Continue }
+        pulse.resp.bulk(mut request, std.bytes.of_str(pulse.num.format_u64(pulse.geo.encode(at.lon, at.lat))))
+        pulse.resp.bulk(mut request, p.arg(buf, i + 2))
+        i += 3
+    }
+    let zadd = pulse.resp.Parser.new()
+    let _ = zadd.next(request.view_of())
+    pulse.cmd_zset.cmd_zadd(mut ctx, mut ses, zadd, request.view_of(), now, mut out)?
+}
+
+/// The score of argument `i` in the sorted set `id`.
+fn score_of(ctx: pulse.ctx.Ctx, id: Option<u32>, member: [u8]) -> Option<f64> {
+    let z = id ?? return .None
+    pulse.cmd_zset.zs_get(ctx.db.zsets.at[z], member)
+}
+
+fn find(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> Option<u32> fails { pulse.db.WrongType } {
+    if ctx.db.look(k, .ZSet, now)? is .Some(f) { .Some(f.id) } else { .None }
+}
+
+fn reply_point(mut out: std.bytes.Bytes, resp: u8, at: pulse.geo.Point) {
+    pulse.resp.array(mut out, 2)
+    pulse.cmd_zset.reply_score(mut out, resp, at.lon)
+    pulse.cmd_zset.reply_score(mut out, resp, at.lat)
+}
+
+fn cmd_geopos(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let id = find(mut ctx, p.arg(buf, 1), now)?
+    pulse.resp.array(mut out, p.argc() - 2)
+    for i in 2..p.argc() {
+        if score_of(ctx, id, p.arg(buf, i)) is .Some(score) {
+            reply_point(mut out, ses.resp, pulse.geo.decode_score(score))
+        } else {
+            pulse.resp.null_array_resp(mut out, ses.resp)
+        }
+    }
+    .Continue
+}
+
+fn cmd_geohash(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let id = find(mut ctx, p.arg(buf, 1), now)?
+    pulse.resp.array(mut out, p.argc() - 2)
+    for i in 2..p.argc() {
+        if score_of(ctx, id, p.arg(buf, i)) is .Some(score) {
+            pulse.resp.bulk_str(mut out, pulse.geo.geohash_score(score))
+        } else {
+            pulse.resp.null_bulk_resp(mut out, ses.resp)
+        }
+    }
+    .Continue
+}
+
+/// The distance from `a` to `b`, which is about `meters`, with four decimals.
+fn reply_distance(mut out: std.bytes.Bytes, meters: f64, unit: pulse.geo.Unit, a: pulse.geo.Point, b: pulse.geo.Point) {
+    let text: str = ""
+    // Only next to where the fourth decimal changes does the last bit matter.
+    let steps = meters / pulse.geo.unit_factor(unit) * 10000.0
+    let rest = steps - steps.floor() - 0.5
+    pulse.geo.push_distance(mut text, if rest < 0.001 && rest > -0.001 { pulse.geo.exact_distance(a, b) } else { meters }, unit)
+    pulse.resp.bulk_str(mut out, text)
+}
+
+fn cmd_geodist(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let unit: pulse.geo.Unit = .Meters
+    if p.argc() == 5 {
+        let .Some(u) = pulse.geo.parse_unit(p.arg(buf, 4)) else { return pulse.cmd.fail_with(mut out, MSG_UNIT) }
+        unit = u
+    } else if p.argc() > 5 {
+        return pulse.cmd.reply_syntax(mut out)
+    }
+    let id = find(mut ctx, p.arg(buf, 1), now)?
+    let (a, b) = (score_of(ctx, id, p.arg(buf, 2)), score_of(ctx, id, p.arg(buf, 3)))
+    if a is .Some(x) && b is .Some(y) {
+        let (from, to) = (pulse.geo.decode_score(x), pulse.geo.decode_score(y))
+        reply_distance(mut out, pulse.geo.distance(from, to), unit, from, to)
+    } else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Searches.
+
+@derive(Copy, Eq)
+enum Form { Search, SearchStore, Radius, RadiusRo, ByMember, ByMemberRo }
+
+/// What to search for.
+struct Query {
+    center: pulse.geo.Point
+    /// The radius, or half the width and height of a box, in meters.
+    boxed: bool = false
+    radius: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    unit: pulse.geo.Unit = .Meters
+    /// The most results wanted, 0 for all, and whether any of those in the area will do.
+    count: u64 = 0
+    any: bool = false
+    sorted: bool = false
+    desc: bool = false
+    with_dist: bool = false
+    with_hash: bool = false
+    with_coord: bool = false
+    /// The argument with the destination, or 0.
+    store: u64 = 0
+    store_dist: bool = false
+}
+
+@derive(Copy)
+struct Hit {
+    meters: f64
+    score: f64
+    at: pulse.zset.Cursor
+}
+
+/// The size at argument `i`, in units; replies when it isn't a number.
+fn read_size(p: pulse.resp.Parser, buf: [u8], i: u64, what: str, mut out: std.bytes.Bytes) -> Option<f64> {
+    if pulse.num.parse_double(p.arg(buf, i)) is .Some(v) { return .Some(v) }
+    let _ = pulse.cmd.fail_with(mut out, what)
     .None
+}
+
+/// Reads the radius and the unit at argument `i`.
+fn read_radius(mut q: Query, p: pulse.resp.Parser, buf: [u8], i: u64, mut out: std.bytes.Bytes) -> bool {
+    let .Some(r) = read_size(p, buf, i, "ERR need numeric radius", mut out) else { return false }
+    if r < 0.0 { let _ = pulse.cmd.fail_with(mut out, "ERR radius cannot be negative"); return false }
+    let .Some(unit) = pulse.geo.parse_unit(p.arg(buf, i + 1)) else { let _ = pulse.cmd.fail_with(mut out, MSG_UNIT); return false }
+    q.boxed = false
+    q.radius = r * pulse.geo.unit_factor(unit)
+    q.unit = unit
+    true
+}
+
+/// Reads the width, the height and the unit at argument `i`.
+fn read_box(mut q: Query, p: pulse.resp.Parser, buf: [u8], i: u64, mut out: std.bytes.Bytes) -> bool {
+    let .Some(w) = read_size(p, buf, i, "ERR need numeric width", mut out) else { return false }
+    let .Some(h) = read_size(p, buf, i + 1, "ERR need numeric height", mut out) else { return false }
+    if w < 0.0 || h < 0.0 { let _ = pulse.cmd.fail_with(mut out, "ERR height or width cannot be negative"); return false }
+    let .Some(unit) = pulse.geo.parse_unit(p.arg(buf, i + 2)) else { let _ = pulse.cmd.fail_with(mut out, MSG_UNIT); return false }
+    q.boxed = true
+    q.width = w * pulse.geo.unit_factor(unit)
+    q.height = h * pulse.geo.unit_factor(unit)
+    q.unit = unit
+    true
+}
+
+/// GEOSEARCH, GEOSEARCHSTORE and the GEORADIUS family.
+fn cmd_search(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, form: Form) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let argc = p.argc()
+    let search = form == .Search || form == .SearchStore
+    let source: u64 = if form == .SearchStore { 2 } else { 1 }
+    let id = find(mut ctx, p.arg(buf, source), now)?
+    let q = Query { center: pulse.geo.Point { lon: 0.0, lat: 0.0 } }
+    let (from_place, from_member, area) = (false, false, false)
+    let i = source + 1
+    if form == .Radius || form == .RadiusRo {
+        let .Some(at) = read_point(p, buf, i, mut out) else { return .Continue }
+        q.center = at
+        if !read_radius(mut q, p, buf, i + 2, mut out) { return .Continue }
+        i += 4
+    } else if form == .ByMember || form == .ByMemberRo {
+        // Without a key there is nothing to say about the member or the radius.
+        if id is .Some(_) {
+            let .Some(score) = score_of(ctx, id, p.arg(buf, i)) else { return pulse.cmd.fail_with(mut out, MSG_MEMBER) }
+            q.center = pulse.geo.decode_score(score)
+            if !read_radius(mut q, p, buf, i + 1, mut out) { return .Continue }
+        }
+        i += 3
+    }
+    while i < argc {
+        let o = p.arg(buf, i)
+        let left = argc - i - 1
+        if pulse.cmd.name_is(o, "WITHDIST") { q.with_dist = true }
+        else if pulse.cmd.name_is(o, "WITHHASH") { q.with_hash = true }
+        else if pulse.cmd.name_is(o, "WITHCOORD") { q.with_coord = true }
+        else if pulse.cmd.name_is(o, "ANY") { q.any = true }
+        else if pulse.cmd.name_is(o, "ASC") { q.sorted = true; q.desc = false }
+        else if pulse.cmd.name_is(o, "DESC") { q.sorted = true; q.desc = true }
+        else if left >= 1 && pulse.cmd.name_is(o, "COUNT") {
+            let .Some(n) = pulse.cmd.parse_int(p.arg(buf, i + 1)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if n <= 0 { return pulse.cmd.fail_with(mut out, "ERR COUNT must be > 0") }
+            q.count = n.to_u64()
+            i += 1
+        } else if left >= 1 && (form == .Radius || form == .ByMember) && (pulse.cmd.name_is(o, "STORE") || pulse.cmd.name_is(o, "STOREDIST")) {
+            q.store_dist = pulse.cmd.name_is(o, "STOREDIST")
+            i += 1
+            q.store = i
+        } else if form == .SearchStore && pulse.cmd.name_is(o, "STOREDIST") {
+            q.store_dist = true
+        } else if left >= 1 && search && !from_place && pulse.cmd.name_is(o, "FROMMEMBER") {
+            i += 1
+            if id is .Some(_) {
+                let .Some(score) = score_of(ctx, id, p.arg(buf, i)) else { return pulse.cmd.fail_with(mut out, MSG_MEMBER) }
+                q.center = pulse.geo.decode_score(score)
+            }
+            from_member = true
+        } else if left >= 2 && search && !from_member && pulse.cmd.name_is(o, "FROMLONLAT") {
+            let .Some(at) = read_point(p, buf, i + 1, mut out) else { return .Continue }
+            q.center = at
+            from_place = true
+            i += 2
+        } else if left >= 2 && search && !(area && q.boxed) && pulse.cmd.name_is(o, "BYRADIUS") {
+            if !read_radius(mut q, p, buf, i + 1, mut out) { return .Continue }
+            area = true
+            i += 2
+        } else if left >= 3 && search && !(area && !q.boxed) && pulse.cmd.name_is(o, "BYBOX") {
+            if !read_box(mut q, p, buf, i + 1, mut out) { return .Continue }
+            area = true
+            i += 3
+        } else {
+            return pulse.cmd.reply_syntax(mut out)
+        }
+        i += 1
+    }
+    if form == .SearchStore { q.store = 1 }
+    if q.store != 0 && (q.with_dist || q.with_hash || q.with_coord) {
+        return pulse.cmd.fail_with(mut out, if search {
+            "ERR GEOSEARCHSTORE is not compatible with WITHDIST, WITHHASH and WITHCOORD options"
+        } else {
+            "ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options"
+        })
+    }
+    if search && !(from_member || from_place) {
+        return pulse.cmd.fail_with(mut out, "ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for ${if form == .Search { "GEOSEARCH" } else { "GEOSEARCHSTORE" }}")
+    }
+    if search && !area {
+        return pulse.cmd.fail_with(mut out, "ERR exactly one of BYRADIUS and BYBOX can be specified for ${if form == .Search { "GEOSEARCH" } else { "GEOSEARCHSTORE" }}")
+    }
+    if q.any && q.count == 0 { return pulse.cmd.fail_with(mut out, "ERR the ANY argument requires COUNT argument") }
+    // The nearest, unless any will do.
+    if q.count != 0 && !q.any { q.sorted = true }
+
+    let hits: Vec<Hit> = if id is .Some(z) { gather(ctx.db.zsets.at[z].order, q) } else { [] }
+    // There are no hits without a key.
+    let from = id ?? 0u32
+    let name: str = if search { "geosearchstore" } else { "georadiusstore" }
+    if q.store != 0 {
+        let result = pulse.db.ZSet { scores: pulse.dict.Dict.new(ctx.db.key), order: pulse.zset.ZSet.new() }
+        for h in hits {
+            let score = if q.store_dist { pulse.geo.exact_distance(q.center, pulse.geo.decode_score(h.score)) / pulse.geo.unit_factor(q.unit) } else { h.score }
+            if h.at.value(ctx.db.zsets.at[from].order) is .Some(pair) { let _ = result.scores.set(pair.1, pulse.cmd_zset.score_bytes(score)) }
+        }
+        pulse.cmd_zset.finish_scores(mut result)
+        pulse.cmd_zset.deliver(mut ctx, ses, .Some(p.arg(buf, q.store)), move result, now, mut out, false, name)
+        return .Continue
+    }
+    pulse.resp.array(mut out, hits.len())
+    let extra: u64 = (if q.with_dist { 1 } else { 0 }) + (if q.with_hash { 1 } else { 0 }) + (if q.with_coord { 1 } else { 0 })
+    for h in hits {
+        let .Some((_, member)) = h.at.value(ctx.db.zsets.at[from].order) else { break }
+        if extra != 0 { pulse.resp.array(mut out, extra + 1) }
+        pulse.resp.bulk(mut out, member)
+        if q.with_dist { reply_distance(mut out, h.meters, q.unit, q.center, pulse.geo.decode_score(h.score)) }
+        if q.with_hash { pulse.resp.integer(mut out, h.score.to_i64()) }
+        if q.with_coord { reply_point(mut out, ses.resp, pulse.geo.decode_score(h.score)) }
+    }
+    .Continue
+}
+
+/// Orders hits by distance, and those at the same distance by score.
+fn sort_hits(mut hits: Vec<Hit>, desc: bool) {
+    hits.sort_unstable_by(|a: Hit, b: Hit| -> std.Ordering {
+        let (x, y) = if desc { (b, a) } else { (a, b) }
+        if x.meters < y.meters || x.meters == y.meters && a.score < b.score { .Less }
+        else if x.meters == y.meters && a.score == b.score { .Equal }
+        else { .Greater }
+    })
+}
+
+/// The places in the area, in the order of the reply.
+fn gather(z: pulse.zset.ZSet, q: Query) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    let rect = if q.boxed { pulse.geo.box_rect(q.center, q.width, q.height, .Meters) } else { pulse.geo.radius_rect(q.center, q.radius, .Meters) }
+    let near = pulse.geo.Center.new(q.center)
+    // With a count, what is farther than this can't be in the reply anymore.
+    let bound: Option<f64> = .None
+    let keep = if q.any || q.count == 0 || q.count > 1_000_000 { std.u64.MAX } else { q.count * 2 + 64 }
+    let next = -1.0
+    for r in pulse.geo.ranges(rect) {
+        let end = r.hi.to_f64() + 1.0
+        // The last walk already saw that there is nothing before `next`.
+        if end <= next { continue }
+        let .Some(at) = z.cursor_at(z.lower_bound_score(r.lo.to_f64())) else { break }
+        loop {
+            let here = at
+            let .Some((score, _)) = at.next(z) else { next = std.f64.INFINITY; break }
+            if score >= end { next = score; break }
+            let place = pulse.geo.decode_score(score)
+            let meters = near.distance(place)
+            if q.boxed {
+                if !pulse.geo.in_box(place, q.center, q.width, q.height, .Meters) { continue }
+            } else if meters > q.radius { continue }
+            if bound is .Some(b) && (if q.desc { meters < b } else { meters > b }) { continue }
+            hits.push(Hit { meters, score, at: here })
+            if q.any && hits.len() == q.count { break }
+            if hits.len() == keep {
+                sort_hits(mut hits, q.desc)
+                hits.truncate(q.count)
+                bound = .Some(hits[q.count - 1].meters)
+            }
+        }
+        if q.any && hits.len() == q.count { break }
+    }
+    if q.sorted { sort_hits(mut hits, q.desc) }
+    if q.count != 0 && hits.len() > q.count { hits.truncate(q.count) }
+    hits
 }

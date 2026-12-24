@@ -59,17 +59,28 @@ pub fn parse_unit(s: [u8]) -> Option<Unit> {
     .None
 }
 
-/// Interleaves latitude in even bits and longitude in odd bits (up to 27 bits each).
-priv fn interleave(lat: u32, lon: u32) -> u64 {
-    let out: u64 = 0u64
-    let i: u32 = 0u32
-    while i < 27u32 {
-        if ((lat >> i) & 1u32) != 0u32 { out = out | (1u64 << (i * 2u32).to_u64()) }
-        if ((lon >> i) & 1u32) != 0u32 { out = out | (1u64 << (i * 2u32 + 1u32).to_u64()) }
-        i += 1u32
-    }
-    out
+/// Moves bit i of `x` to bit 2i.
+priv fn spread(x: u64) -> u64 {
+    let v = x & 0xffff_ffffu64
+    v = (v | v << 16u64) & 0x0000_ffff_0000_ffffu64
+    v = (v | v << 8u64) & 0x00ff_00ff_00ff_00ffu64
+    v = (v | v << 4u64) & 0x0f0f_0f0f_0f0f_0f0fu64
+    v = (v | v << 2u64) & 0x3333_3333_3333_3333u64
+    (v | v << 1u64) & 0x5555_5555_5555_5555u64
 }
+
+/// Moves bit 2i of `x` to bit i, and drops the odd bits.
+priv fn squeeze(x: u64) -> u64 {
+    let v = x & 0x5555_5555_5555_5555u64
+    v = (v | v >> 1u64) & 0x3333_3333_3333_3333u64
+    v = (v | v >> 2u64) & 0x0f0f_0f0f_0f0f_0f0fu64
+    v = (v | v >> 4u64) & 0x00ff_00ff_00ff_00ffu64
+    v = (v | v >> 8u64) & 0x0000_ffff_0000_ffffu64
+    (v | v >> 16u64) & 0xffff_ffffu64
+}
+
+/// Interleaves latitude in even bits and longitude in odd bits.
+priv fn interleave(lat: u32, lon: u32) -> u64 { spread(lat.to_u64()) | spread(lon.to_u64()) << 1u64 }
 
 /// 52-bit (occasionally 54-bit at the exact upper boundary) geohash score.
 pub fn encode(lon: f64, lat: f64) -> u64 {
@@ -81,18 +92,8 @@ pub fn encode(lon: f64, lat: f64) -> u64 {
 /// Decodes a geohash score to the center of its cell, clamped to the latitude/longitude bounds.
 /// Matches the reference's cell-min/cell-max-average arithmetic.
 pub fn decode(score: u64) -> Point {
-    let lat_bits: u64 = 0u64
-    let lon_bits: u64 = 0u64
-    let i: u32 = 0u32
-    while i < 32u32 {
-        if ((score >> (i * 2u32).to_u64()) & 1u64) != 0u64 {
-            lat_bits = lat_bits | (1u64 << i.to_u64())
-        }
-        if ((score >> (i * 2u32 + 1u32).to_u64()) & 1u64) != 0u64 {
-            lon_bits = lon_bits | (1u64 << i.to_u64())
-        }
-        i += 1u32
-    }
+    let lat_bits = squeeze(score)
+    let lon_bits = squeeze(score >> 1u64)
     let la = lat_bits.to_f64()
     let lo = lon_bits.to_f64()
     let lat_lo = LAT_MIN + LAT_SPAN * (la / GRID)
@@ -150,6 +151,113 @@ pub fn distance(a: Point, b: Point) -> f64 {
     2.0f64 * EARTH_RADIUS * std.f64.asin(if s > 1.0f64 { 1.0f64 } else { s })
 }
 
+/// A point that many distances are measured from.
+@derive(Copy)
+pub struct Center {
+    at: Point
+    cos_lat: f64
+}
+
+pub fn Center.new(at: Point) -> Center { Center { at, cos_lat: std.f64.cos(at.lat * DEG2RAD) } }
+
+/// The same as `distance(c.at, b)`.
+pub fn Center.distance(c: Center, b: Point) -> f64 {
+    let lat2r = b.lat * DEG2RAD
+    let u = std.f64.sin((lat2r - c.at.lat * DEG2RAD) / 2.0f64)
+    let v = std.f64.sin((b.lon * DEG2RAD - c.at.lon * DEG2RAD) / 2.0f64)
+    let t = u * u + c.cos_lat * std.f64.cos(lat2r) * v * v
+    let s = if t < 0.0f64 { 0.0f64 } else { t.sqrt() }
+    2.0f64 * EARTH_RADIUS * std.f64.asin(if s > 1.0f64 { 1.0f64 } else { s })
+}
+
+// The standard library's sine is within 2 units in the last place, and Redis stores what the C
+// library gives, which almost always rounds correctly. Where the last digit shows, the functions
+// below compute with twice the precision and round once.
+
+/// The sum of two numbers, the second much smaller.
+@derive(Copy)
+priv struct Wide { hi: f64, lo: f64 }
+
+@inline(always)
+priv fn two_sum(a: f64, b: f64) -> Wide {
+    let s = a + b
+    let t = s - a
+    Wide { hi: s, lo: (a - (s - t)) + (b - t) }
+}
+
+/// The exact product, from halves of 26 bits.
+priv fn two_product(a: f64, b: f64) -> Wide {
+    let (ca, cb) = (134217729.0f64 * a, 134217729.0f64 * b)
+    let (ah, bh) = (ca - (ca - a), cb - (cb - b))
+    let (al, bl) = (a - ah, b - bh)
+    let p = a * b
+    Wide { hi: p, lo: ((ah * bh - p) + ah * bl + al * bh) + al * bl }
+}
+
+priv fn wide_mul(a: Wide, b: Wide) -> Wide {
+    let p = two_product(a.hi, b.hi)
+    two_sum(p.hi, p.lo + (a.hi * b.lo + a.lo * b.hi))
+}
+
+priv fn wide_add(a: Wide, b: Wide) -> Wide {
+    let s = two_sum(a.hi, b.hi)
+    two_sum(s.hi, s.lo + a.lo + b.lo)
+}
+
+priv fn wide_div(a: Wide, d: f64) -> Wide {
+    let q = a.hi / d
+    let p = two_product(q, d)
+    two_sum(q, ((a.hi - p.hi) - p.lo + a.lo) / d)
+}
+
+/// The Taylor series of the sine (`first` 1) or the cosine (`first` 0), for up to a quarter turn.
+priv fn series(x: Wide, first: u64) -> Wide {
+    let square = wide_mul(x, x)
+    let minus = Wide { hi: -square.hi, lo: -square.lo }
+    let term = if first == 1u64 { x } else { Wide { hi: 1.0f64, lo: 0.0f64 } }
+    let sum = term
+    let n = first
+    while n < 30u64 {
+        term = wide_div(wide_mul(term, minus), ((n + 1u64) * (n + 2u64)).to_f64())
+        sum = wide_add(sum, term)
+        if std.f64.abs(term.hi) < 1.0e-34f64 { break }
+        n += 2u64
+    }
+    sum
+}
+
+/// The sine of up to half a turn.
+priv fn exact_sin(x: f64) -> f64 {
+    let a = std.f64.abs(x)
+    let wide = Wide { hi: a, lo: 0.0f64 }
+    if a > 1.5707963267948966f64 {
+        let rest = two_sum(3.141592653589793f64, -a)
+        wide = two_sum(rest.hi, rest.lo + 1.2246467991473532e-16f64)
+    }
+    let s = series(wide, 1u64).hi
+    if x < 0.0f64 { -s } else { s }
+}
+
+priv fn exact_asin(s: f64) -> f64 {
+    // One step of Newton's method from an answer that is nearly right.
+    let y = std.f64.asin(s)
+    let slope = std.f64.cos(y)
+    if slope < 1.0e-6f64 { return y }
+    let now = series(Wide { hi: y, lo: 0.0f64 }, 1u64)
+    y + ((s - now.hi) - now.lo) / slope
+}
+
+/// Like `distance`, with the last digit that Redis has.
+pub fn exact_distance(a: Point, b: Point) -> f64 {
+    let (lat1r, lat2r) = (a.lat * DEG2RAD, b.lat * DEG2RAD)
+    let u = exact_sin((lat2r - lat1r) / 2.0f64)
+    let v = exact_sin((b.lon * DEG2RAD - a.lon * DEG2RAD) / 2.0f64)
+    let cos1 = series(Wide { hi: lat1r, lo: 0.0f64 }, 0u64).hi
+    let cos2 = series(Wide { hi: lat2r, lo: 0.0f64 }, 0u64).hi
+    let s = (u * u + cos1 * cos2 * v * v).sqrt()
+    2.0f64 * EARTH_RADIUS * exact_asin(if s > 1.0f64 { 1.0f64 } else { s })
+}
+
 /// Appends a distance in the given unit as `%.4f`.
 pub fn push_distance(mut out: str, meters: f64, unit: Unit) {
     let v = meters / unit_factor(unit)
@@ -195,70 +303,35 @@ pub fn geohash_lonlat(lon: f64, lat: f64) -> str {
     geohash(encode(lon, lat))
 }
 
-/// Bounding rectangle of a circle, conservative and clamped to the geohash grid.
-pub fn radius_rect(center: Point, radius_m: f64, unit: Unit) -> Rect {
-    let r = radius_m * unit_factor(unit)
-    if !(r > 0.0f64) {
-        return Rect { min_lon: center.lon, min_lat: center.lat, max_lon: center.lon, max_lat: center.lat }
-    }
-    let delta = r / EARTH_RADIUS
-    let lat_d = delta * RAD2DEG
-    let min_lat = center.lat - lat_d
-    let max_lat = center.lat + lat_d
-    if min_lat < LAT_MIN { min_lat = LAT_MIN }
-    if max_lat > LAT_MAX { max_lat = LAT_MAX }
-    // Spherical cap longitude half-width. A cap that reaches a pole or spans at
-    // least a hemisphere covers every longitude.
+/// The rectangle around a circle. Its longitudes may pass 180 degrees, and it is a little too large.
+pub fn radius_rect(center: Point, radius: f64, unit: Unit) -> Rect {
+    let delta = radius * unit_factor(unit) / EARTH_RADIUS
     let sin_d = std.f64.sin(delta)
     let cos_lat = std.f64.cos(center.lat * DEG2RAD)
-    let reaches_pole = center.lat - lat_d <= -90.0f64 || center.lat + lat_d >= 90.0f64
-    let lon_half: f64 = if !reaches_pole && delta < 1.5707963267948966f64 && cos_lat > 0.0f64 && sin_d < cos_lat {
-        std.f64.asin(sin_d / cos_lat) * RAD2DEG + 1.0e-9f64
-    } else {
-        180.0f64
-    }
-    let a0 = center.lon - lon_half
-    let b0 = center.lon + lon_half
-    let wraps = lon_half >= 180.0f64 || a0 < LON_MIN || b0 > LON_MAX
-    let ca = if wraps { LON_MIN } else { a0 }
-    let cb = if wraps { LON_MAX } else { b0 }
-    Rect { min_lon: ca, min_lat, max_lon: cb, max_lat }
+    // A circle around a pole, or of a quarter of the globe, may touch every longitude.
+    let round = delta >= 1.57f64 || sin_d >= cos_lat
+    around(center, delta * RAD2DEG, if round { 180.0f64 } else { std.f64.asin(sin_d / cos_lat) * RAD2DEG })
 }
 
-/// Bounding rectangle of an axis-aligned search box, conservative and clamped.
-pub fn box_rect(center: Point, width_m: f64, height_m: f64, unit: Unit) -> Rect {
-    let w = width_m * unit_factor(unit)
-    let h = height_m * unit_factor(unit)
-    let lat_d = (h / 2.0f64) / EARTH_RADIUS * RAD2DEG
-    let min_lat = center.lat - lat_d
-    let max_lat = center.lat + lat_d
-    if min_lat < LAT_MIN { min_lat = LAT_MIN }
-    if max_lat > LAT_MAX { max_lat = LAT_MAX }
-    let min_lon = LON_MIN
-    let max_lon = LON_MAX
-    if w > 0.0f64 && h >= 0.0f64 {
-        let max_abs = if -min_lat > max_lat { -min_lat } else { max_lat }
-        let c = std.f64.cos(max_abs * DEG2RAD)
-        let s = std.f64.sin((w / 2.0f64) / (2.0f64 * EARTH_RADIUS))
-        if c > 0.0f64 && s < c {
-            let lon_d = 2.0f64 * std.f64.asin(s / c) * RAD2DEG + 1.0e-9f64
-            if lon_d >= 180.0f64 {
-                min_lon = LON_MIN
-                max_lon = LON_MAX
-            } else {
-                let a0 = center.lon - lon_d
-                let b0 = center.lon + lon_d
-                if a0 < LON_MIN || b0 > LON_MAX {
-                    min_lon = LON_MIN
-                    max_lon = LON_MAX
-                } else {
-                    min_lon = a0
-                    max_lon = b0
-                }
-            }
-        }
-    }
-    Rect { min_lon, min_lat, max_lon, max_lat }
+/// The rectangle around a box, like `radius_rect`. The width is measured at each latitude.
+pub fn box_rect(center: Point, width: f64, height: f64, unit: Unit) -> Rect {
+    let lat_half = height * unit_factor(unit) / 2.0f64 / EARTH_RADIUS * RAD2DEG
+    let quarter = width * unit_factor(unit) / 4.0f64 / EARTH_RADIUS
+    // The box covers most degrees where it is nearest to a pole.
+    let top = std.f64.abs(center.lat) + lat_half
+    let cos_lat = if top >= LAT_MAX { std.f64.cos(LAT_MAX * DEG2RAD) } else { std.f64.cos(top * DEG2RAD) }
+    let sin_q = std.f64.sin(quarter)
+    let round = quarter >= 1.57f64 || sin_q >= cos_lat
+    around(center, lat_half, if round { 180.0f64 } else { 2.0f64 * std.f64.asin(sin_q / cos_lat) * RAD2DEG })
+}
+
+priv fn around(center: Point, lat_half: f64, lon_half: f64) -> Rect {
+    let pad = 1.0e-7f64
+    let lat = lat_half * 1.000001f64 + pad
+    let lon = lon_half * 1.000001f64 + pad
+    let (from, to) = if lon >= 180.0f64 { (LON_MIN, LON_MAX) } else { (center.lon - lon, center.lon + lon) }
+    let (low, high) = (center.lat - lat, center.lat + lat)
+    Rect { min_lon: from, max_lon: to, min_lat: if low < LAT_MIN { LAT_MIN } else { low }, max_lat: if high > LAT_MAX { LAT_MAX } else { high } }
 }
 
 pub fn in_radius(p: Point, center: Point, radius_m: f64, unit: Unit) -> bool {
@@ -278,91 +351,58 @@ pub fn in_box(p: Point, center: Point, width_m: f64, height_m: f64, unit: Unit) 
     distance(a, b) <= w / 2.0f64
 }
 
-/// Geohash score ranges covering a rectangle (a superset of the cells inside it).
+/// About how many cells a side of a searched rectangle is split into. More cells leave out more
+/// places that are near the rectangle, but each one is a search in the sorted set.
+const SPLIT: f64 = 4.0f64
+
+/// Scores that cover a rectangle, in ascending ranges that don't touch.
 pub fn ranges(rect: Rect) -> Vec<Range> {
-    let out: Vec<Range> = Vec.with_capacity(16u64)
-    let min_lon = rect.min_lon
-    let max_lon = rect.max_lon
-    let min_lat = rect.min_lat
-    let max_lat = rect.max_lat
-    if min_lon < LON_MIN { min_lon = LON_MIN }
-    if max_lon > LON_MAX { max_lon = LON_MAX }
-    if min_lat < LAT_MIN { min_lat = LAT_MIN }
-    if max_lat > LAT_MAX { max_lat = LAT_MAX }
-    if min_lon > max_lon || min_lat > max_lat { return out }
-    // Choose a depth so the rectangle spans at most ~24 cells along its larger axis.
-    let wfrac = (max_lon - min_lon) / LON_SPAN
-    let hfrac = (max_lat - min_lat) / LAT_SPAN
-    let frac = if wfrac > hfrac { wfrac } else { hfrac }
-    let max_depth: u64 = 26u64
-    let target: f64 = 24.0f64
-    let depth: u64 = 0u64
-    while depth < max_depth {
-        let next = (1u64 << (depth + 1u64)).to_f64();
-        if frac * next <= target { depth += 1u64 } else { break }
+    let cells: Vec<Range> = Vec.with_capacity(32u64)
+    if rect.min_lon < LON_MIN {
+        cover(mut cells, rect, rect.min_lon + LON_SPAN, LON_MAX)
+        cover(mut cells, rect, LON_MIN, rect.max_lon)
+    } else if rect.max_lon > LON_MAX {
+        cover(mut cells, rect, rect.min_lon, LON_MAX)
+        cover(mut cells, rect, LON_MIN, rect.max_lon - LON_SPAN)
+    } else {
+        cover(mut cells, rect, rect.min_lon, rect.max_lon)
     }
-    // iterative stack of (lat_idx, lon_idx, depth)
-    let lat_idx: Vec<u64> = Vec.with_capacity(64u64)
-    let lon_idx: Vec<u64> = Vec.with_capacity(64u64)
-    let dep: Vec<u64> = Vec.with_capacity(64u64)
-    lat_idx.push(0u64)
-    lon_idx.push(0u64)
-    dep.push(0u64)
-    let pad: f64 = 1.0e-9f64
-    while lat_idx.len() > 0u64 {
-        let n = lat_idx.len()
-        let li = lat_idx[n - 1u64]
-        let oi = lon_idx[n - 1u64]
-        let d = dep[n - 1u64]
-        let _ = lat_idx.pop() ?? 0u64
-        let _ = lon_idx.pop() ?? 0u64
-        let _ = dep.pop() ?? 0u64
-        let cells = (1u64 << d).to_f64()
-        let lat_step = LAT_SPAN / cells
-        let lon_step = LON_SPAN / cells
-        let clo_lat = LAT_MIN + (li.to_f64()) * lat_step
-        let chi_lat = clo_lat + lat_step
-        let clo_lon = LON_MIN + (oi.to_f64()) * lon_step
-        let chi_lon = clo_lon + lon_step
-        if chi_lat < min_lat - pad || clo_lat > max_lat + pad { continue }
-        if chi_lon < min_lon - pad || clo_lon > max_lon + pad { continue }
-        let inside = clo_lat >= min_lat && chi_lat <= max_lat && clo_lon >= min_lon && chi_lon <= max_lon
-        if inside || d >= depth {
-            // build prefix from indices: high bits are the first d interleaved pairs
-            let prefix: u64 = 0u64
-            let bit: u64 = d
-            while bit > 0u64 {
-                let k = bit - 1u64
-                let lb = (li >> k) & 1u64
-                let ob = (oi >> k) & 1u64
-                prefix = (prefix << 2u64) | (ob << 1u64) | lb
-                bit -= 1u64
-            }
-            let rem = 52u64 - 2u64 * d
-            let lo = if rem == 0u64 { prefix } else { prefix << rem }
-            let hi = if rem == 0u64 { prefix } else { ((prefix + 1u64) << rem) - 1u64 }
-            out.push(Range { lo, hi })
+    // A place at the very edge of the map has its own cells after the others.
+    if rect.max_lat >= LAT_MAX { cells.push(Range { lo: 1u64 << 52u64, hi: (1u64 << 53u64) - 1u64 }) }
+    if rect.max_lon >= LON_MAX || rect.min_lon <= LON_MIN { cells.push(Range { lo: 1u64 << 53u64, hi: (1u64 << 54u64) - 1u64 }) }
+    cells.sort_unstable_by(|a: Range, b: Range| -> std.Ordering { a.lo.cmp(b.lo) })
+    let out: Vec<Range> = Vec.with_capacity(cells.len())
+    for c in cells {
+        let n = out.len()
+        if n > 0u64 && c.lo <= out[n - 1u64].hi + 1u64 {
+            if c.hi > out[n - 1u64].hi { out[n - 1u64].hi = c.hi }
         } else {
-            let nd = d + 1u64
-            let k: u32 = 0u32
-            while k < 4u32 {
-                let lb = (k & 1u32).to_u64()
-                let ob = ((k >> 1u32) & 1u32).to_u64()
-                lat_idx.push(li * 2u64 + lb)
-                lon_idx.push(oi * 2u64 + ob)
-                dep.push(nd)
-                k += 1u32
-            }
+            out.push(c)
         }
     }
-    // Cells whose axis bits include bit 26 (coordinates at the exact upper bound).
-    let has_top_lat = max_lat >= LAT_MAX - pad
-    let has_top_lon = max_lon >= LON_MAX - pad
-    if min_lat > LAT_MAX - pad { has_top_lat = false }
-    if min_lon > LON_MAX - pad { has_top_lon = false }
-    let _ = has_top_lat
-    if has_top_lon {
-        out.push(Range { lo: 9007199254740992u64, hi: 18014398509481983u64 })
-    }
     out
+}
+
+/// Adds the cells that cover the latitudes of `rect` and these longitudes.
+priv fn cover(mut cells: Vec<Range>, rect: Rect, min_lon: f64, max_lon: f64) {
+    let wide = (max_lon - min_lon) / LON_SPAN
+    let high = (rect.max_lat - rect.min_lat) / LAT_SPAN
+    let side = if wide > high { wide } else { high }
+    let depth: u64 = 0u64
+    while depth < 26u64 && side * (2u64 << depth).to_f64() <= SPLIT { depth += 1u64 }
+    let per_side = (1u64 << depth).to_f64()
+    let last = (1u64 << depth) - 1u64
+    let rest = 52u64 - 2u64 * depth
+    for la in index((rect.min_lat - LAT_MIN) / LAT_SPAN * per_side, last)..index((rect.max_lat - LAT_MIN) / LAT_SPAN * per_side, last) + 1u64 {
+        for lo in index((min_lon - LON_MIN) / LON_SPAN * per_side, last)..index((max_lon - LON_MIN) / LON_SPAN * per_side, last) + 1u64 {
+            let prefix = interleave(la.to_u32(), lo.to_u32())
+            cells.push(Range { lo: prefix << rest, hi: (prefix + 1u64 << rest) - 1u64 })
+        }
+    }
+}
+
+/// `x` rounded down, from 0 to `last`.
+priv fn index(x: f64, last: u64) -> u64 {
+    if !(x > 0.0f64) { return 0u64 }
+    if x >= last.to_f64() { last } else { x.to_u64() }
 }

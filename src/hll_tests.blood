@@ -1,7 +1,22 @@
 namespace pulse.hll
 
 priv fn changed1(mut h: Vec<u8>, e: [u8]) -> bool {
-    if add(mut h, e) is .Some(c) { c } else { false }
+    try { add(mut h, e, 3000u64)? } catch { Corrupt { .. } => false }
+}
+
+/// The count, or `.None` for a corrupt value.
+priv fn counted(h: [u8]) -> Option<u64> {
+    try { .Some(count(h)?) } catch { Corrupt { .. } => .None }
+}
+
+priv fn raised(mut regs: [u8], h: [u8]) -> bool {
+    try { raise(mut regs, h)?; true } catch { Corrupt { .. } => false }
+}
+
+priv fn no_regs() -> Vec<u8> {
+    let regs: Vec<u8> = Vec.with_capacity(REGS)
+    regs.resize_u8(REGS, 0u8)
+    regs
 }
 
 test "hll empty and single add bytes" {
@@ -14,12 +29,14 @@ test "hll empty and single add bytes" {
     // exact reference bytes for PFADD key a
     assert h[16] == 0x71u8 && h[17] == 0xa6u8 && h[18] == 0x84u8
     assert !changed1(mut h, b"a")
-    assert count(h) is .Some(1u64)
-    assert count_cached(mut h) is .Some(1u64)
+    assert cached(h) is .None
+    assert counted(h) is .Some(1u64)
+    write_cache(mut h, 1u64)
+    assert cached(h) is .Some(1u64)
     assert h[8] == 1u8 && h[15] == 0u8
     assert changed1(mut h, b"b")
     assert h[15] == 0x80u8 && h[8] == 1u8
-    assert count(h) is .Some(2u64)
+    assert counted(h) is .Some(2u64)
 }
 
 test "hll spills to dense and merges" {
@@ -32,26 +49,53 @@ test "hll spills to dense and merges" {
     }
     assert h.len() == 12304u64
     assert h[4] == 0u8
-    let c = count(h) ?? 0u64
+    let c = counted(h) ?? 0u64
     assert c > 2900u64 && c < 3200u64
 
     let a = create()
     let b = create()
     assert changed1(mut a, b"x")
     assert changed1(mut b, b"y")
-    if merge_into(mut a, b) is .Some(tr) {
-        assert tr
-    } else {
-        assert false
+    let regs = no_regs()
+    assert raised(mut regs, a) && raised(mut regs, b)
+    assert count_regs(regs) == 2u64
+    let both = from_regs(regs, false, 3000u64)
+    assert !is_dense(both) && counted(both) is .Some(2u64)
+    let packed = from_regs(regs, true, 3000u64)
+    assert is_dense(packed) && packed.len() == 12304u64 && counted(packed) is .Some(2u64)
+}
+
+test "hll packed registers read the same in groups and one by one" {
+    // Every register gets its own value, with all six bits in use.
+    let want = no_regs()
+    for i in 0u64..REGS { want[i] = ((i * 37u64 + i / 64u64) % 64u64).to_u8() }
+    let h = from_regs(want, true, 0u64)
+    for i in 0u64..REGS { assert dense_get(h, i) == want[i] }
+    let regs = no_regs()
+    assert raised(mut regs, h)
+    assert regs.view_of().eq(want)
+    // Raising never lowers a register.
+    let high = no_regs()
+    for i in 0u64..REGS { high[i] = 40u8 }
+    assert raised(mut high, h)
+    for i in 0u64..REGS { assert high[i] == (if want[i] > 40u8 { want[i] } else { 40u8 }) }
+}
+
+test "hll counts packed and separate registers alike" {
+    let h = create()
+    for i in 0u64..20000u64 {
+        let s = "e-$i"
+        let _ = changed1(mut h, std.bytes.of_str(s))
     }
-    assert count(a) is .Some(2u64)
-    assert a[15] == 0x80u8
+    let regs = no_regs()
+    assert raised(mut regs, h)
+    assert (counted(h) ?? 0u64) == count_regs(regs)
 }
 
 test "hll rejects malformed input" {
     assert !is_valid(b"hello")
     assert !is_valid(b"HYLL\x01")
-    assert count(b"HYLL\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") is .None
+    assert !is_valid(b"HYLL\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 }
 
 test "hll malformed bodies do not trap" {
@@ -60,8 +104,21 @@ test "hll malformed bodies do not trap" {
     let z: u64 = 0u64
     while z < 11u64 { d.push_byte(0u8); z += 1u64 }
     d.push_byte(0x7fu8) // truncated XZERO
-    assert count(d) is .Some(_)
-    let _ = add(mut d, b"x")
-    // sparse value that would exceed 32 forces dense when encoded
     assert is_valid(d)
+    assert counted(d) is .None
+    let _ = changed1(mut d, b"x")
+    assert is_valid(d)
+    // Runs that go past the last register.
+    let e = create()
+    e.push_byte(0x00u8)
+    let regs = no_regs()
+    assert counted(e) is .None
+    assert !raised(mut regs, e)
+}
+
+test "hll with every register at its highest has the count Redis gives" {
+    let regs = no_regs()
+    for i in 0u64..REGS { regs[i] = 63u8 }
+    assert count_regs(regs) == 1u64 << 63u64
+    assert (counted(from_regs(regs, true, 0u64)) ?? 0u64) == 1u64 << 63u64
 }
