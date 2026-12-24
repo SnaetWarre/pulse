@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -3409,6 +3410,251 @@ def aof_hyperloglog_restart(ctx):
     with ctx.conn(srv) as c:
         after = [c.command("GET", k)[0] for k in keys]
         ctx.check("same_bytes", after == before, f"differs: {[k for k, a, b in zip(keys, after, before) if a != b]}")
+
+
+@test(
+    "dump_restore_all_types",
+    checks=("restored", "expiry", "bad_payload_keeps_key", "restart"),
+    pulse_only=True,
+    timeout=40,
+)
+def dump_restore_all_types(ctx):
+    path = os.path.join(ctx.tmpdir, "restore.aof")
+    srv = ctx.start_pulse(aof=path)
+    far = "4102444800000"
+    look = {
+        "str": ("GET",), "num": ("GET",), "list": ("LRANGE", "0", "-1"), "long": ("LRANGE", "0", "-1"),
+        "ints": ("SMEMBERS",), "set": ("SMEMBERS",), "timed": ("SPEXPIRETIME", "MEMBERS", "2", "m", "p"),
+        "hash": ("HGETALL",), "big": ("HGETALL",), "hx": ("HPEXPIRETIME", "FIELDS", "2", "f", "g"),
+        "z": ("ZRANGE", "0", "-1", "WITHSCORES"), "zbig": ("ZRANGE", "0", "-1", "WITHSCORES"),
+        "x": ("XRANGE", "-", "+"),
+    }
+
+    def state(c, prefix):
+        out = {}
+        for k, (cmd, *rest) in look.items():
+            v = c.command(cmd, prefix + k, *rest)[0]
+            out[k] = (v, c.command("OBJECT", "ENCODING", prefix + k)[0])
+        out["groups"] = c.command("XINFO", "GROUPS", prefix + "x")[0]
+        # How long the consumer had the entry changes between two calls.
+        out["pending"] = re.sub(rb"(\r\nc\r\n):\d+", rb"\1:n", c.command("XPENDING", prefix + "x", "g", "-", "+", "10")[0])
+        return out
+
+    with ctx.conn(srv) as c:
+        c.command("SET", "str", "ab" * 500)
+        c.command("SET", "num", "-70000")
+        c.command("RPUSH", "list", "a", "-1", "4095", "-4097", "40000", "9000000", "3000000000", "-9223372036854775808", "")
+        c.command("RPUSH", "long", "z" * 9000, *(f"item{i}" for i in range(3000)))
+        c.command("SADD", "ints", "3", "70000", "-1")
+        c.command("SADD", "set", "a", "b", "1")
+        c.command("SADDEX", "timed", "PXAT", far, "MEMBERS", "1", "m")
+        c.command("SADD", "timed", "p")
+        c.command("HSET", "hash", "f", "v", "n", "12")
+        c.command("HSET", "big", "f", "v" * 100, "g", "1")
+        c.command("HSET", "hx", "f", "v", "g", "w")
+        c.command("HPEXPIREAT", "hx", far, "FIELDS", "1", "f")
+        c.command("ZADD", "z", "1", "a", "2.5", "b", "inf", "c", "-0", "d")
+        c.command("ZADD", "zbig", *(x for i in range(200) for x in (str(i / 3), f"m{i}")))
+        for i in ("1-1", "1-2", "5-0"):
+            c.command("XADD", "x", i, "f", i, "g", "7")
+        c.command("XADD", "x", "6-0", "other", "v")
+        c.command("XGROUP", "CREATE", "x", "g", "0")
+        c.command("XREADGROUP", "GROUP", "g", "c", "COUNT", "2", "STREAMS", "x", ">")
+        c.command("XNACK", "x", "g", "FAIL", "IDS", "1", "1-2")
+        c.command("XDEL", "x", "5-0")
+        for k in look:
+            payload = c.command("DUMP", k)[1][1]
+            expect_raw(c, ("RESTORE", "r:" + k, "0", payload), b"+OK\r\n")
+        want = state(c, "")
+        got = state(c, "r:")
+        ctx.check("restored", got == want, f"differ: {[(k, want[k], got[k]) for k in want if want[k] != got[k]]!r}"[:600])
+        payload = c.command("DUMP", "str")[1][1]
+        expect_raw(c, ("RESTORE", "r:str", "100000", payload, "REPLACE"), b"+OK\r\n")
+        ttl = _c_ttl(c, "r:str")
+        ctx.check("expiry", 95 <= ttl <= 100, f"ttl={ttl}")
+        # The checksum is right, but the set has the same member twice.
+        twice = b"\x02\x02\x01a\x01a\x11\x00"
+        twice += crc64_jones(twice).to_bytes(8, "little")
+        raw = c.command("RESTORE", "r:list", "0", twice, "REPLACE")[0]
+        kept = c.command("LLEN", "r:list")[0]
+        ctx.check("bad_payload_keeps_key", raw == b"-ERR Bad data format\r\n" and kept == b":9\r\n", f"{raw!r} {kept!r}")
+        before = state(c, "r:")
+    srv.signal_and_wait(signal.SIGKILL, 3.0)
+    srv = ctx.start_pulse(aof=path)
+    with ctx.conn(srv) as c:
+        after = state(c, "r:")
+        ctx.check("restart", after == before and 90 <= _c_ttl(c, "r:str") <= 100, f"differ: {[k for k in after if after[k] != before[k]]}")
+
+
+@test(
+    "dump_restore_hostile",
+    checks=("nothing", "added", "length", "only_deleted", "read", "duration", "version_16_only", "version_17_only", "counters", "deleted", "huge_list", "name_kept_once", "name_compared_once", "one_block", "memory", "same_node_id", "trim", "ziplist", "idle", "still_there"),
+    pulse_only=True,
+    timeout=40,
+)
+def dump_restore_hostile(ctx):
+    top = 2**64 - 1
+
+    def size(v):
+        return bytes([v]) if v < 64 else b"\x81" + struct.pack(">Q", v)
+
+    def pack(items):
+        """A listpack of small numbers and short strings."""
+        out = []
+        for x in items:
+            if isinstance(x, bytes):
+                one = bytes([0x80 | len(x)]) + x
+            elif 0 <= x < 128:
+                one = bytes([x])
+            else:
+                one = b"\xf4" + struct.pack("<q", x)
+            out.append(one + bytes([len(one)]))
+        out = b"".join(out)
+        return struct.pack("<IH", len(out) + 7, min(len(items), 65535)) + out + b"\xff"
+
+    def stream(entries, length, last, added, groups=b"\x00", duration=100, counters=(0, 0)):
+        """Entries are (sequence, deleted) and all belong to millisecond 1."""
+        dead = sum(d for _, d in entries)
+        items = [len(entries) - dead, dead, 1, b"f", 0]
+        for seq, gone in entries:
+            items += [2 | gone, 0, seq - entries[0][0], b"v", 4]
+        node = pack(items)
+        body = b"\x1b\x01\x10" + struct.pack(">QQ", 1, entries[0][0]) + size(len(node)) + node
+        body += size(length) + size(1) + size(last) + size(1) + size(1) + b"\x00\x00" + size(added) + groups
+        return body + size(duration) + size(100) + b"\x00" + size(counters[0]) + size(counters[1])
+
+    def seal(body):
+        body += b"\x11\x00"
+        return body + crc64_jones(body).to_bytes(8, "little")
+
+    refused = {
+        "nothing": b"",
+        "added": stream([(1, 0), (2, 0)], 2, 2, 1),
+        "length": stream([(1, 0)], 2, 1, 5),
+        "only_deleted": stream([(1, 1)], 0, 1, 1),
+        "read": stream([(1, 0)], 1, 1, 1, groups=b"\x01\x01g\x01\x01\x02\x00\x00\x00"),
+        "duration": stream([(1, 0)], 1, 1, 1, duration=2**63 - 1),
+    }
+    srv = ctx.start_pulse()
+    with ctx.conn(srv) as c:
+        for name, body in refused.items():
+            raw = c.command("RESTORE", "k", "0", seal(body))[0]
+            ctx.check(name, raw == b"-ERR Bad data format\r\n", repr(raw))
+        # Versions 16 and 17 with nothing else, whose first byte reads as the type of a hash or sorted set.
+        for version in (16, 17):
+            raw = c.command("RESTORE", "k", "0", bytes([version]) + bytes(9))[0]
+            ctx.check(f"version_{version}_only", raw == b"-ERR Bad data format\r\n", repr(raw))
+        # Counters at their end go round.
+        expect_raw(c, ("RESTORE", "c", "0", seal(stream([(1, 0)], 1, 1, 1, counters=(top, top)))), b"+OK\r\n")
+        first = c.command("XADD", "c", "IDMP", "p", "i", "*", "f", "v")[0]
+        again = c.command("XADD", "c", "IDMP", "p", "i", "*", "f", "v")[0]
+        info = c.command("XINFO", "STREAM", "c")[0]
+        ok = first == again and b"$10\r\niids-added\r\n:0\r\n$15\r\niids-duplicates\r\n:0\r\n" in info
+        ctx.check("counters", ok, repr((first, again, info)))
+        # One live entry and many deleted ones took time that grew with the square of their number.
+        many = [(1, 0)] + [(i, 1) for i in range(2, 100_002)]
+        start = time.monotonic()
+        expect_raw(c, ("RESTORE", "d", "0", stream(many, 1, 100_001, 100_001) + b"\x11\x00" + bytes(8)), b"+OK\r\n")
+        took = time.monotonic() - start
+        ctx.check("deleted", took < 1.5, f"took {took:.2f} s")
+        # 450 kB that would become a list of 20 million items.
+        run = 150_000
+        total = 8 + 264 * run + 1
+        packed = b"\x07" + struct.pack("<IH", total, 65535) + b"\x00\x01" + b"\xe0\xff\x01" * run + b"\x00\xff"
+        body = b"\x12\x01\x02\xc3" + size(len(packed)) + size(total) + packed
+        raw = c.command("RESTORE", "l", "0", body + b"\x11\x00" + bytes(8))[0]
+        ctx.check("huge_list", raw == b"-ERR Bad data format\r\n", repr(raw))
+        # 1,000 entries with one name of 1 MB, which compresses to 4 kB. The name was copied for each
+        # entry when the first entry has names of its own, and for each block when deleted entries
+        # with higher IDs start new ones. When the first entry spells the name out, each one compared it.
+        long = 1_000_000
+
+        def named(first, rest, count, dead):
+            name_head, name_tail = b"\xf0" + struct.pack("<I", long), bytes([0x3D, 0x84, 0xC5])
+            start = pack([count, dead, 1])[6:-1] + name_head
+            parts = [start, None, name_tail + pack([0])[6:-1]]
+            if first == "same":
+                parts += [pack([0, 0, 0, 1])[6:-1] + name_head, None, name_tail + pack([5, 6])[6:-1]]
+            else:
+                parts[-1] += pack(first)[6:-1]
+            parts[-1] += pack(rest)[6:-1] + b"\xff"
+            total = 6 + sum(long if x is None else len(x) for x in parts)
+            parts[0] = struct.pack("<IH", total, 65535) + parts[0]
+            lzf = b""
+            for x in parts:
+                if x is None:
+                    left = long - 1
+                    lzf += b"\x00n" + b"\xe0\xff\x00" * (left // 264)
+                    left %= 264
+                    while left:
+                        lzf += bytes([min(left, 32) - 1]) + b"n" * min(left, 32)
+                        left -= min(left, 32)
+                else:
+                    lzf += b"".join(bytes([len(x[i : i + 32]) - 1]) + x[i : i + 32] for i in range(0, len(x), 32))
+            body = b"\x1b\x01\x10" + struct.pack(">QQ", 1, 0) + b"\xc3" + size(len(lzf)) + size(total) + lzf
+            return body + size(count) + size(1) + size(99_999) + bytes(4) + size(count + dead) + b"\x00" + size(100) + size(100) + bytes(3) + b"\x11\x00" + bytes(8)
+
+        same = [x for i in range(1, 1001) for x in (2, 0, i, 5, 4)]
+        apart = [x for i in range(1, 1001) for x in (2, 0, i, 5, 4, 3, 0, i + 5000, 5, 4)]
+        own = [0, 0, 0, 33] + [x for i in range(33) for x in (b"k%d" % i, 5)] + [70]
+        # Forget the peak that the list above left.
+        with open(f"/proc/{srv.proc.pid}/clear_refs", "w") as f:
+            f.write("5")
+        for check, payload in (
+            ("name_kept_once", named(own, same, 1001, 0)),
+            ("name_compared_once", named("same", same, 1001, 0)),
+            ("one_block", named([], apart, 1000, 1000)),
+        ):
+            start = time.monotonic()
+            raw = c.command("RESTORE", check, "0", payload)[0]
+            took = time.monotonic() - start
+            last = c.command("XREVRANGE", check, "+", "-", "COUNT", "1")[0]
+            ok = raw == b"+OK\r\n" and b"$6\r\n1-1000\r\n" in last and b"n" * long in last and took < 0.5
+            ctx.check(check, ok, f"{raw!r} {len(last)} took {took:.2f} s")
+        with open(f"/proc/{srv.proc.pid}/status") as f:
+            peak = next(int(x.split()[1]) for x in f if x.startswith("VmHWM"))
+        ctx.check("memory", peak < 200_000, f"peak {peak} kB")
+        # Two nodes with the first ID 5-0 made XINFO STREAM end the server.
+        nodes = b""
+        for ms in (1, 2):
+            node = pack([1, 0, 1, b"f", 0, 2, ms, 0, b"v", 4])
+            nodes += b"\x10" + struct.pack(">QQ", 5, 0) + size(len(node)) + node
+        twins = b"\x1b\x02" + nodes + bytes([2, 7, 0, 6, 0, 0, 0, 2, 0]) + size(100) + size(100) + bytes(3)
+        raw = c.command("RESTORE", "twins", "0", seal(twins))[0]
+        ctx.check("same_node_id", raw == b"-ERR Bad data format\r\n", repr(raw))
+        # Each entry that XTRIM removes looked at all those removed before it.
+        whole = stream([(i, 0) for i in range(1, 200_001)], 200_000, 200_000, 200_000)
+        expect_raw(c, ("RESTORE", "whole", "0", whole + b"\x11\x00" + bytes(8)), b"+OK\r\n")
+        start = time.monotonic()
+        raw = c.command("XTRIM", "whole", "MAXLEN", "101000")[0]
+        took = time.monotonic() - start
+        first = c.command("XRANGE", "whole", "-", "+", "COUNT", "1")[0]
+        ctx.check("trim", raw == b":99000\r\n" and b"1-99001\r\n" in first and took < 0.7, f"{raw!r} {first!r} took {took:.2f} s")
+        # The header of a ziplist says where the last item is and how many there are, and each item
+        # how long the one before it was.
+        good = struct.pack("<IIH", 17, 13, 2) + b"\x00\x01a\x03\x01b\xff"
+        good = struct.pack("<I", len(good)) + good[4:]
+        replies = []
+        for at, value in ((None, 0), (4, 10), (8, 3), (13, 2)):
+            z = bytearray(good)
+            if at is not None:
+                z[at] = value
+            replies.append(c.command("RESTORE", "zl", "0", seal(b"\x0a" + size(len(z)) + bytes(z)), "REPLACE")[0])
+        ctx.check("ziplist", replies == [b"+OK\r\n"] + [b"-ERR Bad data format\r\n"] * 3, repr(replies))
+        # The clock for idle times has 24 bits.
+        expect_raw(c, ("RESTORE", "zl", "0", seal(b"\x00\x01a"), "REPLACE", "IDLETIME", "20000000"), b"+OK\r\n")
+        idle = c.command("OBJECT", "IDLETIME", "zl")[0]
+        ctx.check("idle", idle in (b":3222784\r\n", b":3222785\r\n"), repr(idle))
+        ctx.check("still_there", c.command("PING")[0] == b"+PONG\r\n", "no reply")
+
+
+def crc64_jones(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc >> 1 ^ (0x95AC9329AC4BC9B5 if crc & 1 else 0)
+    return crc
 
 
 def main():

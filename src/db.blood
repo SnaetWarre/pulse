@@ -225,7 +225,7 @@ priv fn release(mut db: Db, kind: Kind, id: u32) {
     }
 }
 
-priv fn empty_zset(key: std.crypto.SipKey) -> ZSet {
+fn empty_zset(key: std.crypto.SipKey) -> ZSet {
     ZSet { scores: pulse.dict.Dict.new(key), order: pulse.zset.ZSet.new() }
 }
 
@@ -845,6 +845,23 @@ pub fn Db.idle_seconds(mut db: Db, k: [u8], now: i64) -> Option<i64> {
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
     .Some((db.clock.saturating_sub(db.entries[i].access).to_u64() * 1024 / 1000).to_i64())
 }
+
+/// Sets when the new value at `k` was last used or how often, for RESTORE. The memory policy decides
+/// which one counts.
+pub fn Db.set_access(mut db: Db, k: [u8], idle: Option<i64>, freq: Option<i64>, now: i64) {
+    let .Some(i) = Db.find(mut db, k, now) else { return }
+    if db.lfu {
+        db.entries[i].access = lfu_minutes(db) << 8 | (freq ?? LFU_NEW.to_i64()).to_u32()
+    } else if idle is .Some(given) {
+        // Redis counts seconds in 24 bits.
+        let secs = given % 16_777_216
+        let ticks = (secs.to_u64().saturating_mul(1000) / 1024).saturating_add(if secs % 128 == 0 { 0 } else { 1 })
+        db.entries[i].access = if ticks >= db.clock.to_u64() { 0 } else { db.clock - ticks.to_u32() }
+    }
+}
+
+/// The hash key that new containers of this keyspace use.
+pub fn Db.dict_key(db: Db) -> std.crypto.SipKey { db.key }
 
 /// The access counter of `k`, or `.None` when missing.
 pub fn Db.access_freq(mut db: Db, k: [u8], now: i64) -> Option<i64> {

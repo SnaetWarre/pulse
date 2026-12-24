@@ -86,7 +86,8 @@ pub fn compress_into(src: [u8], mut dst: [u8]) -> Option<u64> {
         let entry = table[h]
         let cand: i64 = if entry == 0u32 { -1i64 } else { entry.to_i64() - 1i64 }
         table[h] = (ip + 1u64).to_u32()
-        if cand >= 0i64 {
+        // Redis never refers back to the very first byte.
+        if cand > 0i64 {
             let rf = cand.to_u64()
             if ip > rf && ip - rf <= 8191u64
                 && src[rf] == src[ip] && src[rf + 1u64] == src[ip + 1u64]

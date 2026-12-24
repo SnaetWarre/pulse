@@ -1,0 +1,350 @@
+/// Streams to and from the form that DUMP and RDB files have.
+namespace pulse.stream
+
+/// The forms Redis has written streams in. Each added something to the one before it.
+priv const WITH_COUNTERS: u8 = 19
+priv const WITH_ACTIVE_TIME: u8 = 21
+priv const WITH_PRODUCERS: u8 = 26
+pub const DUMP_TYPE: u8 = 27
+
+priv fn put_id(mut out: Vec<u8>, id: Id) {
+    pulse.rdb.push_u64_be(mut out, id.ms)
+    pulse.rdb.push_u64_be(mut out, id.seq)
+}
+
+priv fn put_id_lens(mut out: Vec<u8>, id: Id) {
+    pulse.rdb.push_len(mut out, id.ms)
+    pulse.rdb.push_len(mut out, id.seq)
+}
+
+/// Writes a block as Redis packs it: the first entry's ID and names, and each entry as a distance
+/// from that ID, with names only where they differ.
+@overflow(wrap)
+priv fn write_block(mut out: Vec<u8>, b: Block) {
+    let lp = pulse.rdb.lp_new()
+    let n = b.ids.len()
+    pulse.rdb.lp_push_int(mut lp, b.alive.to_i64())
+    pulse.rdb.lp_push_int(mut lp, (n - b.alive).to_i64())
+    pulse.rdb.lp_push_int(mut lp, b.lead.len().to_i64())
+    for i in b.lead { pulse.rdb.lp_push_bytes(mut lp, name_slice(b.names, b.name_ends, i.to_u64())) }
+    pulse.rdb.lp_push_int(mut lp, 0)
+    for slot in 0..n {
+        let off = (b.offsets[slot] & OFFSET_MASK).to_u64()
+        let (count, from) = get_varint(b.data, off) ?? break
+        let same = count == b.lead.len()
+        let at = from
+        for i in 0..count {
+            if !same { break }
+            let (name, next) = get_varint(b.data, at) ?? break
+            let (len, body) = get_varint(b.data, next) ?? break
+            if name != b.lead[i].to_u64() { same = false }
+            at = body + len
+        }
+        pulse.rdb.lp_push_int(mut lp, (if b.is_alive(slot) { 0i64 } else { 1i64 }) + (if same { 2i64 } else { 0i64 }))
+        pulse.rdb.lp_push_int(mut lp, (b.ids[slot].ms - b.base.ms).to_i64())
+        pulse.rdb.lp_push_int(mut lp, (b.ids[slot].seq - b.base.seq).to_i64())
+        if !same { pulse.rdb.lp_push_int(mut lp, count.to_i64()) }
+        at = from
+        for _ in 0..count {
+            let (name, next) = get_varint(b.data, at) ?? break
+            let (len, body) = get_varint(b.data, next) ?? break
+            if !same { pulse.rdb.lp_push_bytes(mut lp, name_slice(b.names, b.name_ends, name)) }
+            pulse.rdb.lp_push_bytes(mut lp, b.data[body..body + len])
+            at = body + len
+        }
+        pulse.rdb.lp_push_int(mut lp, if same { count.to_i64() + 3 } else { 2 * count.to_i64() + 4 })
+    }
+    pulse.rdb.push_len(mut out, 16)
+    put_id(mut out, b.base)
+    pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp))
+}
+
+priv fn write_group(mut out: Vec<u8>, g: Group) {
+    pulse.rdb.write_string(mut out, g.name)
+    put_id_lens(mut out, g.last_delivered)
+    pulse.rdb.push_len(mut out, if g.entries_read < 0 { std.u64.MAX } else { g.entries_read.to_u64() })
+    pulse.rdb.push_len(mut out, g.pel.len())
+    let free: Vec<(u64, Id)> = []
+    let _ = walk_range(g.pel, std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, p: Pending| -> () {
+        put_id(mut out, id)
+        pulse.rdb.push_u64_le(mut out, p.delivery_time.to_u64())
+        pulse.rdb.push_len(mut out, p.count.to_u64())
+        if p.owner == NO_CONSUMER { free.push((p.seq, id)) }
+    })
+    let order: Vec<u64> = []
+    for i in 0..g.consumers.len() { if g.consumers[i].alive { order.push(i) } }
+    order.sort_by(|a, b| g.consumers[a].name.cmp(g.consumers[b].name))
+    pulse.rdb.push_len(mut out, order.len())
+    for i in order {
+        let c = g.consumers[i]
+        pulse.rdb.write_string(mut out, c.name)
+        pulse.rdb.push_u64_le(mut out, c.seen.to_u64())
+        pulse.rdb.push_u64_le(mut out, if c.active == 0 { std.u64.MAX } else { c.active.to_u64() })
+        pulse.rdb.push_len(mut out, c.pending.len())
+        let _ = walk_range(c.pending, std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, _v: u8| -> () { put_id(mut out, id) })
+    }
+    // What was released goes in the order it was released in.
+    free.sort()
+    pulse.rdb.push_len(mut out, free.len())
+    for f in free { put_id(mut out, f.1) }
+}
+
+/// Writes the whole stream, with groups, consumers and producers in the order of their names.
+pub fn Stream.write(s: Stream, mut out: Vec<u8>) {
+    pulse.rdb.push_len(mut out, s.blocks.len() - s.block_head)
+    for i in s.block_head..s.blocks.len() { write_block(mut out, s.blocks[i]) }
+    pulse.rdb.push_len(mut out, s.count)
+    put_id_lens(mut out, s.last)
+    put_id_lens(mut out, s.first_id() ?? Id.min())
+    put_id_lens(mut out, s.max_deleted)
+    pulse.rdb.push_len(mut out, s.added)
+    let order: Vec<u64> = []
+    for i in 0..s.groups.len() { if s.groups[i].alive { order.push(i) } }
+    order.sort_by(|a, b| s.groups[a].name.cmp(s.groups[b].name))
+    pulse.rdb.push_len(mut out, order.len())
+    for i in order { write_group(mut out, s.groups[i]) }
+    pulse.rdb.push_len(mut out, s.idmp_duration)
+    pulse.rdb.push_len(mut out, s.idmp_maxsize)
+    order.clear()
+    let (pids, producers) = (s.producers.keys_view(), s.producers.values_view())
+    for i in 0..producers.len() { if producers[i].records.len() > 0 { order.push(i) } }
+    order.sort_by(|a, b| pids[a].cmp(pids[b]))
+    pulse.rdb.push_len(mut out, order.len())
+    for i in order {
+        pulse.rdb.write_string(mut out, pids[i])
+        let records = producers[i].records
+        pulse.rdb.push_len(mut out, records.len())
+        for j in 0..records.len() {
+            let r = records.get(j) ?? break
+            pulse.rdb.write_string(mut out, r.iid)
+            put_id_lens(mut out, r.stream_id)
+        }
+    }
+    pulse.rdb.push_len(mut out, s.iids_added)
+    pulse.rdb.push_len(mut out, s.iids_duplicates)
+}
+
+priv fn read_id(mut r: pulse.rdb.Rd) -> Id fails { pulse.rdb.Bad } {
+    let (ms, seq) = pulse.rdb.rd_id16(mut r)?
+    Id { ms, seq }
+}
+
+priv fn read_id_lens(mut r: pulse.rdb.Rd) -> Id fails { pulse.rdb.Bad } {
+    Id { ms: pulse.rdb.rd_len(mut r)?, seq: pulse.rdb.rd_len(mut r)? }
+}
+
+/// A time or a count, which have to fit a signed number.
+priv fn signed(v: u64) -> i64 fails { pulse.rdb.Bad } {
+    if v > std.i64.MAX.to_u64() { fail pulse.rdb.Bad {} }
+    v.to_i64()
+}
+
+priv fn read_time(mut r: pulse.rdb.Rd) -> u64 fails { pulse.rdb.Bad } { std.bytes.load_u64_le(r.take(8)?, 0) }
+
+/// What a field and an entry take besides their bytes.
+priv const FIELD_COST: u64 = 16
+priv const ENTRY_COST: u64 = 24
+
+/// Adds one node of entries to the end, as one block. Names of the node are kept once, and fields go
+/// straight into the block, so it takes about as much memory as the node itself.
+@overflow(wrap)
+priv fn read_block(mut s: Stream, mut r: pulse.rdb.Rd) fails { pulse.rdb.Bad } {
+    let bad = pulse.rdb.Bad {}
+    let head = pulse.rdb.rd_string(mut r)?
+    if head.len() != 16 { fail bad }
+    let key = pulse.rdb.Rd { d: head }
+    let base = read_id(mut key)?
+    // Nodes are in the order of their first IDs, and no two have the same.
+    if s.blocks.len() > 0 && base <= s.blocks[s.blocks.len() - 1].base { fail bad }
+    let raw = pulse.rdb.rd_string(mut r)?
+    let w = pulse.rdb.Walk.open(raw)?
+    // Numbers are written out here, as fields and values are always text.
+    let text: Vec<u8> = []
+    let alive = w.int(raw)?
+    let dead = w.int(raw)?
+    let count = w.int(raw)?
+    if count < 0 || count.to_u64() > w.n { fail bad }
+    let b = Block { base, packed: 13 + packed_int(count) }
+    for _ in 0..count.to_u64() {
+        r.spend(FIELD_COST)?
+        let name = w.next(mut text)?.bytes(raw, text)
+        b.packed += packed_str(name)
+        let idx = b.find_or_add_name(name)
+        b.lead.push(idx.to_u32())
+    }
+    if w.int(raw)? != 0 { fail bad }
+    // The live entries before this node all have lower IDs.
+    let newest: Option<Id> = if s.blocks.len() > 0 { .Some(s.blocks[s.blocks.len() - 1].last) } else { .None }
+    let seen: (i64, i64) = (0, 0)
+    while w.n > 0 {
+        r.spend(ENTRY_COST)?
+        let flags = w.int(raw)?
+        let id = Id { ms: base.ms + w.int(raw)?.to_u64(), seq: base.seq + w.int(raw)?.to_u64() }
+        let (gone, same) = (flags & 1 != 0, flags & 2 != 0)
+        let n = (if same { count } else { w.int(raw)? }).to_u64()
+        // A negative count is a huge one here.
+        if n > w.n { fail bad }
+        if gone { seen.1 += 1 } else {
+            seen.0 += 1
+            if newest is .Some(last) && id <= last { fail bad }
+            newest = .Some(id)
+        }
+        // XSETID can lower the last ID below that of a deleted entry, and then lower IDs follow it.
+        // IDs within a block have to rise, so the deleted entry goes.
+        let held = b.ids.len()
+        if held > 0 && id <= b.ids[held - 1] {
+            if gone {
+                for _ in 0..if same { n } else { 2 * n } { let _ = w.next(mut text)? }
+                let _ = w.int(raw)?
+                continue
+            }
+            while held > 0 && b.ids[held - 1] >= id {
+                held -= 1
+                b.data.truncate((b.offsets[held] & OFFSET_MASK).to_u64())
+            }
+            b.ids.truncate(held)
+            b.offsets.truncate(held)
+        }
+        let at = b.data.len()
+        if at > OFFSET_MASK.to_u64() { fail bad }
+        put_varint(mut b.data, n)
+        // Whether it has the names of the node, spelled out or not, and what spelling them out takes.
+        let repeats = same || n == b.lead.len()
+        let (names, values): (u64, u64) = (0, 0)
+        for i in 0..n {
+            r.spend(FIELD_COST)?
+            let idx = if same { b.lead[i].to_u64() } else {
+                let name = w.next(mut text)?.bytes(raw, text)
+                names += packed_str(name)
+                if i < b.lead.len() && name_slice(b.names, b.name_ends, b.lead[i].to_u64()).eq(name) { b.lead[i].to_u64() }
+                else { repeats = false; b.find_or_add_name(name) }
+            }
+            let value = w.next(mut text)?.bytes(raw, text)
+            values += packed_str(value)
+            put_varint(mut b.data, idx)
+            put_varint(mut b.data, value.len())
+            b.data.push_bytes(value)
+        }
+        let _ = w.int(raw)?
+        b.ids.push(id)
+        b.offsets.push(at.to_u32() | if gone { DEAD } else { 0 })
+        b.packed += 2 + packed_step(base.ms, id.ms) + packed_step(base.seq, id.seq) + values
+        b.packed += if repeats { packed_int(n.to_i64() + 3) } else { packed_int(n.to_i64()) + names + packed_int(2 * n.to_i64() + 4) }
+        b.taken += 1
+        b.newest = id
+        if !gone {
+            if b.alive == 0 { b.first = id }
+            b.last = id
+            b.alive += 1
+        }
+    }
+    if seen.0 == 0 || seen.0 != alive || seen.1 != dead { fail bad }
+    s.count += b.alive
+    s.blocks.push(move b)
+}
+
+/// An owner that has not been read yet.
+priv const UNKNOWN: u64 = NO_CONSUMER - 1
+
+/// Gives the pending entry `id` its owner, once, and returns its place. `pending` rises by ID.
+priv fn claim(mut pending: Vec<(Id, Pending)>, id: Id, owner: u64) -> u64 fails { pulse.rdb.Bad } {
+    let (lo, hi) = (0u64, pending.len())
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if pending[m].0 < id { lo = m + 1 } else { hi = m }
+    }
+    if lo == pending.len() || pending[lo].0 != id || pending[lo].1.owner != UNKNOWN { fail pulse.rdb.Bad {} }
+    pending[lo].1.owner = owner
+    lo
+}
+
+priv fn read_group(s: Stream, mut r: pulse.rdb.Rd, kind: u8) -> Group fails { pulse.rdb.Bad } {
+    let bad = pulse.rdb.Bad {}
+    let name = pulse.rdb.rd_string(mut r)?
+    let last = read_id_lens(mut r)?
+    let read = if kind >= WITH_COUNTERS { pulse.rdb.rd_len(mut r)? } else { position_of(s, last) ?? std.u64.MAX }
+    if read != std.u64.MAX && read > s.added { fail bad }
+    let g = new_group(s.key, name, last, if read == std.u64.MAX { -1 } else { read.to_i64() })
+    let pending: Vec<(Id, Pending)> = []
+    // Delivery time and place in `pending`.
+    let order: Vec<(i64, u64)> = []
+    for i in 0..pulse.rdb.rd_len(mut r)? {
+        let id = read_id(mut r)?
+        if i > 0 && id <= pending[i - 1].0 { fail bad }
+        let delivery_time = signed(read_time(mut r)?)?
+        let count = signed(pulse.rdb.rd_len(mut r)?)?
+        // The owner follows below.
+        pending.push((id, Pending { owner: UNKNOWN, delivery_time, count }))
+    }
+    for _ in 0..pulse.rdb.rd_len(mut r)? {
+        let name = pulse.rdb.rd_string(mut r)?
+        if consumer_slot(g, name) is .Some(_) { fail bad }
+        let seen = signed(read_time(mut r)?)?
+        let slot = ensure_consumer(mut g, name, seen)
+        let active = if kind >= WITH_ACTIVE_TIME { read_time(mut r)? } else { seen.to_u64() }
+        g.consumers[slot].active = if active == std.u64.MAX { 0 } else { signed(active)? }
+        for _ in 0..pulse.rdb.rd_len(mut r)? {
+            let at = claim(mut pending, read_id(mut r)?, slot)?
+            order.push((pending[at].1.delivery_time, at))
+        }
+    }
+    // Oldest delivery first, then what was released in its own order.
+    order.sort()
+    for o in order { pel_insert(mut g, pending[o.1].0, pending[o.1].1) }
+    let owned = order.len()
+    if kind >= DUMP_TYPE {
+        for _ in 0..pulse.rdb.rd_len(mut r)? {
+            let at = claim(mut pending, read_id(mut r)?, NO_CONSUMER)?
+            pending[at].1.delivery_time = 0
+            pel_insert(mut g, pending[at].0, pending[at].1)
+            owned += 1
+        }
+    }
+    if owned != pending.len() { fail bad }
+    g
+}
+
+/// Whether streams of this type can be read.
+pub fn readable(kind: u8) -> bool { kind == 15 || kind == WITH_COUNTERS || kind == WITH_ACTIVE_TIME || kind == WITH_PRODUCERS || kind == DUMP_TYPE }
+
+/// Reads a whole stream. What it accepts can be used without further checks.
+pub fn Stream.read(key: std.crypto.SipKey, mut r: pulse.rdb.Rd, kind: u8) -> Stream fails { pulse.rdb.Bad } {
+    let bad = pulse.rdb.Bad {}
+    let s = Stream.new(key)
+    for _ in 0..pulse.rdb.rd_len(mut r)? { read_block(mut s, mut r)? }
+    if pulse.rdb.rd_len(mut r)? != s.count { fail bad }
+    s.last = read_id_lens(mut r)?
+    if s.count > 0 && s.blocks[s.blocks.len() - 1].last > s.last { fail bad }
+    s.added = s.count
+    if kind >= WITH_COUNTERS {
+        let _ = read_id_lens(mut r)?
+        s.max_deleted = read_id_lens(mut r)?
+        s.added = pulse.rdb.rd_len(mut r)?
+        if s.added < s.count { fail bad }
+        let _ = signed(s.added)?
+    }
+    for _ in 0..pulse.rdb.rd_len(mut r)? {
+        let g = read_group(s, mut r, kind)?
+        if group_slot(s, g.name) is .Some(_) { fail bad }
+        s.group_index.insert(g.name.clone(), s.groups.len())
+        s.groups.push(move g)
+    }
+    if kind >= WITH_PRODUCERS {
+        s.idmp_duration = pulse.rdb.rd_len(mut r)?
+        s.idmp_maxsize = pulse.rdb.rd_len(mut r)?
+        if s.idmp_duration < 1 || s.idmp_duration > MAX_DURATION || s.idmp_maxsize < 1 || s.idmp_maxsize > MAX_IIDS { fail bad }
+        for _ in 0..pulse.rdb.rd_len(mut r)? {
+            let pid = pulse.rdb.rd_string(mut r)?
+            if s.producers.contains(pid) { fail bad }
+            for _ in 0..pulse.rdb.rd_len(mut r)? {
+                let iid = pulse.rdb.rd_string(mut r)?
+                if idmp_lookup(s, pid, iid) is .Some(_) { fail bad }
+                let id = read_id_lens(mut r)?
+                idmp_put(mut s, pid, iid, id, time_of(id))
+            }
+        }
+        s.iids_added = pulse.rdb.rd_len(mut r)?
+        s.iids_duplicates = pulse.rdb.rd_len(mut r)?
+    }
+    s
+}

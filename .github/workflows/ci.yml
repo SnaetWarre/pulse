@@ -49,3 +49,4 @@ jobs:
           for family in strings bitmaps lists hashes sets zsets streams geo hyperloglog; do
             python3 tests/compat/run.py --pulse ./pulse --family $family --score
           done
+          python3 tests/codec_diff.py --redis-server redis8/redis-server
