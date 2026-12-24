@@ -1,0 +1,554 @@
+/// Tests for the ordered sorted-set structure.
+namespace pulse.zset
+
+@overflow(wrap)
+priv fn rng_next(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+
+priv fn lower_model(ms: [f64], mm: [Vec<u8>], score: f64, member: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = ms.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let o = key_cmp(ms[mid], mm[mid].view_of(), score, member)
+        if o is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn model_insert(mut ms: Vec<f64>, mut mm: Vec<Vec<u8>>, score: f64, member: [u8]) {
+    let pos: u64 = lower_model(ms.view_of(), mm, score, member)
+    try { ms.insert_copy(pos, score)? } catch { std.NotFound { .. } => return }
+    let v = copy_bytes(member)
+    try { mm.insert(pos, move v)? } catch { std.NotFound { .. } => return }
+}
+
+priv fn model_remove(mut ms: Vec<f64>, mut mm: Vec<Vec<u8>>, score: f64, member: [u8]) -> bool {
+    let pos: u64 = lower_model(ms.view_of(), mm, score, member)
+    if pos >= ms.len() { return false }
+    if !(key_cmp(ms[pos], mm[pos].view_of(), score, member) is .Equal) { return false }
+    try { let _ = ms.remove_copy(pos)? } catch { std.NotFound { .. } => return false }
+    try { let _ = mm.remove(pos)? } catch { std.NotFound { .. } => return false }
+    true
+}
+
+priv fn check_against(z: ZSet, ms: [f64], mm: [Vec<u8>]) needs { std.test.Asserts } {
+    assert z.check_invariants()
+    assert z.len() == ms.len()
+    let n: u64 = ms.len()
+    let i: u64 = 0
+    while i < n {
+        let p = z.at(i) ?? (0.0, [])
+        assert p.0 == ms[i]
+        assert p.1.eq(mm[i].view_of())
+        assert z.score_at(i) is .Some && (z.score_at(i) ?? 0.0) == ms[i]
+        i += 1
+    }
+    assert z.at(n) is .None
+    let k: u64 = 0
+    while k < n {
+        let r = z.rank(ms[k], mm[k].view_of())
+        assert r is .Some && (r ?? 999_999) == k
+        k += 1
+    }
+    // Cursor forwards and backwards matches the model.
+    if n > 0 {
+        let f = z.cursor_at(0) ?? Cursor { node: 0, idx: 0, small: false, valid: false }
+        let j: u64 = 0
+        while j < n {
+            let v = f.next(z) ?? (0.0, [])
+            assert v.0 == ms[j]
+            assert v.1.eq(mm[j].view_of())
+            j += 1
+        }
+        assert f.next(z) is .None
+        let b = z.cursor_at(n - 1) ?? Cursor { node: 0, idx: 0, small: false, valid: false }
+        let d: u64 = n
+        while d > 0 {
+            d -= 1
+            let v = b.prev(z) ?? (0.0, [])
+            assert v.0 == ms[d]
+            assert v.1.eq(mm[d].view_of())
+        }
+        assert b.prev(z) is .None
+    }
+}
+
+test "empty set operations" {
+    let z = ZSet.new()
+    assert z.len() == 0
+    assert z.is_empty()
+    assert z.rank(1.0, b"a") is .None
+    assert z.at(0) is .None
+    assert !z.remove(1.0, b"a")
+    assert !z.update(1.0, 2.0, b"a")
+    assert z.cursor_at(0) is .None
+    assert z.pop_min() is .None
+    assert z.pop_max() is .None
+    assert z.remove_range(0, 10).len() == 0
+    assert z.check_invariants()
+    let r = z.remove_range(0, 10)
+    assert r.len() == 0
+    assert z.bytes_used() >= 0
+}
+
+test "insert, view, bounds, cursor and update on tree and small" {
+    let z = ZSet.new()
+    let ms: Vec<f64> = []
+    let mm: Vec<Vec<u8>> = []
+    // Grow past the small threshold so the tree path is covered too.
+    let i: u64 = 0
+    while i < 400 {
+        let s: f64 = (i % 17).to_f64()
+        let member = bytes_of_i(i)
+        z.insert(s, member.view_of())
+        model_insert(mut ms, mut mm, s, member.view_of())
+        i += 1
+    }
+    // No duplicate members: unique keys are generated from i, so this is valid input.
+    check_against(z, ms.view_of(), mm)
+    assert z.lower_bound_score(5.0) == first_model_score(ms.view_of(), 5.0, false)
+    assert z.upper_bound_score(5.0) == first_model_score(ms.view_of(), 5.0, true)
+    assert z.lower_bound_score(-1.0) == 0
+    assert z.lower_bound_score(100.0) == z.len()
+    assert z.upper_bound_score(100.0) == z.len()
+    let k = lower_model(ms.view_of(), mm, 5.0, b"zzz")
+    assert z.lower_bound_key(5.0, b"zzz") == k
+    // Update every 7th member through the fast and the slow path.
+    let j: u64 = 0
+    while j < 200 {
+        let idx: u64 = j * 2
+        if idx < z.len() {
+            let (old, mem) = z.at(idx) ?? (0.0, [])
+            let mv = copy_bytes(mem)
+            let ns: f64 = if j % 2 == 0 { old + 0.25 } else { (j % 5).to_f64() }
+            assert z.update(old, ns, mv.view_of())
+            let p: u64 = lower_model(ms.view_of(), mm, old, mv.view_of())
+            let _ = p
+            let removed: bool = model_remove(mut ms, mut mm, old, mv.view_of())
+            assert removed
+            model_insert(mut ms, mut mm, ns, mv.view_of())
+            assert z.check_invariants()
+        }
+        j += 1
+    }
+    check_against(z, ms.view_of(), mm)
+}
+
+priv fn bytes_of_i(i: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    if i == 0 { return v }
+    // Unique for every i below 65536; includes zero and high bytes.
+    v.push_byte((i & 0xff).to_u8())
+    v.push_byte(((i >> 8) & 0xff).to_u8())
+    if i % 3 == 0 { v.push_byte(0u8) }
+    if i % 5 == 0 { v.push_byte(0xffu8) }
+    v
+}
+
+priv fn first_model_score(ms: [f64], score: f64, strict: bool) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = ms.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let s: f64 = ms[mid]
+        let before: bool = if strict { s <= score } else { s < score }
+        if before { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+
+
+priv fn score_pool(i: u64) -> f64 {
+    // Small score set so ties are common, including a fractional score, -0/+0 and infinities.
+    match i % 12 {
+        0 => 0.0,
+        1 => -0.0,
+        2 => 1.0,
+        3 => 1.0,
+        4 => 2.5,
+        5 => -3.5,
+        6 => 7.0,
+        7 => 7.0,
+        8 => -1.0e300,
+        9 => 1.0e300,
+        10 => std.f64.INFINITY,
+        _ => std.f64.NEG_INFINITY,
+    }
+}
+
+test "model-based random mixed operations with ties" (seed: u64) {
+    let z = ZSet.new()
+    let ms: Vec<f64> = []
+    let mm: Vec<Vec<u8>> = []
+    let POOL: u64 = 360u64
+    let STEPS: u64 = 1400u64
+    let present: Vec<u8> = Vec.filled(POOL, 0u8)
+    let pscore: Vec<f64> = Vec.filled(POOL, 0.0)
+    let pool_mem: Vec<Vec<u8>> = []
+    let pi: u64 = 0
+    while pi < POOL {
+        pool_mem.push(bytes_of_i(pi + 1))
+        pi += 1
+    }
+    let state: u64 = seed + 17u64
+    let step: u64 = 0
+    while step < STEPS {
+        state = rng_next(mut state)
+        let r: u64 = state
+        let op: u64 = r % 100
+        let id: u64 = (r >> 8) % POOL
+        let mem = pool_mem[id].view_of()
+        if op < 42 {
+            if present[id] == 0 {
+                let s: f64 = score_pool((r >> 16) % 12)
+                z.insert(s, mem)
+                model_insert(mut ms, mut mm, s, mem)
+                present[id] = 1
+                pscore[id] = s
+            }
+        } else if op < 68 {
+            if present[id] != 0 {
+                let s: f64 = pscore[id]
+                assert z.remove(s, mem)
+                assert model_remove(mut ms, mut mm, s, mem)
+                present[id] = 0
+            } else {
+                assert !z.remove(score_pool((r >> 16) % 12), mem)
+            }
+        } else if op < 86 {
+            if present[id] != 0 {
+                let old: f64 = pscore[id]
+                let ns: f64 = score_pool((r >> 20) % 12)
+                assert z.update(old, ns, mem)
+                let removed: bool = model_remove(mut ms, mut mm, old, mem)
+                assert removed
+                model_insert(mut ms, mut mm, ns, mem)
+                pscore[id] = ns
+            }
+        } else if op < 92 {
+            if z.len() > 0 {
+                let n: u64 = z.len()
+                let pick_r: bool = ((r >> 24) & 1) == 0
+                let got = if pick_r { z.pop_max() } else { z.pop_min() }
+                assert got is .Some
+                let pair = got ?? (0.0, [])
+                assert pair.0 == if pick_r { ms[n - 1] } else { ms[0] }
+                assert pair.1.view_of().eq(if pick_r { mm[n - 1].view_of() } else { mm[0].view_of() })
+                assert model_remove(mut ms, mut mm, pair.0, pair.1.view_of())
+                // clear the presence flag of the returned member
+                let q: u64 = 0
+                while q < POOL {
+                    if pool_mem[q].view_of().eq(pair.1.view_of()) { present[q] = 0 }
+                    q += 1
+                }
+            }
+        } else {
+            // Range removal: compare returned pairs with the model slice.
+            let n: u64 = z.len()
+            let a: u64 = if n == 0 { 0 } else { (r >> 28) % (n + 1) }
+            let b: u64 = if n == 0 { 0 } else { (r >> 36) % (n + 1) }
+            let lo: u64 = if a < b { a } else { b }
+            let hi: u64 = if a < b { b } else { a }
+            let got = z.remove_range(lo, hi)
+            assert got.len() == hi - lo
+            let q: u64 = 0
+            while q < got.len() {
+                let gp = got[q]
+                assert gp.0 == ms[lo + q]
+                assert gp.1.view_of().eq(mm[lo + q].view_of())
+                let w: u64 = 0
+                while w < POOL {
+                    if pool_mem[w].view_of().eq(gp.1.view_of()) { present[w] = 0 }
+                    w += 1
+                }
+                q += 1
+            }
+            // rebuild the model slice without [lo, hi)
+            let nms: Vec<f64> = []
+            let nmm: Vec<Vec<u8>> = []
+            let x: u64 = 0
+            while x < ms.len() {
+                if x < lo || x >= hi {
+                    nms.push(ms[x])
+                    nmm.push(mm[x].clone())
+                }
+                x += 1
+            }
+            ms = move nms
+            mm = move nmm
+        }
+        assert z.check_invariants()
+        let every: bool = (step % 17 == 0) || step + 1 == STEPS
+        if every {
+            check_against(z, ms.view_of(), mm)
+            assert z.len() == ms.len()
+        }
+        // spot-check bounds and ranks on duplicates/ties
+        if z.len() > 0 && step % 7 == 0 {
+            let probe: f64 = score_pool((r >> 44) % 12)
+            let lb: u64 = z.lower_bound_score(probe)
+            let ub: u64 = z.upper_bound_score(probe)
+            let elb: u64 = first_model_score(ms.view_of(), probe, false)
+            let eub: u64 = first_model_score(ms.view_of(), probe, true)
+            assert lb == elb
+            assert ub == eub
+        }
+        step += 1
+    }
+}
+
+test "equal scores, empty and binary members" {
+    let z = ZSet.new()
+    let ms: Vec<f64> = []
+    let mm: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < 350 {
+        let s: f64 = -0.0
+        // Unique members with binary bytes, lengths around the inline boundary, and one empty.
+        let v: Vec<u8> = []
+        if i == 0 {
+            // empty member
+        } else if i == 1 {
+            v.push_byte(0u8)
+        } else if i == 2 {
+            v.push_byte(0xffu8)
+            v.push_byte(0u8)
+            v.push_byte(0xffu8)
+        } else {
+            v.push_byte((i & 0x7f).to_u8())
+            v.push_byte(((i >> 7) & 0xff).to_u8())
+            let pad: u64 = i % 24
+            let p: u64 = 0
+            while p < pad {
+                v.push_byte(((i + p) & 0xff).to_u8())
+                p += 1
+            }
+        }
+        z.insert(s, v.view_of())
+        model_insert(mut ms, mut mm, s, v.view_of())
+        // Also check scores: all -0.0 compare equal to 0.0.
+        let pos: u64 = lower_model(ms.view_of(), mm, 0.0, v.view_of())
+        let r = z.rank(0.0, v.view_of())
+        assert r is .Some
+        assert (r ?? 999_999) == pos
+        assert z.lower_bound_score(0.0) == 0
+        assert z.lower_bound_score(-0.0) == 0
+        assert z.upper_bound_score(0.0) == z.len()
+        assert z.lower_bound_member(v.view_of()) == pos
+        assert z.upper_bound_member(v.view_of()) == pos + 1
+        assert z.check_invariants()
+        i += 1
+    }
+    check_against(z, ms.view_of(), mm)
+    assert z.lower_bound_member(b"") == 0
+    assert z.upper_bound_member(b"") == 1
+    assert z.lower_bound_member(b"\x00") == 1
+    assert z.upper_bound_member(b"\x00") == 2
+    // Remove everything in lexicographic order (ascending).
+    let d: u64 = 0
+    while d < 350 {
+        let p = z.at(0) ?? (0.0, [])
+        let mv = copy_bytes(p.1)
+        assert z.remove(0.0, mv.view_of())
+        assert z.check_invariants()
+        d += 1
+    }
+    assert z.len() == 0
+    assert z.check_invariants()
+}
+
+test "remove_range on a tall tree" {
+    let z = ZSet.new()
+    let ms: Vec<f64> = []
+    let mm: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < 3200 {
+        let s: f64 = (i % 29).to_f64()
+        let v = bytes_of_i(i + 1)
+        z.insert(s, v.view_of())
+        model_insert(mut ms, mut mm, s, v.view_of())
+        i += 1
+    }
+    assert z.check_invariants()
+    assert z.len() == 3200
+    // A range wholly inside the tree, then prefix, suffix, middle, and a single element.
+    let ranges: Vec<(u64, u64)> = [(700, 1400), (0, 300), (2500, 3200), (10, 900), (5, 6), (100, 2000), (0, 10000)]
+    let r: u64 = 0
+    while r < ranges.len() {
+        let lo: u64 = ranges[r].0
+        let hi: u64 = ranges[r].1
+        let n: u64 = z.len()
+        let a: u64 = if lo < n { lo } else { n }
+        let b: u64 = if hi < n { hi } else { n }
+        let got = z.remove_range(lo, hi)
+        assert got.len() == b - a
+        let q: u64 = 0
+        while q < got.len() {
+            assert got[q].0 == ms[a + q]
+            assert got[q].1.view_of().eq(mm[a + q].view_of())
+            q += 1
+        }
+        let nms: Vec<f64> = []
+        let nmm: Vec<Vec<u8>> = []
+        let x: u64 = 0
+        while x < ms.len() {
+            if x < a || x >= b {
+                nms.push(ms[x])
+                nmm.push(mm[x].clone())
+            }
+            x += 1
+        }
+        ms = move nms
+        mm = move nmm
+        assert z.check_invariants()
+        check_against(z, ms.view_of(), mm)
+        r += 1
+    }
+    assert z.len() == 0
+    assert z.check_invariants()
+}
+
+test "delete everything ascending, descending and random order" {
+    let orders: u64 = 3
+    let ord: u64 = 0
+    while ord < orders {
+        let z = ZSet.new()
+        let count: u64 = 1500
+        let scores: Vec<f64> = []
+        let members: Vec<Vec<u8>> = []
+        let i: u64 = 0
+        while i < count {
+            let s: f64 = (i % 23).to_f64()
+            let v = bytes_of_i(i + 1)
+            scores.push(s)
+            members.push(v.clone())
+            z.insert(s, v.view_of())
+            i += 1
+        }
+        assert z.check_invariants()
+        let order: Vec<u64> = []
+        if ord == 0 {
+            let k: u64 = 0
+            while k < count { order.push(k); k += 1 }
+        } else if ord == 1 {
+            let k: u64 = count
+            while k > 0 { k -= 1; order.push(k) }
+        } else {
+            let idxs: Vec<u64> = []
+            let k: u64 = 0
+            while k < count { idxs.push(k); k += 1 }
+            let state: u64 = 12345
+            let t: u64 = 0
+            while t < count {
+                state = rng_next(mut state)
+                let j: u64 = state % idxs.len()
+                order.push(idxs[j])
+                try { let _ = idxs.remove_copy(j)? } catch { std.NotFound { .. } => break }
+                t += 1
+            }
+        }
+        let d: u64 = 0
+        while d < order.len() {
+            let k: u64 = order[d]
+            assert z.remove(scores[k], members[k].view_of())
+            assert z.check_invariants()
+            d += 1
+        }
+        assert z.len() == 0
+        assert z.check_invariants()
+        ord += 1
+    }
+}
+
+
+test "one million entries" {
+    let z = ZSet.new()
+    let n: u64 = 1_000_000u64
+    let i: u64 = 0
+    while i < n {
+        let m: [u8; 4] = [
+            ((i >> 24) & 0xff).to_u8(),
+            ((i >> 16) & 0xff).to_u8(),
+            ((i >> 8) & 0xff).to_u8(),
+            (i & 0xff).to_u8(),
+        ]
+        z.insert((i % 10_000).to_f64(), m)
+        i += 1
+    }
+    assert z.len() == n
+    assert z.check_invariants()
+    assert z.score_at(0) is .Some && (z.score_at(0) ?? -1.0) == 0.0
+    assert z.score_at(n - 1) is .Some && (z.score_at(n - 1) ?? -1.0) == 9999.0
+    let m0: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let r0 = z.rank(0.0, m0)
+    assert r0 is .Some && (r0 ?? 999) == 0u64
+    // 500000 has score 0 and is the 50th member (0, 10000, ..., 990000) in that group.
+    let m5: [u8; 4] = [0u8, 0x07u8, 0xa1u8, 0x20u8]
+    let r5 = z.rank(0.0, m5)
+    assert r5 is .Some && (r5 ?? 999) == 50u64
+    let r9 = z.rank(9999.0, [0u8, 0x0fu8, 0x42u8, 0x3fu8])
+    assert r9 is .Some && (r9 ?? 999) == n - 1
+    let got = z.remove_range(200_000, 300_000)
+    assert got.len() == 100_000
+    assert z.len() == n - 100_000
+    assert z.check_invariants()
+}
+
+priv fn churn_member(id: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    let x: u64 = id
+    let k: u64 = 0
+    while k < 8 {
+        out[k] = ((x >> (k * 8)) & 0xff).to_u8()
+        k += 1
+    }
+    out
+}
+
+test "free nodes are reused across churn" {
+    let z = ZSet.new()
+    let base_n: u64 = 1200
+    let i: u64 = 0
+    while i < base_n {
+        let m = churn_member(i + 1)
+        z.insert((i % 37).to_f64(), m)
+        i += 1
+    }
+    let base_nodes: u64 = z.nodes.len()
+    let base_cap: u64 = z.nodes.cap()
+    let base_bytes: u64 = z.bytes_used()
+    let next_id: u64 = base_n + 1
+    let round: u64 = 0
+    while round < 24 {
+        let got = z.remove_range(100, 220)
+        assert got.len() == 120
+        let a: u64 = 0
+        while a < 120 {
+            let m = churn_member(next_id + a)
+            z.insert(((a * 7 + round) % 37).to_f64(), m)
+            a += 1
+        }
+        assert z.check_invariants()
+        assert z.len() == base_n
+        round += 1
+    }
+    assert z.nodes.len() <= base_nodes + 24
+    assert z.nodes.cap() <= base_cap
+    assert z.bytes_used() <= base_bytes + 65_536
+    // Remove and reinsert a single member many times in the tree.
+    let m0 = churn_member(999_000)
+    let r: u64 = 0
+    while r < 200 {
+        z.insert(3.5, m0)
+        assert z.remove(3.5, m0)
+        r += 1
+    }
+    assert z.check_invariants()
+    assert z.nodes.len() <= base_nodes + 24
+}
