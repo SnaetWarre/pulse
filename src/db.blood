@@ -765,3 +765,102 @@ priv fn map_max_value_ok(db: Db, i: u64, value_limit: u64) -> bool {
     }
     true
 }
+
+/// The string would grow past the configured maximum bulk length.
+@derive(Copy)
+pub struct TooLong {}
+
+/// The key holds another kind of value, or the string would grow past `max_len`.
+/// Appends `v` in place; an append is amortized constant time.
+pub fn Db.str_append(mut db: Db, k: [u8], v: [u8], now: i64, max_len: u64) -> u64 fails { WrongType, TooLong } {
+    let idx = Db.find(mut db, k, now)
+    if idx is .Some(i) {
+        if db.entries[i].kind != .Str { fail WrongType {} }
+        let klen = db.entries[i].klen.to_u64()
+        let old = db.entries[i].blob.len() - klen
+        if old > max_len || v.len() > max_len - old { fail TooLong {} }
+        db.entries[i].blob.push_bytes(v)
+        return old + v.len()
+    }
+    if v.len() > max_len { fail TooLong {} }
+    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
+    v.len()
+}
+
+/// Writes `v` at byte `offset`, zero-filling any gap, and returns the new length.
+pub fn Db.str_setrange(mut db: Db, k: [u8], offset: u64, v: [u8], now: i64, max_len: u64) -> u64 fails { WrongType, TooLong } {
+    let idx = Db.find(mut db, k, now)
+    if v.len() == 0 {
+        if idx is .Some(i) {
+            if db.entries[i].kind != .Str { fail WrongType {} }
+            return db.entries[i].blob.len() - db.entries[i].klen.to_u64()
+        }
+        return 0
+    }
+    if idx is .Some(i) {
+        if db.entries[i].kind != .Str { fail WrongType {} }
+        if offset > max_len || v.len() > max_len - offset { fail TooLong {} }
+        let need = offset + v.len()
+        let klen = db.entries[i].klen.to_u64()
+        let old = db.entries[i].blob.len() - klen
+        let new_len = if need > old { need } else { old }
+        db.entries[i].blob.resize_u8(klen + new_len, 0)
+        let buf = db.entries[i].blob.view_of_mut()
+        std.slice.copy_bytes(mut buf[klen + offset .. klen + offset + v.len()], v)
+        return new_len
+    }
+    if offset > max_len || v.len() > max_len - offset { fail TooLong {} }
+    let need = offset + v.len()
+    let blob: Vec<u8> = Vec.with_capacity(k.len() + need)
+    blob.push_bytes(k)
+    blob.resize_u8(k.len() + need, 0)
+    std.slice.copy_bytes(mut blob[k.len() + offset .. k.len() + need], v)
+    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, blob: move blob })
+    need
+}
+
+/// The old bit and whether the key was created.
+@derive(Copy)
+pub struct BitResult {
+    pub old: u8
+    pub created: bool
+}
+
+/// Sets bit `offset` (MSB first) to `bit`, returning the old bit. Creates the key when missing.
+pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_len: u64) -> BitResult fails { WrongType, TooLong } {
+    let byte = offset / 8u64
+    let shift = 7u64 - offset % 8u64
+    let mask = (1u8 << shift.to_u8())
+    let idx = Db.find(mut db, k, now)
+    if idx is .None {
+        if byte >= max_len { fail TooLong {} }
+        let need = byte + 1u64
+        let blob: Vec<u8> = Vec.with_capacity(k.len() + need)
+        blob.push_bytes(k)
+        blob.resize_u8(k.len() + need, 0)
+        add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, blob: move blob })
+        let i = db.entries.len() - 1u64
+        let pos = db.entries[i].klen.to_u64() + byte
+        if bit == 1u8 { db.entries[i].blob[pos] = db.entries[i].blob[pos] | mask }
+        return BitResult { old: 0u8, created: true }
+    }
+    let i = idx ?? 0u64
+    if db.entries[i].kind != .Str { fail WrongType {} }
+    let klen = db.entries[i].klen.to_u64()
+    let old_len = db.entries[i].blob.len() - klen
+    let old: u8 = if byte < old_len {
+        let b = db.entries[i].blob[klen + byte]
+        if (b & mask) != 0u8 { 1u8 } else { 0u8 }
+    } else { 0u8 }
+    if byte >= old_len {
+        if byte >= max_len { fail TooLong {} }
+        db.entries[i].blob.resize_u8(klen + byte + 1u64, 0)
+    }
+    let pos = klen + byte
+    if bit == 1u8 {
+        db.entries[i].blob[pos] = db.entries[i].blob[pos] | mask
+    } else {
+        db.entries[i].blob[pos] = db.entries[i].blob[pos] & (255u8 ^ mask)
+    }
+    BitResult { old: old, created: false }
+}
