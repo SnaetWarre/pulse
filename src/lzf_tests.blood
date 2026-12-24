@@ -1,0 +1,45 @@
+namespace pulse.lzf
+
+test "lzf literal and backref" {
+    let src: Vec<u8> = b"\x00a"
+    let dst: [u8; 8] = [0u8; 8]
+    let n = decompress(src, mut dst) ?? 99u64
+    assert n == 1u64 && dst[0] == 97u8
+    let src2: Vec<u8> = b"\x00a\x20\x00"
+    let dst2: [u8; 8] = [0u8; 8]
+    let n2 = decompress(src2, mut dst2) ?? 99u64
+    assert n2 == 4u64
+    assert dst2[0] == 97u8 && dst2[1] == 97u8 && dst2[2] == 97u8 && dst2[3] == 97u8
+}
+
+test "lzf roundtrip" {
+    let text = "the quick brown fox jumps over the lazy dog, the quick brown fox jumps over the lazy dog"
+    let src = std.bytes.of_str(text)
+    let z = compress(src)
+    assert z.len() < src.len()
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    out.resize_u8(src.len(), 0u8)
+    let n = decompress(z, mut out) ?? 0u64
+    assert n == src.len()
+    assert out.eq(src)
+    // long repeated pattern with overlapping backrefs
+    let big: Vec<u8> = Vec.with_capacity(5000u64)
+    let i: u64 = 0u64
+    while i < 5000u64 { big.push_byte((i % 7u64).to_u8() + 65u8); i += 1u64 }
+    let z2 = compress(big)
+    let out2: Vec<u8> = Vec.with_capacity(big.len())
+    out2.resize_u8(big.len(), 0u8)
+    let n2 = decompress(z2, mut out2) ?? 0u64
+    assert n2 == big.len() && out2.eq(big)
+}
+
+test "lzf rejects hostile streams" {
+    let dst: [u8; 8] = [0u8; 8]
+    assert decompress(b"", mut dst) is .Some(0u64)
+    assert decompress(b"\x05abc", mut dst) is .None       // truncated literal
+    assert decompress(b"\x20", mut dst) is .None           // truncated backref
+    assert decompress(b"\x20\x00", mut dst) is .None       // backref before start
+    assert decompress(b"\x00a\xe0\xff\x00", mut dst) is .None // huge match
+    let tiny: [u8; 1] = [0u8; 1]
+    assert decompress(b"\x01ab", mut tiny) is .None        // output too small
+}
