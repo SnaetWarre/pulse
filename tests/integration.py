@@ -3205,7 +3205,7 @@ def set_member_expiry_aof_replay(ctx):
 
 @test(
     "set_union_many_keys",
-    checks=("union", "card", "store", "expiry"),
+    checks=("union", "card", "store", "expiry", "many keys"),
     timeout=30,
 )
 def set_union_many_keys(ctx):
@@ -3234,6 +3234,14 @@ def set_union_many_keys(ctx):
         ctx.check("store", raw == reply_int(len(expected)) and set(x[1] for x in sm[1]) == expected, f"store={raw!r} sm={sm!r}")
         m = re.fullmatch(rb"\*1\r\n:(\d+)\r\n", sttl)
         ctx.check("expiry", m is not None and 199 <= int(m.group(1)) <= 200, f"sttl={sttl!r}")
+        # One member with an expiry doesn't make the work members times keys.
+        for i in range(1000):
+            c.command("SADD", f"w{i}", *(f"w{i}:{j}" for j in range(100)))
+        c.command("SADDEX", "w0", "EX", "100", "MEMBERS", "1", "timed")
+        began = time.monotonic()
+        raw, _ = c.command("SUNIONSTORE", "out", *(f"w{i}" for i in range(1000)))
+        took = time.monotonic() - began
+        ctx.check("many keys", raw == b":100001\r\n" and took < 1.5, f"got={raw!r} took={took:.2f}")
 
 
 @test(

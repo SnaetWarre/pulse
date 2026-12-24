@@ -522,6 +522,10 @@ pub fn Dict.remove_index(mut d: Dict, i: u64) { remove_at(mut d, i) }
 @inline(always)
 pub fn Dict.hash_at(d: Dict, i: u64) -> u64 { d.entries[i].hash }
 
+/// The position of the entry of `k`, whose hash is `h`.
+@inline(always)
+pub fn Dict.index_hashed(d: Dict, k: [u8], h: u64) -> Option<u64> { seek(d, k, h) }
+
 /// The `(key, value)` of entry `i`; requires `i < len`.
 pub fn Dict.at(d: Dict, i: u64) -> ([u8], [u8]) from { d } {
     let klen = klen_at(d, i)

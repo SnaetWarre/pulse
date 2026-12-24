@@ -127,6 +127,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
 - Set commands may return members in another order, which Redis leaves open. `SMEMBERS` on a small set of integers sorts them, as Redis does.
 - `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.
+- An expired hash field or set member that nobody has removed yet still counts in Redis for a moment, for instance in the replies of `HLEN`, `SCARD`, `HDEL` and `SREM`. Pulse removes it before the command runs, and sends the `hexpired` or `sexpired` event then. `ZUNION` and its relatives refuse a set with expiring members, and in that moment only Redis still does.
 - `OBJECT ENCODING` can differ after `SDIFFSTORE` with many keys.
 - `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed.
 - `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.

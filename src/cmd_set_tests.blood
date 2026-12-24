@@ -618,6 +618,25 @@ test "every way to combine sets gives the same members" {
     pulse.cmd.give_back(mut ctx, mut db)
 }
 
+test "differences agree however they are worked out" {
+    let db = fresh_db()
+    // The first set has m0 to m299, and the others hold 100, 200 and 1 of those and much else.
+    for i in 0u64..900u64 {
+        if i < 300u64 { expect(mut db, rq(["SADD", "all", "m$i"]), 1000, b":1\r\n") }
+        if i < 100u64 { expect(mut db, rq(["SADD", "low", "m$i"]), 1000, b":1\r\n") }
+        if i >= 90u64 { expect(mut db, rq(["SADD", "wide", "m$i"]), 1000, b":1\r\n") }
+    }
+    expect(mut db, rq(["SADD", "one", "m5"]), 1000, b":1\r\n")
+    expect(mut db, rq(["SDIFFCARD", "2", "all", "one"]), 1000, b":299\r\n")
+    expect(mut db, rq(["SDIFFCARD", "2", "all", "low"]), 1000, b":200\r\n")
+    expect(mut db, rq(["SDIFFCARD", "2", "all", "wide"]), 1000, b":90\r\n")
+    expect(mut db, rq(["SDIFFCARD", "3", "all", "low", "wide"]), 1000, b":0\r\n")
+    expect(mut db, rq(["SDIFFCARD", "3", "all", "one", "wide", "LIMIT", "1000"]), 1000, b":89\r\n")
+    expect(mut db, rq(["SDIFFCARD", "3", "all", "one", "low", "LIMIT", "7"]), 1000, b":7\r\n")
+    expect(mut db, rq(["SDIFFCARD", "4", "all", "one", "low", "low", "LIMIT", "1000"]), 1000, b":200\r\n")
+    expect(mut db, rq(["SDIFFCARD", "5", "all", "none", "all", "one", "one"]), 1000, b":0\r\n")
+}
+
 test "stored results keep the expiry that Redis gives them" {
     let db = fresh_db()
     expect(mut db, rq(["SADD", "a", "x", "y", "z"]), 1000, b":3\r\n")
@@ -662,4 +681,15 @@ test "sort and the sorted set commands see no expired members" {
     expect(mut db, rq(["ZUNION", "1", "s"]), 2000, b"*1\r\n$1\r\nb\r\n")
     expect(mut db, rq(["SADDEX", "gone", "PXAT", "2000", "MEMBERS", "1", "a"]), 1000, b":1\r\n")
     expect(mut db, rq(["SORT", "gone", "ALPHA"]), 2000, b"*0\r\n")
+    // The last member expires as the command reads it.
+    expect(mut db, rq(["SADD", "t", "m"]), 1000, b":1\r\n")
+    for command in ["ZUNION 1 s", "ZINTER 2 s t", "ZDIFF 2 s t", "ZINTERCARD 2 s t", "ZUNIONSTORE d 1 s", "ZINTERSTORE d 2 t s", "ZDIFFSTORE d 1 s"] {
+        expect(mut db, rq(["DEL", "s"]), 2000, b":1\r\n")
+        expect(mut db, rq(["SADDEX", "s", "PXAT", "3000", "MEMBERS", "1", "a"]), 1000, b":1\r\n")
+        let words: Vec<str> = []
+        for word in command.split(" ") { words.push(word.clone()) }
+        let empty = if command.contains("CARD") || command.contains("STORE") { b":0\r\n" } else { b"*0\r\n" }
+        expect(mut db, rq(words), 3000, empty)
+        expect(mut db, rq(["SADD", "s", "again"]), 1000, b":1\r\n")
+    }
 }

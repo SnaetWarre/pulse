@@ -1483,6 +1483,9 @@ fn read_sources(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], first: 
                     return .None
                 }
                 all.push(Source { set: true, id: f.id, len: ctx.db.hashes.at[f.id].map.len() })
+            } else {
+                // Its last members have just expired.
+                all.push(Source {})
             }
         } else if ctx.db.look(k, .ZSet, now)? is .Some(f) {
             all.push(Source { zset: true, id: f.id, len: ctx.db.zsets.at[f.id].scores.len() })
