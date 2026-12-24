@@ -360,7 +360,7 @@ fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     keys.push(src.to_vec())
     let dl = deadline_of(t, now)
     if dl is .Some(d) {
-        ses.block_timeout_kind = 1
+        ses.block_timeout_kind = 0
         ctx.block(mut ses, move keys, d)
     } else {
         timeout_error(mut out, .Bad)

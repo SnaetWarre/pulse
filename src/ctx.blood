@@ -132,6 +132,7 @@ pub struct Ctx {
     pub aof_path: str = ""
     pub dirty: u64 = 0
     pub loading: bool = false
+    pub shutdown: bool = false
     pub requirepass: str = ""
     pub replay_failed: bool = false
     pub replay: bool = false

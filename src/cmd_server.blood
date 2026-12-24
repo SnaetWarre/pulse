@@ -3,6 +3,12 @@ namespace pulse.cmd_server
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
     if cmd == pulse.cmd.DBSIZE { return .Some(cmd_dbsize(mut ctx, p, buf, mut out)); }
+    if pulse.cmd.name_is(name, "COMMAND") { return .Some(cmd_command(mut ctx, mut ses, p, buf, mut out)); }
+    if pulse.cmd.name_is(name, "CONFIG") { return .Some(cmd_config(mut ctx, mut ses, p, buf, mut out)); }
+    if pulse.cmd.name_is(name, "INFO") { return .Some(cmd_info(mut ctx, mut ses, p, buf, mut out)); }
+    if pulse.cmd.name_is(name, "TIME") { return .Some(cmd_time(mut ctx, mut ses, p, buf, mut out)); }
+    if pulse.cmd.name_is(name, "LOLWUT") { return .Some(cmd_lolwut(mut ctx, p, buf, mut out)); }
+    if pulse.cmd.name_is(name, "SHUTDOWN") { return .Some(cmd_shutdown(mut ctx, p, buf, mut out)); }
     .None
 }
 
@@ -14,4 +20,993 @@ fn cmd_dbsize(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: 
     }
     pulse.resp.integer(mut out, ctx.db.len().to_i64())
     .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Glob matching for CONFIG GET and COMMAND LIST PATTERN.
+
+fn eq_char(a: u8, b: u8, ci: bool) -> bool {
+    if !ci { return a == b }
+    let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+    let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    al == bl
+}
+
+fn glob_match(pat: [u8], text: str, ci: bool) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star: u64 = 0
+    let mark: u64 = 0
+    let has_star = false
+    while ti < text.len {
+        if pi < pat.len() {
+            let pc = pat[pi]
+            if pc == '*' {
+                star = pi
+                mark = ti
+                has_star = true
+                pi += 1
+                continue
+            }
+            if pc == '?' || eq_char(pc, text.byte(ti), ci) {
+                pi += 1
+                ti += 1
+                continue
+            }
+        }
+        if has_star {
+            mark += 1
+            ti = mark
+            pi = star + 1
+            continue
+        }
+        return false
+    }
+    while pi < pat.len() && pat[pi] == '*' { pi += 1 }
+    pi == pat.len()
+}
+
+fn has_glob(pat: [u8]) -> bool {
+    for i in 0..pat.len() {
+        let c = pat[i]
+        if c == '*' || c == '?' { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// COMMAND
+
+fn render_key_spec(mut out: std.bytes.Bytes, resp: u8, ks: pulse.table.KeySpec) {
+    let fields: u64 = if ks.notes.len > 0u64 { 4u64 } else { 3u64 }
+    pulse.resp.map(mut out, resp, fields)
+    if ks.notes.len > 0u64 {
+        pulse.resp.bulk(mut out, "notes")
+        pulse.resp.bulk_str(mut out, ks.notes)
+    }
+    pulse.resp.bulk(mut out, "flags")
+    let nf: u64 = 0
+    for i in 0..11u64 {
+        if (ks.flags & (1u32 << i.to_u32())) != 0u32 { nf += 1 }
+    }
+    pulse.resp.set(mut out, resp, nf)
+    for i in 0..11u64 {
+        if (ks.flags & (1u32 << i.to_u32())) != 0u32 {
+            pulse.resp.simple_str(mut out, pulse.table.KS_FLAG_NAMES[i])
+        }
+    }
+    pulse.resp.bulk(mut out, "begin_search")
+    if ks.bkind == 1u8 {
+        pulse.resp.map(mut out, resp, 2u64)
+        pulse.resp.bulk(mut out, "type")
+        pulse.resp.bulk(mut out, "keyword")
+        pulse.resp.bulk(mut out, "spec")
+        pulse.resp.map(mut out, resp, 2u64)
+        pulse.resp.bulk(mut out, "keyword")
+        pulse.resp.bulk_str(mut out, ks.keyword)
+        pulse.resp.bulk(mut out, "startfrom")
+        pulse.resp.integer(mut out, ks.startfrom.to_i64())
+    } else if ks.bkind == 0u8 {
+        pulse.resp.map(mut out, resp, 2u64)
+        pulse.resp.bulk(mut out, "type")
+        pulse.resp.bulk(mut out, "index")
+        pulse.resp.bulk(mut out, "spec")
+        pulse.resp.map(mut out, resp, 1u64)
+        pulse.resp.bulk(mut out, "index")
+        pulse.resp.integer(mut out, ks.bidx.to_i64())
+    } else {
+        pulse.resp.map(mut out, resp, 2u64)
+        pulse.resp.bulk(mut out, "type")
+        pulse.resp.bulk(mut out, "unknown")
+        pulse.resp.bulk(mut out, "spec")
+        pulse.resp.map(mut out, resp, 0u64)
+    }
+    pulse.resp.bulk(mut out, "find_keys")
+    if ks.fkind == 0u8 {
+        pulse.resp.map(mut out, resp, 2u64)
+        pulse.resp.bulk(mut out, "type")
+        pulse.resp.bulk(mut out, "range")
+        pulse.resp.bulk(mut out, "spec")
+        pulse.resp.map(mut out, resp, 3u64)
+        pulse.resp.bulk(mut out, "lastkey")
+        pulse.resp.integer(mut out, ks.lastkey.to_i64())
+        pulse.resp.bulk(mut out, "keystep")
+        pulse.resp.integer(mut out, ks.keystep.to_i64())
+        pulse.resp.bulk(mut out, "limit")
+        pulse.resp.integer(mut out, ks.limit.to_i64())
+    } else if ks.fkind == 1u8 {
+        pulse.resp.map(mut out, resp, 2u64)
+        pulse.resp.bulk(mut out, "type")
+        pulse.resp.bulk(mut out, "keynum")
+        pulse.resp.bulk(mut out, "spec")
+        pulse.resp.map(mut out, resp, 3u64)
+        pulse.resp.bulk(mut out, "keynumidx")
+        pulse.resp.integer(mut out, ks.keynumidx.to_i64())
+        pulse.resp.bulk(mut out, "firstkey")
+        pulse.resp.integer(mut out, ks.firstkey.to_i64())
+        pulse.resp.bulk(mut out, "keystep")
+        pulse.resp.integer(mut out, ks.keystep.to_i64())
+    } else {
+        pulse.resp.map(mut out, resp, 2u64)
+        pulse.resp.bulk(mut out, "type")
+        pulse.resp.bulk(mut out, "unknown")
+        pulse.resp.bulk(mut out, "spec")
+        pulse.resp.map(mut out, resp, 0u64)
+    }
+}
+
+fn render_cmd_info(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
+    let c = pulse.table.COMMANDS[idx]
+    pulse.resp.array(mut out, 10u64)
+    pulse.resp.bulk_str(mut out, c.name)
+    pulse.resp.integer(mut out, c.arity.to_i64())
+    let nf: u64 = 0
+    for i in 0..21u64 {
+        if (c.flags & (1u32 << i.to_u32())) != 0u32 { nf += 1 }
+    }
+    pulse.resp.set(mut out, resp, nf)
+    for i in 0..21u64 {
+        if (c.flags & (1u32 << i.to_u32())) != 0u32 {
+            pulse.resp.simple_str(mut out, pulse.table.FLAG_NAMES[i])
+        }
+    }
+    pulse.resp.integer(mut out, c.first_key.to_i64())
+    pulse.resp.integer(mut out, c.last_key.to_i64())
+    pulse.resp.integer(mut out, c.step.to_i64())
+    let na: u64 = 0
+    for i in 0..22u64 {
+        if (c.acl & (1u32 << i.to_u32())) != 0u32 { na += 1 }
+    }
+    pulse.resp.set(mut out, resp, na)
+    for i in 0..22u64 {
+        if (c.acl & (1u32 << i.to_u32())) != 0u32 {
+            pulse.resp.simple_str(mut out, pulse.table.ACL_NAMES[i])
+        }
+    }
+    pulse.resp.set(mut out, resp, c.tip_count.to_u64())
+    for i in 0..c.tip_count.to_u64() {
+        pulse.resp.bulk_str(mut out, pulse.table.TIPS[c.tip_first.to_u64() + i])
+    }
+    pulse.resp.set(mut out, resp, c.spec_count.to_u64())
+    for i in 0..c.spec_count.to_u64() {
+        render_key_spec(mut out, resp, pulse.table.KEY_SPECS[c.spec_first.to_u64() + i])
+    }
+    pulse.resp.set(mut out, resp, c.sub_count.to_u64())
+    for i in 0..c.sub_count.to_u64() {
+        render_cmd_info(mut out, resp, c.sub_first.to_u64() + i)
+    }
+}
+
+fn render_arg_doc(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
+    let a = pulse.table.ARG_DOCS[idx]
+    let n: u64 = 2u64
+        + if a.display_text.len > 0u64 { 1u64 } else { 0u64 }
+        + if a.token.len > 0u64 { 1u64 } else { 0u64 }
+        + if a.key_spec_index >= 0i32 { 1u64 } else { 0u64 }
+        + if a.flags != 0u32 { 1u64 } else { 0u64 }
+        + if a.since.len > 0u64 { 1u64 } else { 0u64 }
+        + if a.summary.len > 0u64 { 1u64 } else { 0u64 }
+        + if a.child_count.to_u64() > 0u64 { 1u64 } else { 0u64 }
+    pulse.resp.map(mut out, resp, n)
+    pulse.resp.bulk(mut out, "name")
+    pulse.resp.bulk_str(mut out, a.name)
+    pulse.resp.bulk(mut out, "type")
+    pulse.resp.bulk_str(mut out, a.type_name)
+    if a.display_text.len > 0u64 {
+        pulse.resp.bulk(mut out, "display_text")
+        pulse.resp.bulk_str(mut out, a.display_text)
+    }
+    if a.token.len > 0u64 {
+        pulse.resp.bulk(mut out, "token")
+        pulse.resp.bulk_str(mut out, a.token)
+    }
+    if a.key_spec_index >= 0i32 {
+        pulse.resp.bulk(mut out, "key_spec_index")
+        pulse.resp.integer(mut out, a.key_spec_index.to_i64())
+    }
+    if a.flags != 0u32 {
+        pulse.resp.bulk(mut out, "flags")
+        let nf: u64 = 0
+        for i in 0..3u64 {
+            if (a.flags & (1u32 << i.to_u32())) != 0u32 { nf += 1 }
+        }
+        pulse.resp.array(mut out, nf)
+        for i in 0..3u64 {
+            if (a.flags & (1u32 << i.to_u32())) != 0u32 {
+                pulse.resp.bulk_str(mut out, pulse.table.ARG_FLAG_NAMES[i])
+            }
+        }
+    }
+    if a.since.len > 0u64 {
+        pulse.resp.bulk(mut out, "since")
+        pulse.resp.bulk_str(mut out, a.since)
+    }
+    if a.summary.len > 0u64 {
+        pulse.resp.bulk(mut out, "summary")
+        pulse.resp.bulk_str(mut out, a.summary)
+    }
+    if a.child_count.to_u64() > 0u64 {
+        pulse.resp.bulk(mut out, "arguments")
+        pulse.resp.array(mut out, a.child_count.to_u64())
+        for i in 0..a.child_count.to_u64() {
+            render_arg_doc(mut out, resp, a.first_child.to_u64() + i)
+        }
+    }
+}
+
+fn render_docs(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
+    let c = pulse.table.COMMANDS[idx]
+    let n: u64 = 3u64
+        + if c.complexity.len > 0u64 { 1u64 } else { 0u64 }
+        + if c.hist_count.to_u64() > 0u64 { 1u64 } else { 0u64 }
+        + if c.df_count.to_u64() > 0u64 { 1u64 } else { 0u64 }
+        + if c.deprecated_since.len > 0u64 { 1u64 } else { 0u64 }
+        + if c.replaced_by.len > 0u64 { 1u64 } else { 0u64 }
+        + if c.arg_count.to_u64() > 0u64 { 1u64 } else { 0u64 }
+        + if c.module.len > 0u64 { 1u64 } else { 0u64 }
+    pulse.resp.map(mut out, resp, n)
+    pulse.resp.bulk(mut out, "summary")
+    pulse.resp.bulk_str(mut out, c.summary)
+    pulse.resp.bulk(mut out, "since")
+    pulse.resp.bulk_str(mut out, c.since)
+    pulse.resp.bulk(mut out, "group")
+    pulse.resp.bulk_str(mut out, c.group)
+    if c.complexity.len > 0u64 {
+        pulse.resp.bulk(mut out, "complexity")
+        pulse.resp.bulk_str(mut out, c.complexity)
+    }
+    if c.module.len > 0u64 {
+        pulse.resp.bulk(mut out, "module")
+        pulse.resp.bulk_str(mut out, c.module)
+    }
+    if c.hist_count.to_u64() > 0u64 {
+        pulse.resp.bulk(mut out, "history")
+        pulse.resp.array(mut out, c.hist_count.to_u64())
+        for i in 0..c.hist_count.to_u64() {
+            let h = pulse.table.HISTORY[c.hist_first.to_u64() + i]
+            pulse.resp.array(mut out, 2u64)
+            pulse.resp.bulk_str(mut out, h.since)
+            pulse.resp.bulk_str(mut out, h.change)
+        }
+    }
+    if c.df_count.to_u64() > 0u64 {
+        pulse.resp.bulk(mut out, "doc_flags")
+        pulse.resp.array(mut out, c.df_count.to_u64())
+        for i in 0..c.df_count.to_u64() {
+            pulse.resp.bulk_str(mut out, pulse.table.DOC_FLAGS[c.df_first.to_u64() + i])
+        }
+    }
+    if c.deprecated_since.len > 0u64 {
+        pulse.resp.bulk(mut out, "deprecated_since")
+        pulse.resp.bulk_str(mut out, c.deprecated_since)
+    }
+    if c.replaced_by.len > 0u64 {
+        pulse.resp.bulk(mut out, "replaced_by")
+        pulse.resp.bulk_str(mut out, c.replaced_by)
+    }
+    if c.arg_count.to_u64() > 0u64 {
+        pulse.resp.bulk(mut out, "arguments")
+        pulse.resp.array(mut out, c.arg_count.to_u64())
+        for i in 0..c.arg_count.to_u64() {
+            render_arg_doc(mut out, resp, c.arg_first.to_u64() + i)
+        }
+    }
+}
+
+// Key extraction from the table's key specs.
+@derive(Copy)
+struct KeyRef {
+    idx: u64
+    flags: u32
+}
+
+fn push_key(mut keys: Vec<KeyRef>, idx: u64, flags: u32) {
+    keys.push(KeyRef { idx, flags })
+}
+
+fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut keys: Vec<KeyRef>, base: u64) -> bool {
+    let vargc = p.argc() - start
+    let c = pulse.table.COMMANDS[cmd_idx]
+    for si in 0..c.spec_count.to_u64() {
+        let ks = pulse.table.KEY_SPECS[c.spec_first.to_u64() + si]
+        let b: u64 = 0
+        if ks.bkind == 0u8 {
+            b = ks.bidx.to_i64().to_u64()
+        } else if ks.bkind == 1u8 {
+            let mut_start: i64 = ks.startfrom.to_i64()
+            let mut_i: u64 = if mut_start < 0i64 {
+                let v = vargc.to_i64() + mut_start
+                if v < 0i64 { 0u64 } else { v.to_u64() }
+            } else { mut_start.to_u64() }
+            let found = false
+            let at: u64 = 0
+            while mut_i < vargc {
+                if pulse.cmd.name_is(p.arg(buf, start + mut_i), ks.keyword) {
+                    found = true
+                    at = mut_i
+                    break
+                }
+                mut_i += 1
+            }
+            if !found { continue }
+            b = at + 1u64
+        } else {
+            continue
+        }
+        if ks.fkind == 0u8 {
+            if ks.bkind == 1u8 && ks.limit > 0i32 {
+                let lim = ks.limit.to_i64().to_u64()
+                let i: u64 = 0
+                while i < lim && b + i < vargc {
+                    push_key(mut keys, start + b + i, ks.flags)
+                    i += 1
+                }
+            } else {
+                let last: i64 = if ks.lastkey < 0i32 {
+                    vargc.to_i64() + ks.lastkey.to_i64()
+                } else {
+                    b.to_i64() + ks.lastkey.to_i64()
+                }
+                if last >= 0i64 {
+                    let lu = last.to_u64()
+                    let step: u64 = if ks.keystep > 0i32 { ks.keystep.to_i64().to_u64() } else { 1u64 }
+                    let i = b
+                    while i <= lu && i < vargc {
+                        push_key(mut keys, start + i, ks.flags)
+                        if step == 0u64 { break }
+                        i += step
+                    }
+                }
+            }
+        } else if ks.fkind == 1u8 {
+            let nk_idx = b + ks.keynumidx.to_i64().to_u64()
+            if nk_idx < vargc {
+                let .Some(nkv) = pulse.cmd.parse_int(p.arg(buf, start + nk_idx)) else { return false }
+                if nkv < 0i64 { return false }
+                let nk = nkv.to_u64()
+                let first = b + ks.firstkey.to_i64().to_u64()
+                let step: u64 = if ks.keystep > 0i32 { ks.keystep.to_i64().to_u64() } else { 1u64 }
+                let i: u64 = 0
+                while i < nk {
+                    let ki = first + i * step
+                    if ki < vargc { push_key(mut keys, start + ki, ks.flags) }
+                    i += 1
+                }
+            }
+        }
+    }
+    let _ = base
+    true
+}
+
+fn resolve_command(p: pulse.resp.Parser, buf: [u8], start: u64) -> Option<u64> {
+    let cname = p.arg(buf, start)
+    let .Some(ti) = pulse.table.lookup(cname) else { return .None }
+    let top = pulse.table.COMMANDS[ti]
+    if p.argc() - start >= 2u64 && top.sub_count > 0u64 {
+        let sub = p.arg(buf, start + 1u64)
+        let .Some(si) = pulse.table.lookup_sub(ti, sub) else { return .None }
+        return .Some(si)
+    }
+    .Some(ti)
+}
+
+fn arity_ok(arity: i32, argc: u64) -> bool {
+    if arity >= 0 { argc == arity.to_i64().to_u64() } else { argc >= (0i64 - arity.to_i64()).to_u64() }
+}
+
+fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf: [u8], with_flags: bool) {
+    let start: u64 = 2u64
+    let vargc = p.argc() - start
+    let .Some(ci) = resolve_command(p, buf, start) else {
+        pulse.resp.error(mut out, "ERR Invalid command specified")
+        return
+    }
+    let c = pulse.table.COMMANDS[ci]
+    if !arity_ok(c.arity, vargc) {
+        pulse.resp.error(mut out, "ERR Invalid number of arguments specified for command")
+        return
+    }
+    let keys2: Vec<KeyRef> = []
+    if !extract_keys(p, buf, start, ci, mut keys2, start) {
+        pulse.resp.error(mut out, "ERR Invalid number of arguments specified for command")
+        return
+    }
+    if keys2.len() == 0u64 {
+        pulse.resp.error(mut out, "ERR The command has no key arguments")
+        return
+    }
+    if with_flags {
+        pulse.resp.array(mut out, keys2.len())
+        for i in 0..keys2.len() {
+            let k = keys2[i]
+            pulse.resp.array(mut out, 2u64)
+            pulse.resp.bulk(mut out, p.arg(buf, k.idx))
+            let nf: u64 = 0
+            for j in 0..11u64 {
+                if (k.flags & (1u32 << j.to_u32())) != 0u32 { nf += 1 }
+            }
+            pulse.resp.set(mut out, resp, nf)
+            for j in 0..11u64 {
+                if (k.flags & (1u32 << j.to_u32())) != 0u32 {
+                    pulse.resp.simple_str(mut out, pulse.table.KS_FLAG_NAMES[j])
+                }
+            }
+        }
+    } else {
+        pulse.resp.array(mut out, keys2.len())
+        for i in 0..keys2.len() {
+            pulse.resp.bulk(mut out, p.arg(buf, keys2[i].idx))
+        }
+    }
+}
+
+fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    let argc = p.argc()
+    if argc == 1u64 {
+        pulse.resp.array(mut out, pulse.table.TOP_COUNT)
+        for i in 0..pulse.table.TOP_COUNT {
+            render_cmd_info(mut out, ses.resp, pulse.table.TOP_INDICES[i].to_u64())
+        }
+        return .Continue
+    }
+    let sub = p.arg(buf, 1)
+    if pulse.cmd.name_is(sub, "COUNT") {
+        pulse.resp.integer(mut out, pulse.table.TOP_COUNT.to_i64())
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "INFO") {
+        if argc == 2u64 {
+            pulse.resp.array(mut out, pulse.table.TOP_COUNT)
+            for i in 0..pulse.table.TOP_COUNT {
+                render_cmd_info(mut out, ses.resp, pulse.table.TOP_INDICES[i].to_u64())
+            }
+            return .Continue
+        }
+        pulse.resp.array(mut out, argc - 2u64)
+        let i: u64 = 2
+        while i < argc {
+            if pulse.table.lookup(p.arg(buf, i)) is .Some(idx) {
+                render_cmd_info(mut out, ses.resp, idx)
+            } else {
+                pulse.resp.null_bulk_resp(mut out, ses.resp)
+            }
+            i += 1
+        }
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "LIST") {
+        let mode: u8 = 0
+        let filt: Vec<u8> = []
+        if argc == 2u64 {
+            mode = 0
+        } else if argc == 5u64 && pulse.cmd.name_is(p.arg(buf, 2), "FILTERBY") {
+            let kind = p.arg(buf, 3)
+            filt = p.arg(buf, 4).to_vec()
+            if pulse.cmd.name_is(kind, "MODULE") { mode = 1 }
+            else if pulse.cmd.name_is(kind, "ACLCAT") { mode = 2 }
+            else if pulse.cmd.name_is(kind, "PATTERN") { mode = 3 }
+            else { pulse.cmd.reply_syntax(mut out); return .Continue }
+        } else {
+            pulse.cmd.reply_syntax(mut out)
+            return .Continue
+        }
+        let aclbit: u32 = 0
+        if mode == 2u8 {
+            // Match ACL category with or without leading '@'.
+            let raw = filt
+            let namebuf = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+            if raw.len() > 0u64 && raw[0] == '@' {
+                namebuf.push_bytes(raw.view_of())
+            } else {
+                namebuf.push_byte('@')
+                namebuf.push_bytes(raw.view_of())
+            }
+            let cat = namebuf.to_str() ?? ""
+            for i in 0..22u64 {
+                if pulse.ctx.str_eq_ci(pulse.table.ACL_NAMES[i], cat) { aclbit = 1u32 << i.to_u32() }
+            }
+            if aclbit == 0u32 {
+                pulse.resp.error(mut out, "ERR Invalid ACL category name specified")
+                return .Continue
+            }
+        }
+        let count: u64 = 0
+        for i in 0..pulse.table.TOTAL_COUNT {
+            let c = pulse.table.COMMANDS[i]
+            let keep = match mode {
+                0u8 => true,
+                1u8 => (c.flags & pulse.table.FLAG_MODULE) != 0u32,
+                2u8 => (c.acl & aclbit) != 0u32,
+                _ => glob_match(filt, c.name, false),
+            }
+            let _ = keep
+            if mode == 0u8 || (mode == 1u8 && (c.flags & pulse.table.FLAG_MODULE) != 0u32)
+                || (mode == 2u8 && (c.acl & aclbit) != 0u32)
+                || (mode == 3u8 && glob_match(filt, c.name, false)) {
+                count += 1
+            }
+        }
+        pulse.resp.array(mut out, count)
+        for i in 0..pulse.table.TOTAL_COUNT {
+            let c = pulse.table.COMMANDS[i]
+            if mode == 0u8 || (mode == 1u8 && (c.flags & pulse.table.FLAG_MODULE) != 0u32)
+                || (mode == 2u8 && (c.acl & aclbit) != 0u32)
+                || (mode == 3u8 && glob_match(filt, c.name, false)) {
+                pulse.resp.bulk_str(mut out, c.name)
+            }
+        }
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "DOCS") {
+        if argc == 2u64 {
+            // Every top-level command's docs, with subcommands nested as commands.
+            pulse.resp.map(mut out, ses.resp, pulse.table.TOP_COUNT)
+            for i in 0..pulse.table.TOP_COUNT {
+                let idx = pulse.table.TOP_INDICES[i].to_u64()
+                pulse.resp.bulk_str(mut out, pulse.table.COMMANDS[idx].name)
+                render_docs(mut out, ses.resp, idx)
+            }
+            return .Continue
+        }
+        let found: u64 = 0
+        let k: u64 = 2
+        while k < argc {
+            if pulse.table.lookup(p.arg(buf, k)) is .Some(_) { found += 1 }
+            k += 1
+        }
+        pulse.resp.map(mut out, ses.resp, found)
+        let i: u64 = 2
+        while i < argc {
+            let nm = p.arg(buf, i)
+            if pulse.table.lookup(nm) is .Some(idx) {
+                pulse.resp.bulk_str(mut out, pulse.table.COMMANDS[idx].name)
+                render_docs(mut out, ses.resp, idx)
+            }
+            i += 1
+        }
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "GETKEYS") {
+        render_getkeys(mut out, ses.resp, p, buf, false)
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "GETKEYSANDFLAGS") {
+        render_getkeys(mut out, ses.resp, p, buf, true)
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "HELP") {
+        let lines: Vec<str> = [
+            "COMMAND <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "(no subcommand)",
+            "    Return details about all Redis commands.",
+            "COUNT",
+            "    Return the total number of commands in this Redis server.",
+            "LIST",
+            "    Return a list of all commands in this Redis server.",
+            "INFO [<command-name> ...]",
+            "    Return details about multiple Redis commands.",
+            "DOCS [<command-name> ...]",
+            "    Return documentation details about multiple Redis commands.",
+            "GETKEYS <full-command>",
+            "    Return the keys from a full Redis command.",
+            "GETKEYSANDFLAGS <full-command>",
+            "    Return the keys and the access flags from a full Redis command.",
+            "HELP",
+            "    Print this help.",
+        ]
+        pulse.resp.array(mut out, lines.len())
+        for i in 0..lines.len() { pulse.resp.simple_str(mut out, lines[i]) }
+        return .Continue
+    }
+    pulse.cmd.unsupported_sub(mut out, "command", sub)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// CONFIG
+
+fn parse_memory_bytes(s: [u8]) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c >= 48u8 && c <= 57u8 {
+            let d = (c - 48u8).to_u64()
+            if n > (std.u64.MAX - d) / 10u64 { return .None }
+            n = n * 10u64 + d
+            i += 1
+        } else { break }
+    }
+    if i == 0u64 { return .None }
+    let unit = s[i..s.len()]
+    let mult: u64 = if unit.len() == 0u64 { 1u64 }
+        else if pulse.ctx.eq_ci(unit, "b") { 1u64 }
+        else if pulse.ctx.eq_ci(unit, "k") { 1000u64 }
+        else if pulse.ctx.eq_ci(unit, "kb") { 1024u64 }
+        else if pulse.ctx.eq_ci(unit, "m") { 1_000_000u64 }
+        else if pulse.ctx.eq_ci(unit, "mb") { 1_048_576u64 }
+        else if pulse.ctx.eq_ci(unit, "g") { 1_000_000_000u64 }
+        else if pulse.ctx.eq_ci(unit, "gb") { 1_073_741_824u64 }
+        else { return .None }
+    let out = try { n.checked_mul(mult)? } catch { std.Overflow { .. } => return .None }
+    .Some(out)
+}
+
+fn is_memory_param(name: [u8]) -> bool {
+    pulse.ctx.eq_ci(name, "maxmemory")
+        || pulse.ctx.eq_ci(name, "proto-max-bulk-len")
+        || pulse.ctx.eq_ci(name, "client-query-buffer-limit")
+        || pulse.ctx.eq_ci(name, "repl-backlog-size")
+}
+
+fn config_value_for(ctx: pulse.ctx.Ctx, name: str) -> str {
+    for i in 0..ctx.config.len() {
+        if pulse.ctx.str_eq_ci(ctx.config[i].name, name) { return ctx.config[i].value.clone() }
+    }
+    for d in pulse.table.CONFIG_DEFAULTS {
+        if pulse.ctx.str_eq_ci(d.name, name) { return d.value.clone() }
+    }
+    ""
+}
+
+fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    let argc = p.argc()
+    let sub = p.arg(buf, 1)
+    if pulse.cmd.name_is(sub, "GET") {
+        if argc < 3u64 { pulse.cmd.reply_arity(mut out, "config|get"); return .Continue }
+        let out_names: Vec<str> = []
+        let out_vals: Vec<str> = []
+        let seen: Vec<str> = []
+        let pat_i: u64 = 2
+        while pat_i < argc {
+            let pat = p.arg(buf, pat_i)
+            let wildcard = has_glob(pat)
+            if wildcard {
+                for d in pulse.table.CONFIG_DEFAULTS {
+                    if glob_match(pat, d.name, true) && !str_list_has(seen, d.name) {
+                        let cn = d.name.clone()
+                        out_names.push(cn.clone())
+                        out_vals.push(config_value_for(ctx, cn))
+                        seen.push(cn)
+                    }
+                }
+            } else {
+                if config_canonical(ctx, pat) is .Some(cn) {
+                    if !str_list_has(seen, cn) {
+                        out_names.push(pulse.ctx.bytes_to_str(pat))
+                        out_vals.push(config_value_for(ctx, cn))
+                        seen.push(cn)
+                    }
+                }
+            }
+            pat_i += 1
+        }
+        pulse.resp.map(mut out, ses.resp, out_names.len())
+        for i in 0..out_names.len() {
+            pulse.resp.bulk_str(mut out, out_names[i])
+            pulse.resp.bulk_str(mut out, out_vals[i])
+        }
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "SET") {
+        if argc < 4u64 || (argc - 2u64) % 2u64 != 0u64 {
+            pulse.cmd.reply_syntax(mut out)
+            return .Continue
+        }
+        let i: u64 = 2
+        while i < argc {
+            let pname = p.arg(buf, i)
+            let pval = p.arg(buf, i + 1u64)
+            if config_canonical(ctx, pname) is .None {
+                let b = std.bytes.Bytes.new()
+                b.push_str("ERR Unknown option or number of arguments for CONFIG SET - '")
+                pulse.cmd.push_cstr(mut b, pname)
+                b.push_str("'")
+                pulse.resp.error(mut out, b.view_of())
+                return .Continue
+            }
+            if pulse.cmd.name_is(pname, "maxmemory-policy") {
+                let ok = pulse.cmd.name_is(pval, "volatile-lru") || pulse.cmd.name_is(pval, "volatile-lfu")
+                    || pulse.cmd.name_is(pval, "volatile-random") || pulse.cmd.name_is(pval, "volatile-ttl")
+                    || pulse.cmd.name_is(pval, "volatile-lrm") || pulse.cmd.name_is(pval, "allkeys-lru")
+                    || pulse.cmd.name_is(pval, "allkeys-lfu") || pulse.cmd.name_is(pval, "allkeys-random")
+                    || pulse.cmd.name_is(pval, "allkeys-lrm") || pulse.cmd.name_is(pval, "noeviction")
+                if !ok {
+                    pulse.resp.error(mut out, "ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction")
+                    return .Continue
+                }
+            }
+            if is_memory_param(pname) && parse_memory_bytes(pval) is .None {
+                pulse.resp.error(mut out, "ERR CONFIG SET failed - argument couldn't be parsed into an integer")
+                return .Continue
+            }
+            i += 2u64
+        }
+        let j: u64 = 2
+        while j < argc {
+            let pname = p.arg(buf, j)
+            let pval = p.arg(buf, j + 1u64)
+            let canonical = config_canonical(ctx, pname) ?? ""
+            let value = if is_memory_param(pname) {
+                let n = parse_memory_bytes(pval) ?? 0u64
+                let b = std.bytes.Bytes.new()
+                b.push_u64(n)
+                b.to_str() ?? "0"
+            } else {
+                pulse.ctx.bytes_to_str(pval)
+            }
+            let _ = ctx.config_set(pname, value)
+            let _ = canonical
+            j += 2u64
+        }
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "RESETSTAT") {
+        ctx.commands_processed = 0
+        ctx.connections_received = 0
+        ctx.expired_keys = 0
+        ctx.keyspace_hits = 0
+        ctx.keyspace_misses = 0
+        ctx.total_errors = 0
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "REWRITE") {
+        pulse.resp.error(mut out, "ERR The server is running without a config file")
+        return .Continue
+    }
+    if pulse.cmd.name_is(sub, "HELP") {
+        let lines: Vec<str> = [
+            "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "GET <pattern>",
+            "    Return parameters matching the glob-like <pattern> and their values.",
+            "SET <directive> <value>",
+            "    Set the configuration <directive> to <value>.",
+            "RESETSTAT",
+            "    Reset statistics reported by the INFO command.",
+            "REWRITE",
+            "    Rewrite the configuration file.",
+            "HELP",
+            "    Print this help.",
+        ]
+        pulse.resp.array(mut out, lines.len())
+        for i in 0..lines.len() { pulse.resp.simple_str(mut out, lines[i]) }
+        return .Continue
+    }
+    pulse.cmd.unsupported_sub(mut out, "config", sub)
+    .Continue
+}
+
+fn config_canonical(ctx: pulse.ctx.Ctx, name: [u8]) -> Option<str> {
+    for i in 0..ctx.config.len() {
+        if ctx.config[i].name.len == name.len() && pulse.ctx.eq_ci(name, ctx.config[i].name) {
+            return .Some(ctx.config[i].name.clone())
+        }
+    }
+    for d in pulse.table.CONFIG_DEFAULTS {
+        if d.name.len == name.len() && pulse.ctx.eq_ci(name, d.name) {
+            return .Some(d.name.clone())
+        }
+    }
+    .None
+}
+
+fn str_list_has(list: Vec<str>, name: str) -> bool {
+    for i in 0..list.len() {
+        if pulse.ctx.str_eq_ci(list[i], name) { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// INFO, TIME, LOLWUT, SHUTDOWN
+
+fn info_sep(mut b: std.bytes.Bytes) { if b.len() > 0u64 { b.push_str("\r\n") } }
+
+fn info_server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Server\r\n")
+    b.push_str("redis_version:8.12.2\r\n")
+    b.push_str("redis_git_sha1:00000000\r\n")
+    b.push_str("redis_git_dirty:0\r\n")
+    b.push_str("redis_build_id:0\r\n")
+    b.push_str("redis_mode:standalone\r\n")
+    b.push_str("os:Linux x86_64\r\n")
+    b.push_str("arch_bits:64\r\n")
+    b.push_str("multiplexing_api:epoll\r\n")
+    b.push_str("process_id:0\r\n")
+    b.push_str("run_id:"); b.push_str(ctx.run_id); b.push_str("\r\n")
+    b.push_str("tcp_port:"); b.push_u64(ctx.port.to_u64()); b.push_str("\r\n")
+    b.push_str("server_time_usec:"); b.push_i64(ctx.now_us); b.push_str("\r\n")
+    let up = (ctx.now_ms - ctx.start_ms) / 1000i64
+    b.push_str("uptime_in_seconds:"); b.push_u64(if up < 0 { 0 } else { up.to_u64() }); b.push_str("\r\n")
+    b.push_str("uptime_in_days:0\r\n")
+    b.push_str("hz:10\r\nconfigured_hz:10\r\nlru_clock:0\r\nexecutable:pulse\r\nconfig_file:\r\nio_threads_active:0\r\n")
+}
+
+fn info_clients(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Clients\r\n")
+    b.push_str("connected_clients:"); b.push_u64(ctx.clients.len()); b.push_str("\r\n")
+    b.push_str("cluster_connections:0\r\nmaxclients:10000\r\nclient_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\n")
+    b.push_str("blocked_clients:"); b.push_u64(ctx.blocked_count()); b.push_str("\r\n")
+    b.push_str("tracking_clients:0\r\npubsub_clients:0\r\nwatching_clients:"); b.push_u64(ctx.watching_clients()); b.push_str("\r\n")
+    b.push_str("clients_in_timeout_table:0\r\nactive_clients:"); b.push_u64(ctx.clients.len()); b.push_str("\r\n")
+    b.push_str("total_watched_keys:0\r\ntotal_blocking_keys:0\r\ntotal_blocking_keys_on_nokey:0\r\n")
+}
+
+fn info_memory(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Memory\r\nused_memory:1048576\r\nused_memory_human:1.00M\r\nused_memory_rss:1048576\r\nused_memory_rss_human:1.00M\r\n")
+    b.push_str("used_memory_peak:1048576\r\nused_memory_peak_human:1.00M\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\n")
+    b.push_str("maxmemory:"); let mm = ctx.config_get(b"maxmemory") ?? "0"; b.push_str(mm); b.push_str("\r\n")
+    b.push_str("maxmemory_policy:"); let mp = ctx.config_get(b"maxmemory-policy") ?? "noeviction"; b.push_str(mp); b.push_str("\r\n")
+    b.push_str("mem_fragmentation_ratio:1.00\r\nmem_allocator:libc\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n")
+}
+
+fn info_persistence(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Persistence\r\nloading:0\r\nasync_loading:0\r\n")
+    b.push_str("rdb_changes_since_last_save:"); b.push_u64(ctx.dirty); b.push_str("\r\n")
+    b.push_str("rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok\r\nrdb_saves:0\r\n")
+    b.push_str("aof_enabled:"); b.push_u64(if ctx.aof_on { 1u64 } else { 0u64 }); b.push_str("\r\n")
+    b.push_str("aof_rewrite_in_progress:0\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\naof_rewrites:0\r\n")
+}
+
+fn info_stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Stats\r\n")
+    b.push_str("total_connections_received:"); b.push_u64(ctx.connections_received); b.push_str("\r\n")
+    b.push_str("total_commands_processed:"); b.push_u64(ctx.commands_processed); b.push_str("\r\n")
+    b.push_str("instantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\n")
+    b.push_str("instantaneous_input_kbps:0.00\r\ninstantaneous_output_kbps:0.00\r\nrejected_connections:0\r\n")
+    b.push_str("sync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\n")
+    b.push_str("expired_keys:"); b.push_u64(ctx.expired_keys); b.push_str("\r\n")
+    b.push_str("expired_stale_perc:0.00\r\nevicted_keys:0\r\nevicted_clients:0\r\n")
+    b.push_str("keyspace_hits:"); b.push_u64(ctx.keyspace_hits); b.push_str("\r\n")
+    b.push_str("keyspace_misses:"); b.push_u64(ctx.keyspace_misses); b.push_str("\r\n")
+    b.push_str("pubsub_channels:0\r\npubsub_patterns:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n")
+    b.push_str("total_error_replies:"); b.push_u64(ctx.total_errors); b.push_str("\r\n")
+    b.push_str("total_reads_processed:0\r\ntotal_writes_processed:0\r\nslowlog_commands_count:0\r\n")
+}
+
+fn info_replication(mut b: std.bytes.Bytes) {
+    b.push_str("# Replication\r\nrole:master\r\nconnected_slaves:0\r\nmaster_failover_state:no-failover\r\nmaster_replid:0000000000000000000000000000000000000000\r\nmaster_replid2:0000000000000000000000000000000000000000\r\nmaster_repl_offset:0\r\nsecond_repl_offset:-1\r\nrepl_backlog_active:0\r\nrepl_backlog_size:1048576\r\nrepl_backlog_first_byte_offset:0\r\nrepl_backlog_histlen:0\r\n")
+}
+
+fn info_cpu(mut b: std.bytes.Bytes) {
+    b.push_str("# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:0.000000\r\nused_cpu_sys_children:0.000000\r\nused_cpu_user_children:0.000000\r\nused_cpu_sys_main_thread:0.000000\r\nused_cpu_user_main_thread:0.000000\r\n")
+}
+
+fn info_modules(mut b: std.bytes.Bytes) {
+    b.push_str("# Modules\r\nmodule:name=vectorset,ver=1,api=1,filters=0,usedby=[],using=[],options=[]\r\n")
+}
+
+fn info_cluster(mut b: std.bytes.Bytes) {
+    b.push_str("# Cluster\r\ncluster_enabled:0\r\n")
+}
+
+fn info_keyspace(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Keyspace\r\n")
+    let n = ctx.db.databases
+    for i in 0..n {
+        let keys = ctx.db.db_len(i)
+        if keys > 0u64 {
+            let exp = ctx.db.db_volatile(i)
+            b.push_str("db"); b.push_u64(i)
+            b.push_str(":keys="); b.push_u64(keys)
+            b.push_str(",expires="); b.push_u64(exp)
+            b.push_str(",avg_ttl=0,subexpiry=0\r\n")
+        }
+    }
+}
+
+fn build_info(ctx: pulse.ctx.Ctx, section: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    let all = section.len() == 0u64 || pulse.cmd.name_is(section, "ALL") || pulse.cmd.name_is(section, "EVERYTHING") || pulse.cmd.name_is(section, "DEFAULT")
+    if all || pulse.cmd.name_is(section, "SERVER") { info_sep(mut b); info_server(mut b, ctx) }
+    if all || pulse.cmd.name_is(section, "CLIENTS") { info_sep(mut b); info_clients(mut b, ctx) }
+    if all || pulse.cmd.name_is(section, "MEMORY") { info_sep(mut b); info_memory(mut b, ctx) }
+    if all || pulse.cmd.name_is(section, "PERSISTENCE") { info_sep(mut b); info_persistence(mut b, ctx) }
+    if all || pulse.cmd.name_is(section, "STATS") { info_sep(mut b); info_stats(mut b, ctx) }
+    if all || pulse.cmd.name_is(section, "REPLICATION") { info_sep(mut b); info_replication(mut b) }
+    if all || pulse.cmd.name_is(section, "CPU") { info_sep(mut b); info_cpu(mut b) }
+    if all || pulse.cmd.name_is(section, "MODULES") { info_sep(mut b); info_modules(mut b) }
+    if all || pulse.cmd.name_is(section, "CLUSTER") { info_sep(mut b); info_cluster(mut b) }
+    if all || pulse.cmd.name_is(section, "KEYSPACE") { info_sep(mut b); info_keyspace(mut b, ctx) }
+    b.into_vec()
+}
+
+fn cmd_info(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    let argc = p.argc()
+    if argc > 2u64 {
+        // Multiple sections: concatenate them.
+        let all = std.bytes.Bytes.with_capacity(4096u64)
+        let i: u64 = 1
+        while i < argc {
+            let part = build_info(ctx, p.arg(buf, i))
+            all.push_bytes(part.view_of())
+            i += 1
+        }
+        pulse.resp.verbatim(mut out, ses.resp, b"txt", all.view_of())
+        return .Continue
+    }
+    let sec: [u8] = if argc == 2u64 { p.arg(buf, 1) } else { b"" }
+    let text = build_info(ctx, sec)
+    pulse.resp.verbatim(mut out, ses.resp, b"txt", text.view_of())
+    .Continue
+}
+
+fn cmd_time(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    if p.argc() != 1u64 { pulse.cmd.reply_arity(mut out, "time"); return .Continue }
+    let us = if ctx.now_us != 0i64 { ctx.now_us } else { ctx.now_ms * 1000i64 }
+    let secs = us / 1_000_000i64
+    let micros = us % 1_000_000i64
+    pulse.resp.array(mut out, 2u64)
+    let b1 = std.bytes.Bytes.new(); b1.push_i64(secs); pulse.resp.bulk(mut out, b1.view_of())
+    let b2 = std.bytes.Bytes.new(); b2.push_i64(micros); pulse.resp.bulk(mut out, b2.view_of())
+    .Continue
+}
+
+fn cmd_lolwut(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    let art = "Pulse, a redis-compatible server in Blood\n"
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    let version = false
+    let i: u64 = 1
+    while i < p.argc() {
+        if pulse.cmd.name_is(p.arg(buf, i), "VERSION") { version = true }
+        i += 1
+    }
+    if version {
+        b.push_str("Pulse - Redis ver. 8.12.2\n")
+    } else {
+        b.push_str(art)
+    }
+    pulse.resp.bulk(mut out, b.view_of())
+    .Continue
+}
+
+fn cmd_shutdown(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    let i: u64 = 1
+    let abort = false
+    while i < p.argc() {
+        let a = p.arg(buf, i)
+        if pulse.cmd.name_is(a, "ABORT") { abort = true }
+        else if pulse.cmd.name_is(a, "SAVE") || pulse.cmd.name_is(a, "NOSAVE") || pulse.cmd.name_is(a, "NOW") || pulse.cmd.name_is(a, "FORCE") {
+        } else {
+            pulse.cmd.reply_syntax(mut out)
+            return .Continue
+        }
+        i += 1
+    }
+    if abort {
+        pulse.resp.error(mut out, "ERR No shutdown in progress")
+        return .Continue
+    }
+    ctx.shutdown = true
+    .Close
 }

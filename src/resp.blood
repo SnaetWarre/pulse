@@ -575,3 +575,15 @@ pub fn bulk_str(mut out: std.bytes.Bytes, s: str) {
     }
     out.push_u16_le(0x0a0du16)
 }
+
+
+/// `+s\r\n` for an owned `str` without allocating.
+pub fn simple_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(43u8)
+    let i: u64 = 0
+    while i < s.len {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.push_u16_le(0x0a0du16)
+}

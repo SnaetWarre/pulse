@@ -75,28 +75,31 @@ def main():
     docs = json.load(open(os.path.join(redis8, "command-docs.json")))
     config = json.load(open(os.path.join(redis8, "config.json")))
 
-    # Flatten: top-level commands first, then all subcommands.
+    # Flatten depth-first: each top-level command followed by its subcommands.
     top = list(info)
-    subs = []
-    for e in top:
-        for s in e[9]:
-            subs.append((e[0], s))
-    entries = top + [s for _, s in subs]
-    # Map flattened index to parent index, and group subcommands by parent.
-    parent_of = [-1] * len(top)
-    first_sub = [0] * len(top)
-    sub_count = [0] * len(top)
+    entries = []
+    top_indices = []
+    parent_of = []
+    first_sub = []
+    sub_count = []
     idx_of_name = {}
-    for i, e in enumerate(top):
-        idx_of_name[e[0]] = i
-    pos = len(top)
-    for pi, e in enumerate(top):
-        first_sub[pi] = pos
-        sub_count[pi] = len(e[9])
+    for e in top:
+        ti = len(entries)
+        top_indices.append(ti)
+        idx_of_name[e[0]] = ti
+        entries.append(e)
+        parent_of.append(-1)
+        first_sub.append(0)
+        sub_count.append(0)
+        fs = len(entries)
         for s in e[9]:
-            idx_of_name[s[0]] = pos
-            parent_of.append(pi)
-            pos += 1
+            idx_of_name[s[0]] = len(entries)
+            entries.append(s)
+            parent_of.append(ti)
+            first_sub.append(0)
+            sub_count.append(0)
+        first_sub[ti] = fs
+        sub_count[ti] = len(e[9])
 
     # Canonical flag / acl / keyspec flag order.
     flag_lists = [e[2] for e in entries]
@@ -168,51 +171,22 @@ def main():
     for name, d in docs.items():
         add_docs(name, d)
 
-    # Arg doc nodes flattened, recursive.
+    # Arg doc nodes flattened; each node stores an index range into ARG_CHILDREN for its direct
+    # children. Commands store a range into ROOT_ARGS.
     argdocs = []
-    arg_first = []
-    arg_count = []
-
-    def add_arg(a):
-        idx = len(argdocs)
-        argdocs.append(None)
-        kids_first = len(argdocs)
-        kids = []
-        for sub in a.get("arguments", []):
-            kids.append(add_arg(sub))
-        # append children after parent? We already appended parent slot; children indices > idx.
-        # Store first child as index right after all? Simpler: build subtree contiguously:
-        # undo: create node after children.
-        return idx, kids
-
-    # Build contiguous subtrees using a placeholder list, then reorder.
-    def build_args(args):
-        start = len(argdocs)
-        # Reserve slots: we need parent first then children contiguous.
-        # Recursively flatten with pre-order.
-        out_start = len(argdocs)
-        argdocs.append(None)
-        kids_start = len(argdocs)
-        kids = []
-        for a in args:
-            kids.append(build_args([a])[0] if False else None)
-        # simpler below
-        return out_start
-
-    # Rewrite cleanly: pre-order flatten.
-    argdocs = []
-    arg_first = []
-    arg_count = []
+    arg_children = []
+    root_args = []
 
     def flatten_arg(a):
-        # reserve index, then flatten children
         idx = len(argdocs)
         argdocs.append(None)
-        first = len(argdocs)
+        child_idx = []
         for sub in a.get("arguments", []):
-            flatten_arg(sub)
-        cnt = len(argdocs) - first
-        argflags = a.get("flags", [])
+            child_idx.append(flatten_arg(sub))
+        first = len(arg_children)
+        for ci in child_idx:
+            arg_children.append(ci)
+        cnt = len(child_idx)
         argdocs[idx] = {
             "name": a.get("name", ""),
             "type": a.get("type", ""),
@@ -221,7 +195,7 @@ def main():
             "key_spec_index": a.get("key_spec_index", -1),
             "since": a.get("since", ""),
             "summary": a.get("summary", ""),
-            "flags": argflags,
+            "flags": a.get("flags", []),
             "first": first,
             "count": cnt,
         }
@@ -236,11 +210,14 @@ def main():
 
     for e in entries:
         d = docs_by_name.get(e[0], {})
-        doc_first.append(len(argdocs))
+        doc_first.append(len(root_args))
         args = d.get("arguments", [])
+        roots = []
         for a in args:
-            flatten_arg(a)
-        doc_count.append(len(argdocs) - doc_first[-1])
+            roots.append(flatten_arg(a))
+        for r in roots:
+            root_args.append(r)
+        doc_count.append(len(roots))
         hist_first.append(len(history))
         h = d.get("history", [])
         for item in h:
@@ -281,6 +258,7 @@ def main():
     w("")
     w(f"pub const TOP_COUNT: u64 = {len(top)}")
     w(f"pub const TOTAL_COUNT: u64 = {len(entries)}")
+    w("pub const TOP_INDICES: [u32; %d] = [%s]" % (len(top), ", ".join(str(i) for i in top_indices)))
     w(f"pub const LOOKUP_N: u64 = {LOOKUP_N}")
     w("")
     w("/// Command flags. A flag's bit index matches the reference's output order.")
@@ -402,6 +380,10 @@ def main():
         )
     w("]")
     w("")
+    w(f"pub const ARG_CHILDREN: [u32; {len(arg_children)}] = [" + ", ".join(str(x) for x in arg_children) + "]")
+    w("")
+    w(f"pub const ROOT_ARGS: [u32; {len(root_args)}] = [" + ", ".join(str(x) for x in root_args) + "]")
+    w("")
     w(f"pub const HISTORY: [HistoryEntry; {len(history)}] = [")
     for since, change in history:
         w(f"    HistoryEntry {{ since: {bstr(since)}, change: {bstr(change)} }},")
@@ -413,12 +395,8 @@ def main():
     for idx, e in enumerate(entries):
         d = docs_by_name.get(e[0], {})
         parent = parent_of[idx]
-        if idx < len(top):
-            sf = first_sub[idx]
-            sc = sub_count[idx]
-        else:
-            sf = 0
-            sc = 0
+        sf = first_sub[idx]
+        sc = sub_count[idx]
         w(
             "    CmdInfo { name: %s, arity: %d, first_key: %d, last_key: %d, step: %d, flags: %d, acl: %d, id: %d, parent: %d, sub_first: %d, sub_count: %d, spec_first: %d, spec_count: %d, tip_first: %d, tip_count: %d, summary: %s, since: %s, group: %s, complexity: %s, deprecated_since: %s, replaced_by: %s, module: %s, arg_first: %d, arg_count: %d, hist_first: %d, hist_count: %d, df_first: %d, df_count: %d },"
             % (
@@ -486,6 +464,7 @@ def main():
     w("    .None")
     w("}")
     w("")
+    w("@overflow(wrap)")
     w("fn hash_str(h0: u64, s: str) -> u64 {")
     w("    let h = h0")
     w("    let i: u64 = 0")

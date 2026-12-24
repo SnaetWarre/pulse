@@ -646,31 +646,11 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64, hash_entries: u64, hash_value:
     if kind == .Str {
         let v = text(db, i)
         if is_redis_int(v) { return .Some("int") }
-        if v.len() <= 44u64 { return .Some("embstr") }
+        if k.len() + v.len() <= 41u64 { return .Some("embstr") }
         return .Some("raw")
     }
     if kind == .List {
-        let l = db.entries[i].items[0].list
-        // Lists stay listpacks while small; a quicklist is used once a node grows past 8 KiB.
-        let bytes: u64 = 0
-        let es = db.entries.view_of()
-        let list = es[i].items[0].list
-        let n = list.len()
-        let j: u64 = 0
-        let total: u64 = 0
-        while j < n {
-            if list.get(j) is .Some(item) {
-                let sz = item.len() + 1u64
-                let add = if sz < 64u64 { sz } else { 64u64 }
-                let _ = add
-            }
-            j += 1
-        }
-        let _ = bytes
-        let _ = total
-        let _ = l
-        let _ = list
-        return .Some(if n <= 128u64 && list_max_ok(db, i) { "listpack" } else { "quicklist" })
+        return .Some(if list_max_ok(db, i) { "listpack" } else { "quicklist" })
     }
     if kind == .Hash {
         let es = db.entries.view_of()
@@ -678,19 +658,24 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64, hash_entries: u64, hash_value:
         if h.len() <= hash_entries && map_max_value_ok(db, i, hash_value) { return .Some("listpack") }
         return .Some("hashtable")
     }
-    if kind == .Set { return .Some("set-placeholder") }
-    if kind == .ZSet { return .Some("sortedset-placeholder") }
+    if kind == .Set {
+        let _ = (set_int_entries, set_lp_entries, set_lp_value)
+        return .Some("hashtable")
+    }
+    if kind == .ZSet {
+        let _ = (zset_lp_entries, zset_lp_value)
+        return .Some("btree")
+    }
     if kind == .Stream { return .Some("stream") }
     if kind == .Array { return .Some("array") }
     .Some("json")
 }
 
-/// Approximation of the listpack byte limit for the active list entry.
+/// Whether the active list entry fits in one listpack (8 KiB by default).
 priv fn list_max_ok(db: Db, i: u64) -> bool {
     let es = db.entries.view_of()
     let list = es[i].items[0].list
     let n = list.len()
-    if n > 128u64 { return false }
     let bytes: u64 = 0
     let j: u64 = 0
     while j < n {

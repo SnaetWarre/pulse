@@ -410,6 +410,14 @@ fn dispatch(
         }
     }
 
+    // Switch the active keyspace to the session's selected database.
+    if ctx.db.active != ses.db {
+        let _ = ctx.db.use_db(ses.db)
+        if !replay && ctx.db.journaling {
+            ctx.db.journal_select(ses.db)
+        }
+    }
+
     // Route to the command family that owns the command. Each implemented command is matched in
     // exactly one family file.
     let cmd = name_key(name)
@@ -441,6 +449,13 @@ fn dispatch(
         return .Some(.Continue)
     }
     let act = res ?? .Continue
+    if ses.blocked && ses.block_args.len() == 0u64 {
+        let i: u64 = 0
+        while i < argc {
+            ses.block_args.push(p.arg(buf, i).to_vec())
+            i += 1
+        }
+    }
     // Reply suppression for CLIENT REPLY OFF / SKIP.
     if !is_client_reply {
         if old_mode == 1u8 {
@@ -500,6 +515,7 @@ pub fn exec(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8], now: i64, mut 
     let ses = pulse.ctx.Session.new()
     ses.id = 0
     ses.resp = 2
+    ses.db = ctx.db.active
     let act = dispatch(mut ctx, mut ses, p, buf, now, mut out, false, false) ?? .Continue
     let done = std.mem.replace(mut ctx.db, pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])))
     let _ = std.mem.replace(mut db, move done)
@@ -515,6 +531,7 @@ pub fn replay(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) -> bool {
     let ses = pulse.ctx.Session.new()
     ses.id = 0
     ses.resp = 2
+    ses.db = ctx.db.active
     let sink = std.bytes.Bytes.new()
     let res = dispatch(mut ctx, mut ses, p, buf, 0, mut sink, true, false)
     let _ = res

@@ -1,6 +1,6 @@
 namespace pulse
 
-priv const HELP: str = "Usage: pulse [options]\n  --host <ipv4|localhost>  bind address (default 127.0.0.1)\n  --port <0..65535>        listen port (default 6379)\n  --aof <path>             append-only file\n  --epoll                  use epoll even if io_uring works\n  --help                   show this help\n  --version                show the version\n"
+priv const HELP: str = "Usage: pulse [options]\n  --host <ipv4|localhost>  bind address (default 127.0.0.1)\n  --port <0..65535>        listen port (default 6379)\n  --databases <1..16384>   number of databases (default 16)\n  --aof <path>             append-only file\n  --epoll                  use epoll even if io_uring works\n  --help                   show this help\n  --version                show the version\n"
 
 pub enum Command {
     Run(pulse.server.Config)
@@ -33,6 +33,7 @@ pub fn parse_args(args: Vec<str>) -> Command {
     let port: u16 = 6379
     let aof: Option<str> = .None
     let epoll = false
+    let databases: u64 = 16
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i]
@@ -79,6 +80,21 @@ pub fn parse_args(args: Vec<str>) -> Command {
             }
             aof = .Some(text.clone())
             i += 2
+        } else if arg == "--databases" {
+            if args.len() - i < 2 {
+                return .Error("missing value for --databases")
+            }
+            let text = args[i + 1]
+            match parse_port(text) {
+                .None => return .Error("invalid databases: $text"),
+                .Some(value) => {
+                    if value == 0u16 || value > 16384u16 {
+                        return .Error("invalid databases: $text")
+                    }
+                    databases = value.to_u64()
+                },
+            }
+            i += 2
         } else if arg == "--epoll" {
             epoll = true
             i += 1
@@ -86,7 +102,7 @@ pub fn parse_args(args: Vec<str>) -> Command {
             return .Error("unknown option: $arg")
         }
     }
-    .Run(pulse.server.Config { host, port, aof, epoll })
+    .Run(pulse.server.Config { host, port, aof, epoll, databases })
 }
 
 priv fn print_out(s: str) -> u8 needs { std.sys.Stdio } {
