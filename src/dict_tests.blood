@@ -405,6 +405,11 @@ test "one megabyte value" {
     assert d.len() == 0
 }
 
+priv fn sweep(mut d: Dict, now: i64, budget: u64) -> u64 {
+    let gone: Vec<Vec<u8>> = []
+    d.expire_collect(now, budget, mut gone)
+}
+
 test "expiry storage, swap removal, budget sweep, next expiry" {
     let d = fresh()
     assert d.volatile == 0
@@ -460,37 +465,37 @@ test "expiry storage, swap removal, budget sweep, next expiry" {
     // now == 0 and budget == 0 do nothing.
     assert d.set_expiry(b"a", 50)
     assert d.set_expiry(b"c", 200)
-    assert d.expire(0, 100) == 0
-    assert d.expire(1000, 0) == 0
+    assert sweep(mut d, 0, 100) == 0
+    assert sweep(mut d, 1000, 0) == 0
     assert d.len() == 2
 
     // Remove only what is due, and expire swaps the last entry's expiry too.
-    assert d.expire(60, 100) == 1
+    assert sweep(mut d, 60, 100) == 1
     assert d.len() == 1
     assert d.get(b"a") is .None
     assert has(d, b"c", b"3")
     assert d.expiry(b"c") is .Some(200)
     assert d.volatile == 1
     assert d.next_expiry() is .Some(200)
-    assert d.expire(199, 100) == 0
-    assert d.expire(200, 100) == 1
+    assert sweep(mut d, 199, 100) == 0
+    assert sweep(mut d, 200, 100) == 1
     assert d.len() == 0
     assert d.volatile == 0
     assert d.expiries.len() == 0
     assert d.next_expiry() is .None
 
-    // Budget limits examined entries per call; repeated calls finish the job.
+    // The budget limits a call; repeated calls finish the job.
     let d2 = fresh()
     for i in 0..8u64 {
         let k = key8(i)
         assert d2.set(k, val8(i))
         assert d2.set_expiry(k, 10 + i.to_i64())
     }
-    let removed_first = d2.expire(1000, 3)
+    let removed_first = sweep(mut d2, 1000, 3)
     assert removed_first <= 3
     let calls = 0u64
     while d2.len() != 0 && calls < 100 {
-        let r = d2.expire(1000, 2)
+        let r = sweep(mut d2, 1000, 2)
         assert r <= 2
         calls += 1
     }
@@ -507,16 +512,42 @@ test "expiry storage, swap removal, budget sweep, next expiry" {
     }
     let steps = 0u64
     while d3.len() == 20 && steps < 100 {
-        let _ = d3.expire(10, 1)
+        let _ = sweep(mut d3, 10, 1)
         steps += 1
     }
     assert d3.len() == 19
     assert d3.get(key8(17)) is .None
 }
 
+test "expiry times that keep changing" {
+    // Checked against a plain scan, with and without a slot table.
+    for size in [5u64, 400u64] {
+        let d = fresh()
+        let want: Vec<i64> = Vec.filled(size, 0)
+        for i in 0..size { assert d.set(key8(i), val8(i)) }
+        let r: u64 = 12345
+        for _ in 0..6000 {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let i = (r >> 33) % size
+            let at = ((r >> 20) % 50).to_i64()
+            assert d.set_expiry(key8(i), at)
+            want[i] = at
+            let first: i64 = 0
+            for w in want { if w != 0 && (first == 0 || w < first) { first = w } }
+            assert (d.next_expiry() ?? 0) == first
+            assert d.due.len() <= 64 + 2 * size
+        }
+        let gone: u64 = 0
+        for w in want { if w != 0 && w <= 25 { gone += 1 } }
+        assert sweep(mut d, 25, 1000) == gone
+        assert d.len() == size - gone
+        for i in 0..size { assert d.contains(key8(i)) == (want[i] == 0 || want[i] > 25) }
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn expiry_zero_cost(mut d: Dict) -> bool {
-    d.next_expiry() is .None && d.expire(1000, 100) == 0 && d.expiry(b"a") is .Some(0)
+    d.next_expiry() is .None && sweep(mut d, 1000, 100) == 0 && d.expiry(b"a") is .Some(0)
 }
 
 test "zero expiry path allocates nothing" {

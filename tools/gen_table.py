@@ -450,6 +450,16 @@ def main():
     w(f"pub const ARITY: [i16; {n}] = [" + ", ".join(str(e[1]) for e in entries) + "]")
     w(f"pub const FLAGS: [u32; {n}] = [" + ", ".join(str(mask(e[2], flag_bit)) for e in entries) + "]")
     w(f"pub const SUBS: [u8; {n}] = [" + ", ".join(str(sub_count[i]) for i in range(n)) + "]")
+    w("/// The arguments a command on data accepts: the least in the low 8 bits, the most above them.")
+    w("/// 255 for other commands, and for those with subcommands.")
+
+    def span(i):
+        fam = FAMILIES.index(family(tops[i], docs_by_name[tops[i]].get("group", "")))
+        if fam > FAMILIES.index("VECTOR") or sub_count[i]:
+            return 255
+        a = entries[i][1]
+        return a | a << 8 if a >= 0 else -a | 0xFFFFFF << 8
+    w(f"pub const SPAN: [u32; {n}] = [" + ", ".join(str(span(i)) for i in range(n)) + "]")
     w("")
     # Names of up to 7 letters fit in a u64. This multiplier gives each its own slot.
     keys = {}

@@ -25,9 +25,14 @@ pub struct WatchKey {
 /// A blocked session waiting for one of `keys` in database `db`.
 pub struct BlockedEntry {
     pub sid: u64
+    pub fd: i32
     pub db: u64
+    /// When it gives up, 0 for never.
     pub deadline_ms: i64
-    pub timeout_kind: u8
+    /// When to try again without a change to its keys, 0 for never.
+    pub retry_ms: i64 = 0
+    /// The type of value it waits for. None: any change to its keys may end the wait.
+    pub kind: Option<pulse.db.Kind>
     pub ready: bool = false
     pub keys: Vec<Vec<u8>> = []
 }
@@ -55,6 +60,7 @@ pub struct ClientEntry {
 /// A pushed message queued by PUBLISH and the keyspace event hook.
 pub struct PendingPush {
     pub sid: u64
+    pub fd: i32 = -1
     pub pattern: bool
     pub target: Vec<u8> = []
     pub channel: Vec<u8> = []
@@ -64,6 +70,7 @@ pub struct PendingPush {
 /// One channel or pattern subscription.
 pub struct SubEntry {
     pub sid: u64
+    pub fd: i32
     pub pattern: bool
     pub name: Vec<u8> = []
 }
@@ -84,8 +91,9 @@ pub struct Session {
     pub restricted_pubsub: bool = false
     /// Blocking state.
     pub blocked: bool = false
+    /// The blocked command is running again, so it keeps its first deadline.
+    pub retrying: bool = false
     pub block_deadline_ms: i64 = 0
-    pub block_timeout_kind: u8 = 0
     pub name: str = ""
     pub lib_name: str = ""
     pub lib_version: str = ""
@@ -101,7 +109,6 @@ pub struct Session {
     /// Pub/sub subscriptions.
     pub sub_channels: Vec<Vec<u8>> = []
     pub sub_patterns: Vec<Vec<u8>> = []
-    pub block_keys: Vec<Vec<u8>> = []
     pub block_args: Vec<Vec<u8>> = []
     /// HIMPORT fieldsets prepared on this connection.
     pub fieldsets: Vec<Fieldset> = []
@@ -131,7 +138,6 @@ pub struct Ctx {
     // Hot fields first, packed into the first cache line with the active database's hot header.
     pub prop_default: bool = false
     pub has_override: bool = false
-    pub has_hooks: bool = false
     pub password_set: bool = false
     pub notify_flags: u32 = 0
     pub replay: bool = false
@@ -152,13 +158,11 @@ pub struct Ctx {
     pub config: Vec<ConfigEntry> = []
     pub watches: Vec<WatchKey> = []
     pub blocked: Vec<BlockedEntry> = []
-    pub ready_blocked: std.VecDeque<u64> = std.VecDeque.new()
     pub clients: Vec<ClientEntry> = []
     pub pushes: std.VecDeque<PendingPush> = std.VecDeque.new()
     pub pubsub: Vec<SubEntry> = []
     pub next_client_id: u64 = 1
     pub connections_received: u64 = 0
-    pub expired_keys: u64 = 0
     pub total_errors: u64 = 0
     pub start_ms: i64 = 0
     pub now_ms: i64 = 0
@@ -285,7 +289,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
     if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
-    if ctx.notify_flags != 0u32 { ctx.has_hooks = true }
+    if ctx.notify_flags != 0u32 { ctx.db.hooked = true }
 }
 
 /// Numeric value of a CONFIG parameter, 0 when missing or not a number.
@@ -339,7 +343,7 @@ pub fn Ctx.new_session(mut ctx: Ctx, addr: str, laddr: str) -> Session {
     s.laddr = laddr.clone()
     s.created_ms = ctx.now_ms
     s.last_cmd_ms = ctx.now_ms
-    s.authenticated = ctx.requirepass.len == 0u64
+    s.authenticated = !ctx.password_set
     ctx.clients.push(ClientEntry {
         id, addr: addr.clone(), laddr: laddr.clone(), db: 0, resp: 2,
         created_ms: ctx.now_ms, last_cmd: "",
@@ -395,22 +399,14 @@ pub fn Ctx.remove_watches(mut ctx: Ctx, sid: u64) {
     }
 }
 
-/// Removes a session from the blocked registry and ready queue.
+/// Removes a session from the blocked registry.
 pub fn Ctx.remove_blocked(mut ctx: Ctx, sid: u64) {
-    let i: u64 = 0
-    while i < ctx.blocked.len() {
+    for i in 0..ctx.blocked.len() {
         if ctx.blocked[i].sid == sid {
             let _ = ctx.blocked.try_remove(i)
-        } else {
-            i += 1
+            return
         }
     }
-    let keep: std.VecDeque<u64> = std.VecDeque.new()
-    while ctx.ready_blocked.len() > 0u64 {
-        let x = ctx.ready_blocked.pop_front() ?? 0u64
-        if x != sid { keep.push_back(x) }
-    }
-    ctx.ready_blocked = move keep
 }
 
 /// Records that a command changed `key`, for the log and for clients that watch or wait for it.
@@ -422,7 +418,7 @@ pub fn Ctx.changed(mut ctx: Ctx, key: [u8]) { ctx.changed_in(ctx.db.active, key)
 pub fn Ctx.changed_in(mut ctx: Ctx, db: u64, key: [u8]) {
     ctx.prop_default = true
     ctx.dirty += 1
-    if ctx.has_hooks { ctx.wake(db, key) }
+    if ctx.db.hooked { ctx.wake(db, key) }
 }
 
 /// Tells the clients that watch or wait for `key` in database `dbi` that it changed.
@@ -432,14 +428,34 @@ pub fn Ctx.wake(mut ctx: Ctx, dbi: u64, key: [u8]) {
             ctx.watches[i].dirty = true
         }
     }
-    let n = ctx.blocked.len()
-    for i in 0..n {
-        if ctx.blocked[i].db == dbi && BlockedEntry.has_key(ctx.blocked[i], key) {
-            if !ctx.blocked[i].ready {
-                ctx.blocked[i].ready = true
-                let sid = ctx.blocked[i].sid
-                ctx.ready_blocked.push_back(sid)
-            }
+    ctx.wake_blocked(dbi, key)
+}
+
+priv fn Ctx.wake_blocked(mut ctx: Ctx, dbi: u64, key: [u8]) {
+    for i in 0..ctx.blocked.len() {
+        if ctx.blocked[i].db == dbi && !ctx.blocked[i].ready && BlockedEntry.has_key(ctx.blocked[i], key) {
+            ctx.blocked[i].ready = true
+            ctx.db.news = true
+        }
+    }
+}
+
+/// Counts the keys and hash fields that expired since the last call, and tells those who asked to know.
+/// A watch needs nothing from this: it knows when its key expires.
+pub fn Ctx.drain_expired(mut ctx: Ctx) {
+    if !ctx.db.has_pending_expired() { return }
+    let gone = ctx.db.take_pending_expired()
+    for i in 0..gone.len() {
+        let e = gone[i]
+        let k = e.key.view_of()
+        ctx.dirty += 1
+        if e.fields {
+            ctx.wake(e.db, k)
+            ctx.event_in(e.db, EV_HASH, "hexpired", k)
+            if e.emptied { ctx.event_in(e.db, EV_GENERIC, "del", k) }
+        } else {
+            ctx.wake_blocked(e.db, k)
+            ctx.event_in(e.db, EV_EXPIRED, "expired", k)
         }
     }
 }
@@ -479,15 +495,8 @@ priv fn Ctx.emit_event(mut ctx: Ctx, dbi: u64, ev: str, key: [u8]) {
     db_text.push_u64(dbi)
     let dbs = db_text.to_str() ?? "0"
     ctx.event_count += 1
-    if (f & 2u32) != 0u32 {
-        // Keyevent: __keyevent@<db>__:<event> -> key
-        let ch = std.bytes.Bytes.with_capacity(32u64 + ev.len)
-        ch.push_str("__keyevent@")
-        ch.push_str(dbs)
-        ch.push_str("__:")
-        ch.push_str(ev)
-        let _ = Ctx.publish(mut ctx, ch.view_of(), key)
-    }
+    // Keys that expired while this command ran did so before what it changed.
+    ctx.drain_expired()
     if (f & 1u32) != 0u32 {
         // Keyspace: __keyspace@<db>__:<key> -> event
         let ch = std.bytes.Bytes.with_capacity(32u64 + key.len())
@@ -498,6 +507,15 @@ priv fn Ctx.emit_event(mut ctx: Ctx, dbi: u64, ev: str, key: [u8]) {
         let evb = std.bytes.Bytes.with_capacity(ev.len)
         evb.push_str(ev)
         let _ = Ctx.publish(mut ctx, ch.view_of(), evb.view_of())
+    }
+    if (f & 2u32) != 0u32 {
+        // Keyevent: __keyevent@<db>__:<event> -> key
+        let ch = std.bytes.Bytes.with_capacity(32u64 + ev.len)
+        ch.push_str("__keyevent@")
+        ch.push_str(dbs)
+        ch.push_str("__:")
+        ch.push_str(ev)
+        let _ = Ctx.publish(mut ctx, ch.view_of(), key)
     }
 }
 
@@ -510,7 +528,7 @@ pub fn Ctx.subscribe(mut ctx: Ctx, mut ses: Session, name: [u8], pattern: bool) 
     }
     if !have {
         if pattern { ses.sub_patterns.push(name.to_vec()) } else { ses.sub_channels.push(name.to_vec()) }
-        ctx.pubsub.push(SubEntry { sid: ses.id, pattern, name: name.to_vec() })
+        ctx.pubsub.push(SubEntry { sid: ses.id, fd: ses.fd, pattern, name: name.to_vec() })
     }
     ses.restricted_pubsub = ses.resp < 3u8 && (ses.sub_channels.len() + ses.sub_patterns.len()) > 0u64
     ses.sub_channels.len() + ses.sub_patterns.len()
@@ -573,13 +591,14 @@ pub fn Ctx.publish(mut ctx: Ctx, channel: [u8], payload: [u8]) -> u64 {
     let chan: Vec<u8> = channel.to_vec()
     let count: u64 = 0
     for i in 0..ctx.pubsub.len() {
-        let sub_sid = ctx.pubsub[i].sid
+        let sid = ctx.pubsub[i].sid
+        let fd = ctx.pubsub[i].fd
         let is_pat = ctx.pubsub[i].pattern
         let name = ctx.pubsub[i].name.view_of()
         if !is_pat {
             if name.eq(chan.view_of()) {
                 let ch = chan.clone()
-                ctx.pushes.push_back(PendingPush { sid: sub_sid, pattern: false, target: ch, channel: [], payload: payload.to_vec() })
+                ctx.pushes.push_back(PendingPush { sid, fd, pattern: false, target: ch, channel: [], payload: payload.to_vec() })
                 count += 1
             }
         } else {
@@ -587,11 +606,12 @@ pub fn Ctx.publish(mut ctx: Ctx, channel: [u8], payload: [u8]) -> u64 {
             if if chan.len() == 0 { name.len() == 0 } else { pulse.glob.matches(name, chan.view_of(), false) } {
                 let pat = ctx.pubsub[i].name.clone()
                 let ch = chan.clone()
-                ctx.pushes.push_back(PendingPush { sid: sub_sid, pattern: true, target: pat, channel: ch, payload: payload.to_vec() })
+                ctx.pushes.push_back(PendingPush { sid, fd, pattern: true, target: pat, channel: ch, payload: payload.to_vec() })
                 count += 1
             }
         }
     }
+    if count > 0 { ctx.db.news = true }
     count
 }
 
@@ -609,16 +629,21 @@ fn name_is(a: [u8], lit: str) -> bool {
     true
 }
 
-/// Marks every watched key in database `db` dirty (FLUSHDB, SWAPDB).
-pub fn Ctx.watch_all_db(mut ctx: Ctx, db: u64) {
+/// Tells the clients that watch or wait for a key of database `a` or `b` that its contents are about to
+/// be replaced. A watched key that is in neither doesn't change.
+pub fn Ctx.replacing(mut ctx: Ctx, a: u64, b: u64) {
+    let home = ctx.db.active
     for i in 0..ctx.watches.len() {
-        if ctx.watches[i].db == db { ctx.watches[i].dirty = true }
+        if ctx.watches[i].dirty || ctx.watches[i].db != a && ctx.watches[i].db != b { continue }
+        for d in [a, b] {
+            let _ = ctx.db.use_db(d)
+            if ctx.db.find(ctx.watches[i].key.view_of(), ctx.now_ms) is .Some(_) { ctx.watches[i].dirty = true }
+        }
     }
-}
-
-/// Marks every watched key in every database dirty (FLUSHALL).
-pub fn Ctx.watch_everything(mut ctx: Ctx) {
-    for w in mut ctx.watches { w.dirty = true }
+    let _ = ctx.db.use_db(home)
+    for w in mut ctx.blocked {
+        if w.db == a || w.db == b { w.ready = true; ctx.db.news = true }
+    }
 }
 
 /// True when any watched key of `ses` changed or expired.
@@ -634,7 +659,7 @@ pub fn Ctx.watches_dirty(ctx: Ctx, ses: Session) -> bool {
 
 /// Adds a watch for `key` in the active database.
 pub fn Ctx.watch(mut ctx: Ctx, mut ses: Session, key: [u8]) {
-    ctx.has_hooks = true
+    ctx.db.hooked = true
     let dbi = ctx.db.active
     for i in 0..ctx.watches.len() {
         if ctx.watches[i].sid == ses.id && ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
@@ -666,66 +691,81 @@ pub fn Ctx.prop_i64(mut ctx: Ctx, x: i64) {
     pulse.resp.bulk(mut ctx.override, b.view_of())
 }
 
-/// Blocks `ses` on `keys` until `deadline_ms` (0 means no deadline).
-pub fn Ctx.block(mut ctx: Ctx, mut ses: Session, move keys: Vec<Vec<u8>>, deadline_ms: i64) {
-    ctx.has_hooks = true
-    let dbi = ctx.db.active
+/// Blocks `ses` until one of `keys` holds a value of type `kind` (see `BlockedEntry`), or `deadline_ms`
+/// passes (0 for never).
+pub fn Ctx.block(mut ctx: Ctx, mut ses: Session, move keys: Vec<Vec<u8>>, kind: Option<pulse.db.Kind>, deadline_ms: i64) {
+    ctx.db.hooked = true
+    ctx.db.news = true
     ses.blocked = true
+    // Its entry is still there, with its place in the queue.
+    if ses.retrying { return }
     ses.block_deadline_ms = deadline_ms
-    ses.block_keys = keys.clone()
+    ctx.blocked.push(BlockedEntry { sid: ses.id, fd: ses.fd, db: ctx.db.active, deadline_ms, kind, keys: move keys })
+}
+
+/// Makes a blocked session try again at `at_ms`, whether or not its keys change.
+pub fn Ctx.retry_at(mut ctx: Ctx, ses: Session, at_ms: i64) {
     for i in 0..ctx.blocked.len() {
-        if ctx.blocked[i].sid == ses.id {
-            ctx.blocked[i].db = dbi
-            ctx.blocked[i].deadline_ms = deadline_ms
-            ctx.blocked[i].timeout_kind = ses.block_timeout_kind
-            ctx.blocked[i].ready = false
-            ctx.blocked[i].keys = move keys
-            return
-        }
+        if ctx.blocked[i].sid == ses.id { ctx.blocked[i].retry_ms = at_ms }
     }
-    ctx.blocked.push(BlockedEntry {
-        sid: ses.id, db: dbi, deadline_ms, timeout_kind: ses.block_timeout_kind,
-        ready: false, keys: move keys,
-    })
 }
 
 /// Unblocks a session locally and from the registry.
 pub fn Ctx.unblock(mut ctx: Ctx, mut ses: Session) {
     ses.blocked = false
     ses.block_deadline_ms = 0
-    ses.block_keys.clear()
     ses.block_args.clear()
     ctx.remove_blocked(ses.id)
 }
 
-/// Pops the next ready blocked session id, if any.
-pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<u64> {
-    while ctx.ready_blocked.len() > 0u64 {
-        let sid = ctx.ready_blocked.pop_front() ?? 0u64
-        for i in 0..ctx.blocked.len() {
-            if ctx.blocked[i].sid == sid && ctx.blocked[i].ready {
-                ctx.blocked[i].ready = false
-                return .Some(sid)
-            }
+/// Whether running the command of blocked client `i` again can end its wait.
+priv fn Ctx.can_serve(mut ctx: Ctx, i: u64) -> bool {
+    let .Some(kind) = ctx.blocked[i].kind else { return true }
+    let _ = ctx.db.use_db(ctx.blocked[i].db)
+    for j in 0..ctx.blocked[i].keys.len() {
+        if ctx.db.kind_of(ctx.blocked[i].keys[j].view_of(), ctx.now_ms) == .Some(kind) { return true }
+    }
+    false
+}
+
+/// The connection and session of the next blocked client whose command should run again: the one that
+/// waits longest goes first.
+pub fn Ctx.pop_ready(mut ctx: Ctx) -> Option<(i32, u64)> {
+    for i in 0..ctx.blocked.len() {
+        if !ctx.blocked[i].ready { continue }
+        ctx.blocked[i].ready = false
+        if ctx.can_serve(i) { return .Some((ctx.blocked[i].fd, ctx.blocked[i].sid)) }
+    }
+    .None
+}
+
+/// Removes and returns a blocked client whose time is up. Those due for another try become ready.
+pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
+    for i in 0..ctx.blocked.len() {
+        let e = ctx.blocked[i]
+        if e.deadline_ms != 0 && e.deadline_ms <= now_ms {
+            let who = (e.fd, e.sid)
+            let _ = ctx.blocked.try_remove(i)
+            return .Some(who)
+        }
+        if e.retry_ms != 0 && e.retry_ms <= now_ms {
+            ctx.blocked[i].retry_ms = 0
+            ctx.blocked[i].ready = true
+            ctx.db.news = true
         }
     }
     .None
 }
 
-/// Removes and returns sessions whose blocking deadline has passed.
-pub fn Ctx.collect_timeouts(mut ctx: Ctx, now_ms: i64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let i: u64 = 0
-    while i < ctx.blocked.len() {
-        if ctx.blocked[i].deadline_ms != 0 && ctx.blocked[i].deadline_ms <= now_ms {
-            let sid = ctx.blocked[i].sid
-            out.push(sid)
-            let _ = ctx.blocked.try_remove(i)
-        } else {
-            i += 1
+/// When the next blocked client needs attention, 0 for never.
+pub fn Ctx.next_wake(ctx: Ctx) -> i64 {
+    let first: i64 = 0
+    for i in 0..ctx.blocked.len() {
+        for at in [ctx.blocked[i].deadline_ms, ctx.blocked[i].retry_ms] {
+            if at != 0 && (first == 0 || at < first) { first = at }
         }
     }
-    out
+    first
 }
 
 /// Number of blocked clients.

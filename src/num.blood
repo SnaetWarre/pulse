@@ -167,6 +167,12 @@ pub fn parse_bound(s: [u8]) -> Option<f64> {
     let d = s[i..s.len()]
     if parse_double(d) is .Some(v) { return .Some(v) }
     if d.len() == 0u64 { return .None }
+    let at: u64 = if d[0] == '-' || d[0] == '+' { 1 } else { 0 }
+    if d.len() > at + 1 && d[at] == '0' && d[at + 1] | 32u8 == 'x' {
+        let neg = d[0] == '-'
+        let rv = parse_hex_rval(d, at + 2, neg, 53, -1022, 1023) ?? return .None
+        return .Some(double_from_rval(rv, neg))
+    }
     for c in d {
         if !is_digit(c) && c != '.' && c != '+' && c != '-' && c != 'e' && c != 'E' { return .None }
     }

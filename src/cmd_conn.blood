@@ -17,7 +17,11 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 @inline(always)
 fn cmd_ping(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
-    if argc == 1u64 {
+    if ses.restricted_pubsub && argc <= 2u64 {
+        pulse.resp.array(mut out, 2)
+        pulse.resp.bulk(mut out, "pong")
+        if argc == 2u64 { pulse.resp.bulk(mut out, p.arg(buf, 1)) } else { pulse.resp.bulk(mut out, "") }
+    } else if argc == 1u64 {
         pulse.resp.simple(mut out, "PONG")
     } else if argc == 2u64 {
         pulse.resp.bulk(mut out, p.arg(buf, 1))
@@ -77,9 +81,12 @@ fn valid_client_name(n: [u8]) -> bool {
     true
 }
 
+const HELLO_NOAUTH: str = "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time"
+
 fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc == 1u64 {
+        if ctx.password_set && !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
         reply_hello(mut ctx, mut ses, mut out)
         return .Continue
     }
@@ -143,6 +150,7 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         }
         ses.authenticated = true
     }
+    if ctx.password_set && !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
     if have_name { ses.name = new_name.clone() }
     ses.resp = proto_i.to_u8()
     pulse.ctx.refresh_pubsub_mode(mut ses)
@@ -362,18 +370,13 @@ fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     ses.watched_keys.clear()
     ses.sub_channels.clear()
     ses.sub_patterns.clear()
-    ses.blocked = false
-    ses.block_deadline_ms = 0
-    ses.block_keys.clear()
-    ses.block_args.clear()
     ses.no_evict = false
     ses.no_touch = false
     ses.reply_mode = 0
     ses.skip_replies = 0
-    ses.authenticated = true
+    ses.authenticated = !ctx.password_set
     let _ = ctx.db.use_db(0)
     ctx.remove_watches(ses.id)
-    ctx.remove_blocked(ses.id)
     ctx.remove_subscriptions(ses.id)
     ses.restricted_pubsub = false
     ctx.update_client(ses)

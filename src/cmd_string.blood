@@ -849,7 +849,7 @@ fn msetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     let .Some(nk) = pulse.cmd.parse_int(p.arg(buf, 1)) else {
         return pulse.cmd.fail_with(mut out, "ERR invalid numkeys value")
     }
-    if nk <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid numkeys value") }
+    if nk <= 0i64 || nk > 2147483647i64 { return pulse.cmd.fail_with(mut out, "ERR invalid numkeys value") }
     let numkeys = nk.to_u64()
     if numkeys > (argc - 2u64) / 2u64 { return pulse.cmd.fail_with(mut out, "ERR wrong number of key-value pairs") }
     let opt_at = 2u64 + numkeys * 2u64

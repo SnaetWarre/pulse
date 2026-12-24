@@ -15,8 +15,10 @@ priv struct Limits {
     recv: u64 = 65_536
     /// Input a client may run before the others get a turn.
     run: u64 = 262_144
-    /// Input a paused client may still buffer.
+    /// Input a paused client may still buffer. A blocked one that sends more is cut off.
     input: u64 = pulse.resp.MAX_REQUEST
+    /// Messages a subscriber may fall behind before it is cut off.
+    behind: u64 = 33_554_432
 }
 priv const SWEEP_NS: u64 = 100_000_000
 priv const SYNC_NS: u64 = 1_000_000_000
@@ -50,7 +52,23 @@ priv struct Conn {
     /// The client sent everything it will. Run what is buffered, send the replies, then close.
     eof: bool = false
     closing: bool = false
+    /// Its connection is of no use any more: don't wait for a send to finish.
+    dropped: bool = false
     queued: bool = false
+    /// It stopped after a command that concerns other clients (`Db.news`) and carries on after them.
+    yielded: bool = false
+    /// Where in `inbox` its turn started.
+    turn_from: u64 = 0
+    /// What the kernel does for it through io_uring. The socket stays open until that is over.
+    receiving: bool = false
+    cancelling: bool = false
+    /// The ring owns the replies being sent. No commands run meanwhile, so `outbox` only gets
+    /// messages and the reply that ends a wait.
+    sending: bool = false
+    /// Where in those replies the send started.
+    sent_from: u64 = 0
+    /// With `sending`, how many bytes that send holds.
+    in_flight: u64 = 0
     session: pulse.ctx.Session = pulse.ctx.Session.new()
 }
 
@@ -114,6 +132,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
         std.os.Errno { code } => fail std.sys.io_of(code, "")
     }
     let db = pulse.db.Db.new(key)
+    db.databases = cfg.databases
 
     let aof: Option<pulse.aof.Aof> = .None
     defer close_aof(move aof)
@@ -138,7 +157,6 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
 
     let start_ms = std.sys.Clock.wall().ns / 1_000_000
     let ctx = pulse.ctx.Ctx.new(move db, start_ms)
-    ctx.db.databases = cfg.databases
     ctx.port = port
     ctx.host = cfg.host.text()
     ctx.aof_on = cfg.aof is .Some(_)
@@ -196,7 +214,6 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
 
         if now_ns >= next_sweep {
             ctx.db.tend(now_ms, 20000)
-            pulse.cmd_hash.drain_expired_events(mut ctx)
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             if !listener_watched {
                 std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
@@ -204,6 +221,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
             }
         }
 
+        serve_timeouts(mut ctx, mut conns, mut send_list, now_ms, lim)
         for i in 0..ready.len() {
             let ev = ready[i]
             if ev.token.raw == SIGNALS {
@@ -261,6 +279,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                     continue
                 }
                 let keep = handle_client_impl(mut poll, mut conns[idx], mut ctx, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list, lim)
+                if ctx.db.news { settle(mut ctx, mut conns, mut send_list, idx, now_ms, lim) }
                 if !keep {
                     ctx.remove_session(conns[idx].session.id)
                     close_registered(mut poll, fd)
@@ -270,8 +289,6 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 }
             }
         }
-        service_blocked(mut ctx, mut conns, mut send_list, now_ms, lim)
-        deliver_pushes(mut ctx, mut conns, mut send_list)
         if ctx.shutdown { stopped = true }
         if stopped {
             break
@@ -375,9 +392,6 @@ priv fn handle_client_impl(
                 c.write_wanted = false
                 c.paused = false
                 process(mut c, mut ctx, now, lim)
-                if c.eof && !c.paused {
-                    c.closing = true
-                }
                 if c.closing && unsent(c) == 0 {
                     return false
                 }
@@ -389,6 +403,7 @@ priv fn handle_client_impl(
         }
     }
     if readable {
+        if c.session.blocked && c.inbox.len() >= lim.input { return false }
         match recv_some(c.fd, mut c.inbox, lim.recv) {
             .Data => {
                 process(mut c, mut ctx, now, lim)
@@ -451,9 +466,17 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
     sync_interest(mut poll, mut c, lim)
 }
 
+/// Runs the commands in `inbox`, up to the end of the client's turn.
 priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
+    if !c.yielded { c.turn_from = c.parser.start }
+    c.yielded = false
+    run_inbox(mut c, mut ctx, now, lim)
+    if c.eof && !c.paused && !c.yielded { c.closing = true }
+}
+
+priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     if c.session.blocked { return }
-    let from = c.parser.start
+    let from = c.turn_from
     let ran: u64 = 0
     let plain = pulse.cmd.is_plain(ctx, c.session)
     let warmed: u64 = 1
@@ -470,7 +493,8 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
                     c.closing = true
                     break
                 }
-                if c.session.blocked {
+                if ctx.db.news {
+                    c.yielded = true
                     break
                 }
                 // The second test lets other clients in between the parts of a long pipeline.
@@ -495,9 +519,10 @@ priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
         }
     }
     ctx.commands_processed += ran
-    // Moving a long unread pipeline after every pause would cost more than running it.
-    if !c.paused || c.parser.start > c.inbox.len() / 2 {
+    // Moving a long unread pipeline after every stop would cost more than running it.
+    if !c.paused && !c.yielded || c.parser.start > c.inbox.len() / 2 {
         let gone = c.parser.compact()
+        c.turn_from = c.turn_from.saturating_sub(gone)
         if gone == c.inbox.len() {
             c.inbox.clear()
         } else if gone > 0 {
@@ -732,33 +757,24 @@ priv fn make_laddr(host: str, port: u16) -> str {
     b.to_str() ?? "127.0.0.1:6379"
 }
 
-/// Caps a timeout by the earliest blocked-client deadline.
+/// Caps a timeout by when the next blocked client needs attention.
 priv fn cap_blocked_timeout(base: Option<u64>, ctx: pulse.ctx.Ctx, now_ms: i64) -> Option<u64> {
-    let earliest_ms: i64 = 0
-    for i in 0..ctx.blocked.len() {
-        let d = ctx.blocked[i].deadline_ms
-        if d != 0i64 && (earliest_ms == 0i64 || d < earliest_ms) { earliest_ms = d }
-    }
-    if earliest_ms == 0i64 { return base }
-    let wait: u64 = if earliest_ms <= now_ms {
-        0u64
-    } else {
-        let ms = earliest_ms - now_ms
-        let ns = try { ms.checked_mul(1_000_000i64)? } catch { std.Overflow { .. } => return .Some(0u64) }
-        ns.to_u64()
-    }
+    let at = ctx.next_wake()
+    if at == 0 { return base }
+    let ms = if at <= now_ms { 0u64 } else { (at - now_ms).to_u64() }
+    // A day at most, so the nanoseconds always fit.
+    let wait = pulse.cmd.least(ms, 86_400_000) * 1_000_000
     match base {
         .None => .Some(wait),
         .Some(b) => .Some(if wait < b { wait } else { b }),
     }
 }
 
-/// Index of the live connection whose session has id `sid`.
-priv fn conn_of_sid(conns: Vec<Conn>, sid: u64) -> Option<u64> {
-    for i in 0..conns.len() {
-        if conns[i].fd >= 0 && conns[i].session.id == sid { return .Some(i) }
-    }
-    .None
+/// The slot of the connection that session `sid` has on `fd`, if it is still there and not closing.
+priv fn slot_of(conns: Vec<Conn>, fd: i32, sid: u64) -> Option<u64> {
+    if fd < 0 { return .None }
+    let i = fd.to_u64()
+    if i < conns.len() && conns[i].fd == fd && conns[i].session.id == sid && !conns[i].closing { .Some(i) } else { .None }
 }
 
 /// Rebuilds the request bytes of a blocked command from its captured arguments.
@@ -771,67 +787,67 @@ priv fn blocked_request(ses: pulse.ctx.Session) -> Vec<u8> {
     b.into_vec()
 }
 
-/// Writes the timeout reply for a blocked command.
-priv fn write_block_timeout(mut c: Conn) {
-    if c.session.block_timeout_kind == 1u8 {
-        pulse.resp.null_bulk_resp(mut c.outbox, c.session.resp)
-    } else {
-        pulse.resp.null_array_resp(mut c.outbox, c.session.resp)
-    }
-}
-
-/// Retries one ready blocked client. Returns true when it left the blocked state.
-priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, sid: u64, now_ms: i64, lim: Limits) -> bool {
-    let _ = sid
+/// Runs the command of a blocked client again. Returns whether its wait is over.
+priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool {
     let req = blocked_request(c.session)
-    let p2 = pulse.resp.Parser.new()
-    let step = p2.next(req.view_of())
+    let p = pulse.resp.Parser.new()
+    let step = p.next(req.view_of())
     c.session.blocked = false
-    if step is .Ready {
-        let act = pulse.cmd.exec_ctx(mut ctx, mut c.session, p2, req.view_of(), now_ms, mut c.outbox)
-        if act is .Close { c.closing = true }
-        p2.finish()
-    }
+    c.session.retrying = true
+    if step is .Ready { let _ = pulse.cmd.exec_ctx(mut ctx, mut c.session, p, req.view_of(), now_ms, mut c.outbox) }
+    c.session.retrying = false
     if c.session.blocked { return false }
     ctx.unblock(mut c.session)
-    process(mut c, mut ctx, now_ms, lim)
-    if c.eof && !c.paused { c.closing = true }
     true
 }
 
-/// Handles expired blocking deadlines and ready blocked clients between commands and AOF writes.
-priv fn service_blocked(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_list: Vec<i32>, now_ms: i64, lim: Limits) {
-    if ctx.blocked.len() == 0u64 && ctx.ready_blocked.len() == 0u64 { return }
-    // Deadlines first.
-    let expired = ctx.collect_timeouts(now_ms)
-    for i in 0..expired.len() {
-        let sid = expired[i]
-        if conn_of_sid(conns, sid) is .Some(ci) {
-            let idx = ci
-            if conns[idx].fd >= 0 && conns[idx].session.id == sid {
-                write_block_timeout(mut conns[idx])
-                ctx.unblock(mut conns[idx].session)
-                process(mut conns[idx], mut ctx, now_ms, lim)
-                if conns[idx].eof && !conns[idx].paused { conns[idx].closing = true }
-                if conns[idx].outbox.len() > conns[idx].out_at {
-                    queue_send(mut send_list, mut conns[idx])
-                }
-            }
-        }
+/// Ends the waits whose time is up.
+priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
+    while ctx.blocked.len() > 0 {
+        let .Some((fd, sid)) = ctx.pop_timeout(now_ms) else { break }
+        let .Some(i) = slot_of(conns, fd, sid) else { continue }
+        pulse.resp.null_array_resp(mut conns[i].outbox, conns[i].session.resp)
+        ctx.unblock(mut conns[i].session)
+        carry_on(mut ctx, mut conns[i], mut list, now_ms, lim)
+        if ctx.db.news { settle(mut ctx, mut conns, mut list, i, now_ms, lim) }
     }
-    while ctx.pop_ready() is .Some(sid) {
-        if conn_of_sid(conns, sid) is .Some(ci) {
-            let idx = ci
-            if conns[idx].fd >= 0 && conns[idx].session.blocked {
-                let _ = retry_blocked(mut ctx, mut conns[idx], sid, now_ms, lim)
-                if conns[idx].outbox.len() > conns[idx].out_at {
-                    queue_send(mut send_list, mut conns[idx])
-                }
-            }
-        }
-    }
+    if ctx.db.news { settle(mut ctx, mut conns, mut list, std.u64.MAX, now_ms, lim) }
 }
 
+/// Runs what a client has sent, unless something holds it up. Then it gets its turn another way.
+priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
+    if !c.paused && !c.sending && !c.closing { process(mut c, mut ctx, now_ms, lim) } else { c.yielded = false }
+    queue_send(mut list, mut c)
+}
+
+/// Sees to `Db.news`: sends out messages, serves the clients that waited for what just changed, and
+/// lets them and connection `first` carry on. As in Redis, all that comes before the next command
+/// of `first`, and the clients served carry on after it.
+priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) {
+    let served: std.VecDeque<u64> = std.VecDeque.new()
+    let at = first
+    loop {
+        while ctx.db.news {
+            ctx.db.news = false
+            ctx.drain_expired()
+            deliver_pushes(mut ctx, mut conns, mut list, lim)
+            while ctx.pop_ready() is .Some((fd, sid)) {
+                // Nobody would get what a client that hung up is served.
+                let .Some(i) = slot_of(conns, fd, sid) else { continue }
+                if conns[i].eof { continue }
+                if retry_blocked(mut ctx, mut conns[i], now_ms) {
+                    queue_send(mut list, mut conns[i])
+                    served.push_back(i)
+                }
+            }
+        }
+        if at >= conns.len() || !conns[at].yielded {
+            let .Some(next) = served.pop_front() else { return }
+            at = next
+        }
+        carry_on(mut ctx, mut conns[at], mut list, now_ms, lim)
+    }
+}
 
 /// Encodes one pub/sub push for the target connection's protocol.
 priv fn encode_push(mut c: Conn, d: pulse.ctx.PendingPush) {
@@ -850,17 +866,21 @@ priv fn encode_push(mut c: Conn, d: pulse.ctx.PendingPush) {
     }
 }
 
-/// Drains queued pub/sub deliveries into the target connections' output buffers.
-priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_list: Vec<i32>) {
-    if ctx.pushes.len() == 0u64 { return }
-    while ctx.pushes.len() > 0u64 {
-        let d = ctx.pushes.pop_front() ?? pulse.ctx.PendingPush { sid: 0, pattern: false }
-        if conn_of_sid(conns, d.sid) is .Some(ci) {
-            let idx = ci
-            if conns[idx].fd >= 0 {
-                encode_push(mut conns[idx], d)
-                queue_send(mut send_list, mut conns[idx])
-            }
-        }
+/// Moves published messages into the output buffers of their subscribers.
+priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, lim: Limits) {
+    while ctx.pushes.pop_front() is .Some(d) {
+        let .Some(i) = slot_of(conns, d.fd, d.sid) else { continue }
+        encode_push(mut conns[i], d)
+        if unsent(conns[i]) + conns[i].in_flight > lim.behind { drop_client(mut conns[i]) }
+        queue_send(mut list, mut conns[i])
     }
+}
+
+/// Gives up on a client whose connection broke or that doesn't read: nobody will see its replies.
+priv fn drop_client(mut c: Conn) {
+    c.dropped = true
+    c.closing = true
+    c.paused = false
+    c.outbox = std.bytes.Bytes.new()
+    c.out_at = 0
 }

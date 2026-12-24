@@ -25,6 +25,8 @@ pub enum Step {
 pub struct Parser {
     /// Most bytes one request may take on the wire.
     max: u64 = MAX_REQUEST
+    /// Most arguments one request may carry.
+    max_args: u64 = MAX_ARGS
     /// Offset of the current request's first byte.
     start: u64 = 0
     /// Offset of the next byte to parse.
@@ -265,7 +267,7 @@ priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
                         let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
                             return .Bad("Protocol error: invalid multibulk length")
                         }
-                        if !num.neg && num.mag > MAX_ARGS {
+                        if !num.neg && num.mag > p.max_args {
                             return .Bad("Protocol error: invalid multibulk length")
                         }
                         if num.neg || num.mag == 0u64 {
@@ -428,9 +430,19 @@ pub fn integer(mut out: std.bytes.Bytes, n: i64) {
 /// `$len\r\ndata\r\n`
 @inline(always)
 pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {
-    out.push_byte(36u8)
-    push_dec(mut out, data.len())
-    out.push_u16_le(0x0a0du16)
+    let n = data.len()
+    if n < 10 {
+        // `$n\r\n` in one go.
+        out.push_u32_le((n << 8 | 0x0a0d_3024).to_u32())
+    } else if n < 100 {
+        let q = n / 10
+        out.push_u32_le((q << 8 | (n - q * 10) << 16 | 0x0d30_3024).to_u32())
+        out.push_byte('\n')
+    } else {
+        out.push_byte('$')
+        out.push_u64(n)
+        out.push_u16_le(0x0a0d)
+    }
     out.push_bytes(data)
     out.push_u16_le(0x0a0du16)
 }

@@ -155,24 +155,6 @@ fn hash_make(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> pulse.db.Found fails 
     ctx.db.make(k, .Hash, now)?
 }
 
-/// Emits keyspace events for fields that `Db.tick` expired since the last command.
-@inline(always)
-pub fn drain_expired_events(mut ctx: pulse.ctx.Ctx) {
-    if !ctx.db.has_pending_expired() { return }
-    let events = ctx.db.take_pending_expired()
-    for i in 0..events.len() {
-        let e = events[i]
-        ctx.wake(e.db, e.key.view_of())
-        ctx.dirty += 1
-        if e.kind == .Hash {
-            ctx.event_in(e.db, pulse.ctx.EV_HASH, "hexpired", e.key.view_of())
-        }
-        if e.emptied {
-            ctx.event_in(e.db, pulse.ctx.EV_GENERIC, "del", e.key.view_of())
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Basic hash commands.
 
@@ -587,7 +569,7 @@ fn cmd_hexpire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, num_idx)) else {
         return pulse.cmd.fail_with(mut out, "ERR Parameter `numFields` should be greater than 0")
     }
-    if num_i <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR Parameter `numFields` should be greater than 0") }
+    if num_i <= 0i64 || num_i > 2147483647i64 { return pulse.cmd.fail_with(mut out, "ERR Parameter `numFields` should be greater than 0") }
     let first = num_idx + 1u64
     let count = num_i.to_u64()
     if argc - first < count { return pulse.cmd.fail_with(mut out, "ERR wrong number of arguments") }
@@ -690,13 +672,12 @@ fn cmd_htime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
                 if exp == 0i64 {
                     pulse.resp.integer(mut out, -1)
                 } else if mode == 0u8 {
-                    let rem = exp - now
-                    let sec = rem / 1000i64 + (if rem % 1000i64 * 2i64 >= 1000i64 { 1i64 } else { 0i64 })
-                    pulse.resp.integer(mut out, sec)
+                    // Rounded up, unlike TTL.
+                    pulse.resp.integer(mut out, (exp - now + 999) / 1000)
                 } else if mode == 1u8 {
                     pulse.resp.integer(mut out, exp - now)
                 } else if mode == 2u8 {
-                    pulse.resp.integer(mut out, exp / 1000i64)
+                    pulse.resp.integer(mut out, (exp + 999) / 1000)
                 } else {
                     pulse.resp.integer(mut out, exp)
                 }
@@ -828,7 +809,7 @@ fn cmd_hgetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, num_idx)) else {
         return pulse.cmd.fail_with(mut out, "ERR invalid number of fields")
     }
-    if num_i <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid number of fields") }
+    if num_i <= 0i64 || num_i > 2147483647i64 { return pulse.cmd.fail_with(mut out, "ERR invalid number of fields") }
     let count = num_i.to_u64()
     let first = num_idx + 1u64
     let avail = argc - first
@@ -956,7 +937,7 @@ fn cmd_hsetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let .Some(num_i) = pulse.cmd.parse_int(p.arg(buf, num_idx)) else {
         return pulse.cmd.fail_with(mut out, "ERR invalid number of fields")
     }
-    if num_i <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR invalid number of fields") }
+    if num_i <= 0i64 || num_i > 2147483647i64 { return pulse.cmd.fail_with(mut out, "ERR invalid number of fields") }
     let count = num_i.to_u64()
     let first = num_idx + 1u64
     let avail = argc - first
@@ -1051,6 +1032,7 @@ fn cmd_hsetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     ctx.changed(k)
     ctx.event(pulse.ctx.EV_HASH, "hset", k)
+    if exp_kind != 0 && exp_kind != 5 && !past { ctx.event(pulse.ctx.EV_HASH, "hexpire", k) }
     if idxs.len() > 0u64 { ctx.event(pulse.ctx.EV_HASH, "hdel", k) }
     if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     pulse.resp.integer(mut out, 1)

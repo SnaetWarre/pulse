@@ -631,6 +631,8 @@ pub fn Stream.is_empty(s: Stream) -> bool { s.count == 0 }
 pub fn Stream.block_count(s: Stream) -> u64 { s.blocks.len() - s.block_head }
 
 /// Last generated ID (the `last-generated-id` field, which survives trimming all entries).
+/// How many messages were not added because their idempotent ID was there already.
+pub fn Stream.duplicates(s: Stream) -> u64 { s.iids_duplicates }
 pub fn Stream.last_id(s: Stream) -> Id { s.last }
 
 /// Largest ID ever deleted from this stream.
@@ -934,7 +936,9 @@ priv fn append_block(mut s: Stream, id: Id, fields: [FieldArg]) {
         let b = s.blocks[s.blocks.len() - 1]
         let size = b.packed
         for f in fields { size += f.name.len() + f.value.len() }
-        need_new = size >= MAX_BLOCK_BYTES || b.taken >= MAX_BLOCK_ENTRIES
+        // XSETID can lower the last ID below that of an entry that was deleted. IDs within one
+        // block have to rise.
+        need_new = size >= MAX_BLOCK_BYTES || b.taken >= MAX_BLOCK_ENTRIES || id <= b.newest
     }
     if need_new { s.blocks.push(Block {}) }
     let bi = s.blocks.len() - 1
@@ -1382,6 +1386,21 @@ priv fn idmp_lookup(s: Stream, pid: [u8], iid: [u8]) -> Option<Id> {
     .Some(ids[ii])
 }
 
+/// Drops the mapping of one iid.
+priv fn idmp_forget(mut s: Stream, pid: [u8], iid: [u8]) {
+    let pi = s.producers.index_of_slice_opt(pid) ?? return
+    let vs = s.producers.values_view_mut()
+    for _ in 0..vs[pi].records.len() {
+        let rec = vs[pi].records.pop_front() ?? break
+        if rec.iid.view_of().eq(iid) {
+            let _ = vs[pi].index.remove(rec.iid)
+            s.iids_tracked -= 1
+        } else {
+            vs[pi].records.push_back(move rec)
+        }
+    }
+}
+
 /// Adds a pid/iid mapping and enforces IDMP-MAXSIZE by evicting the oldest mapping for that
 /// producer. Increments iids-tracked and iids-added.
 priv fn idmp_put(mut s: Stream, pid: [u8], iid: Vec<u8>, id: Id, now: i64) {
@@ -1493,9 +1512,10 @@ pub fn Stream.idmp_record(mut s: Stream, pid: [u8], iid: [u8], id: Id, now: i64)
     if find_loc(s, id) is .None { fail NoSuchEntry {} }
     prune_idmp_used(mut s, pid, now)
     if idmp_lookup(s, pid, iid) is .Some(old) {
-        let old_id = idmp_lookup(s, pid, iid) ?? Id.min()
-        if old_id == id { return }
-        fail IidConflict {}
+        if old == id { return }
+        // While the log is loaded nothing expires, so there the old mapping had expired.
+        if now != 0 { fail IidConflict {} }
+        idmp_forget(mut s, pid, iid)
     }
     idmp_put(mut s, pid, copy_bytes(iid), id, now)
 }
@@ -1555,9 +1575,12 @@ priv fn add_inner(mut s: Stream, mode: IdMode, fields: [FieldArg], opts: AddOpts
         }
         prune_idmp_used(mut s, opts.idmp.pid, now)
         if idmp_lookup(s, opts.idmp.pid, iid) is .Some(old) {
-            let old_id = idmp_lookup(s, opts.idmp.pid, iid) ?? Id.min()
-            s.iids_duplicates += 1
-            return old_id
+            // The log has only messages that were added, so there the old mapping had expired.
+            if mode is .Auto {
+                s.iids_duplicates += 1
+                return old
+            }
+            idmp_forget(mut s, opts.idmp.pid, iid)
         }
     }
     let id = Id.resolve_add(mode, s.last, now)?
@@ -1935,18 +1958,7 @@ pub fn Stream.xpending_summary(s: Stream, group: [u8]) -> PendingSummary fails {
             if c.alive && c.pending.len() > 0 { slots.push(i) }
         }
         // Reference reports consumers sorted by name, like the radix tree keys.
-        let k: u64 = 1
-        while k < slots.len() {
-            let v = slots[k]
-            let vn = g.consumers[v].name.view_of()
-            let j: u64 = k
-            while j > 0 && slice_less(vn, g.consumers[slots[j - 1]].name.view_of()) {
-                slots[j] = slots[j - 1]
-                j -= 1
-            }
-            slots[j] = v
-            k += 1
-        }
+        slots.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(g.consumers[a].name.view_of(), g.consumers[b].name.view_of()) })
         for si in 0..slots.len() {
             let c = g.consumers[slots[si]]
             consumers.push(ConsumerPendingSummary { name: copy_bytes(c.name), count: c.pending.len() })
@@ -2344,16 +2356,6 @@ priv fn summary_of(g: Group, lag: Option<i64>) -> GroupSummaryInfo {
 }
 
 /// Bytewise slice order, used to report groups and consumers in radix-tree key order.
-priv fn slice_less(a: [u8], b: [u8]) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() }
-    let i: u64 = 0
-    while i < n {
-        if a[i] != b[i] { return a[i] < b[i] }
-        i += 1
-    }
-    a.len() < b.len()
-}
-
 /// XINFO GROUPS data for every live group, sorted by group name like the reference.
 pub fn Stream.groups_info(s: Stream) -> Vec<GroupSummaryInfo> {
     let slots: Vec<u64> = []
@@ -2365,18 +2367,7 @@ pub fn Stream.groups_info(s: Stream) -> Vec<GroupSummaryInfo> {
         }
         i += 1
     }
-    let k: u64 = 1
-    while k < slots.len() {
-        let v = slots[k]
-        let vn = s.groups[v].name.view_of()
-        let j: u64 = k
-        while j > 0 && slice_less(vn, s.groups[slots[j - 1]].name.view_of()) {
-            slots[j] = slots[j - 1]
-            j -= 1
-        }
-        slots[j] = v
-        k += 1
-    }
+    slots.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(s.groups[a].name.view_of(), s.groups[b].name.view_of()) })
     let out: Vec<GroupSummaryInfo> = []
     for si in 0..slots.len() {
         let g = s.groups[slots[si]]
@@ -2403,18 +2394,7 @@ pub fn Stream.consumers_info(s: Stream, group: [u8]) -> Vec<ConsumerInfo> fails 
         if g.consumers[i].alive { slots.push(i) }
         i += 1
     }
-    let k: u64 = 1
-    while k < slots.len() {
-        let v = slots[k]
-        let vn = g.consumers[v].name.view_of()
-        let j: u64 = k
-        while j > 0 && slice_less(vn, g.consumers[slots[j - 1]].name.view_of()) {
-            slots[j] = slots[j - 1]
-            j -= 1
-        }
-        slots[j] = v
-        k += 1
-    }
+    slots.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(g.consumers[a].name.view_of(), g.consumers[b].name.view_of()) })
     let out: Vec<ConsumerInfo> = []
     for si in 0..slots.len() {
         let c = g.consumers[slots[si]]
@@ -2459,18 +2439,7 @@ pub fn Stream.consumers_full(s: Stream, group: [u8], count: u64) -> Vec<Consumer
         if g.consumers[i].alive { slots.push(i) }
         i += 1
     }
-    let k: u64 = 1
-    while k < slots.len() {
-        let v = slots[k]
-        let vn = g.consumers[v].name.view_of()
-        let j: u64 = k
-        while j > 0 && slice_less(vn, g.consumers[slots[j - 1]].name.view_of()) {
-            slots[j] = slots[j - 1]
-            j -= 1
-        }
-        slots[j] = v
-        k += 1
-    }
+    slots.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(g.consumers[a].name.view_of(), g.consumers[b].name.view_of()) })
     let out: Vec<ConsumerFullInfo> = []
     for si in 0..slots.len() {
         let c = g.consumers[slots[si]]
@@ -2567,11 +2536,17 @@ priv fn build_due(mut g: Group) {
 
 /// Whether a pending entry of the group has waited for at least `min_idle` ms.
 pub fn Stream.group_has_due(mut s: Stream, group: [u8], min_idle: i64, now: i64) -> bool {
-    let .Some(slot) = group_slot(s, group) else { return false }
-    build_due(mut s.groups[slot])
-    let .Some(first) = s.groups[slot].due.first_key_value_cloned() else { return false }
+    let .Some(first) = s.group_first_due(group) else { return false }
     let limit = now.saturating_sub(min_idle)
-    limit >= 0 && first.0.time <= limit
+    limit >= 0 && first <= limit
+}
+
+/// When the longest waiting pending entry of `group` was delivered.
+pub fn Stream.group_first_due(mut s: Stream, group: [u8]) -> Option<i64> {
+    let .Some(slot) = group_slot(s, group) else { return .None }
+    build_due(mut s.groups[slot])
+    let .Some(first) = s.groups[slot].due.first_key_value_cloned() else { return .None }
+    .Some(first.0.time)
 }
 
 /// XREADGROUP with `>` and CLAIM: takes over the pending entries that were delivered at least

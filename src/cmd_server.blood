@@ -353,16 +353,10 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
             let nk_idx = b + ks.keynumidx.to_i64().to_u64()
             if nk_idx < vargc {
                 let .Some(nkv) = pulse.cmd.parse_int(p.arg(buf, start + nk_idx)) else { return false }
-                if nkv < 0i64 { return false }
-                let nk = nkv.to_u64()
                 let first = b + ks.firstkey.to_i64().to_u64()
                 let step: u64 = if ks.keystep > 0i32 { ks.keystep.to_i64().to_u64() } else { 1u64 }
-                let i: u64 = 0
-                while i < nk {
-                    let ki = first + i * step
-                    if ki < vargc { push_key(mut keys, start + ki, ks.flags) }
-                    i += 1
-                }
+                if nkv <= 0i64 || first > vargc || nkv.to_u64() > (vargc - first + step - 1) / step { return false }
+                for i in 0..nkv.to_u64() { push_key(mut keys, start + first + i * step, ks.flags) }
             }
         }
     }
@@ -399,8 +393,16 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
         return
     }
     let keys2: Vec<KeyRef> = []
-    if !extract_keys(p, buf, start, ci, mut keys2, start) {
-        pulse.resp.error(mut out, "ERR Invalid number of arguments specified for command")
+    let good = extract_keys(p, buf, start, ci, mut keys2, start)
+    if c.name.starts_with("eval") || c.name.starts_with("fcall") {
+        // A script may have no keys, and one with a wrong number of them counts as such.
+        if !good { keys2.clear() }
+        if keys2.len() == 0 {
+            pulse.resp.array(mut out, 0)
+            return
+        }
+    } else if !good || keys2.len() == 0 && c.name.starts_with("xread") {
+        pulse.resp.error(mut out, "ERR Invalid arguments specified for command")
         return
     }
     // SORT/SORT_RO STORE is a movable key not described by the table's index specs.
@@ -654,11 +656,125 @@ fn parse_memory_bytes(s: [u8]) -> Option<u64> {
     .Some(out)
 }
 
-fn is_memory_param(name: [u8]) -> bool {
-    pulse.ctx.eq_ci(name, "maxmemory")
-        || pulse.ctx.eq_ci(name, "proto-max-bulk-len")
-        || pulse.ctx.eq_ci(name, "client-query-buffer-limit")
-        || pulse.ctx.eq_ci(name, "repl-backlog-size")
+/// Settings that take a size, such as `64mb`.
+priv const SIZES: [str; 16] = [
+    "maxmemory", "maxmemory-clients", "proto-max-bulk-len", "client-query-buffer-limit",
+    "repl-backlog-size", "hash-max-listpack-value", "hash-max-ziplist-value", "zset-max-listpack-value",
+    "zset-max-ziplist-value", "stream-node-max-bytes", "hll-sparse-max-bytes", "cluster-link-sendbuf-limit",
+    "cluster-slot-migration-handoff-max-lag-bytes", "active-defrag-ignore-bytes", "auto-aof-rewrite-min-size", "replica-full-sync-buffer-limit",
+]
+
+/// Settings that only the command line can give.
+priv const IMMUTABLE: [str; 39] = [
+    "bgsave-cpulist", "bgsave_cpulist", "server-cpulist", "server_cpulist",
+    "bio-cpulist", "bio_cpulist", "aof-rewrite-cpulist", "aof_rewrite_cpulist",
+    "slaveof", "replicaof", "aclfile", "unixsocket",
+    "unixsocketperm", "cluster-config-file", "cluster-enabled", "cluster-port",
+    "io-threads", "io-threads-client-types", "always-show-logo", "disable-thp",
+    "databases", "set-proc-title", "supervised", "daemonize",
+    "rdbchecksum", "pidfile", "logfile", "enable-debug-command",
+    "enable-module-command", "enable-protected-configs", "syslog-enabled", "syslog-facility",
+    "syslog-ident", "appendfilename", "appenddirname", "backupdirname",
+    "preload-file", "socket-mark-id", "tcp-backlog",
+]
+
+priv struct ConfigRange {
+    name: str
+    low: i64
+    high: i64
+}
+
+/// The numbers a setting accepts, for the settings that don't accept 0 to 2^63-1.
+priv const RANGES: [ConfigRange; 57] = [
+    ConfigRange { name: "lfu-log-factor", low: 0, high: 2147483647 },
+    ConfigRange { name: "lfu-decay-time", low: 0, high: 2147483647 },
+    ConfigRange { name: "slave-priority", low: 0, high: 2147483647 },
+    ConfigRange { name: "replica-priority", low: 0, high: 2147483647 },
+    ConfigRange { name: "min-slaves-to-write", low: 0, high: 2147483647 },
+    ConfigRange { name: "min-replicas-to-write", low: 0, high: 2147483647 },
+    ConfigRange { name: "min-slaves-max-lag", low: 0, high: 2147483647 },
+    ConfigRange { name: "min-replicas-max-lag", low: 0, high: 2147483647 },
+    ConfigRange { name: "hz", low: 0, high: 2147483647 },
+    ConfigRange { name: "cluster-migration-barrier", low: 0, high: 2147483647 },
+    ConfigRange { name: "shutdown-timeout", low: 0, high: 2147483647 },
+    ConfigRange { name: "repl-diskless-sync-max-replicas", low: 0, high: 2147483647 },
+    ConfigRange { name: "repl-diskless-sync-delay", low: 0, high: 2147483647 },
+    ConfigRange { name: "cluster-slave-validity-factor", low: 0, high: 2147483647 },
+    ConfigRange { name: "cluster-replica-validity-factor", low: 0, high: 2147483647 },
+    ConfigRange { name: "auto-aof-rewrite-percentage", low: 0, high: 2147483647 },
+    ConfigRange { name: "tls-session-cache-size", low: 0, high: 2147483647 },
+    ConfigRange { name: "tls-session-cache-timeout", low: 0, high: 2147483647 },
+    ConfigRange { name: "timeout", low: 0, high: 2147483647 },
+    ConfigRange { name: "list-compress-depth", low: 0, high: 2147483647 },
+    ConfigRange { name: "tcp-keepalive", low: 0, high: 2147483647 },
+    ConfigRange { name: "list-max-listpack-size", low: -2147483648, high: 2147483647 },
+    ConfigRange { name: "list-max-ziplist-size", low: -2147483648, high: 2147483647 },
+    ConfigRange { name: "lookahead", low: 1, high: 2147483647 },
+    ConfigRange { name: "repl-timeout", low: 1, high: 2147483647 },
+    ConfigRange { name: "repl-ping-slave-period", low: 1, high: 2147483647 },
+    ConfigRange { name: "repl-ping-replica-period", low: 1, high: 2147483647 },
+    ConfigRange { name: "slowlog-entry-max-argc", low: 2, high: 2147483647 },
+    ConfigRange { name: "client-query-buffer-limit", low: 1048576, high: 9223372036854775807 },
+    ConfigRange { name: "proto-max-bulk-len", low: 1048576, high: 9223372036854775807 },
+    ConfigRange { name: "repl-backlog-size", low: 1, high: 9223372036854775807 },
+    ConfigRange { name: "slowlog-entry-max-string-len", low: 1, high: 9223372036854775807 },
+    ConfigRange { name: "active-defrag-max-scan-fields", low: 1, high: 9223372036854775807 },
+    ConfigRange { name: "active-defrag-ignore-bytes", low: 1, high: 9223372036854775807 },
+    ConfigRange { name: "slowlog-log-slower-than", low: -1, high: 9223372036854775807 },
+    ConfigRange { name: "active-defrag-threshold-lower", low: 0, high: 1000 },
+    ConfigRange { name: "active-defrag-threshold-upper", low: 0, high: 1000 },
+    ConfigRange { name: "active-defrag-cycle-min", low: 1, high: 99 },
+    ConfigRange { name: "active-defrag-cycle-max", low: 1, high: 99 },
+    ConfigRange { name: "cluster-compatibility-sample-ratio", low: 0, high: 100 },
+    ConfigRange { name: "maxmemory-eviction-tenacity", low: 0, high: 100 },
+    ConfigRange { name: "array-sparse-kmin", low: 0, high: 256 },
+    ConfigRange { name: "array-sparse-kmax", low: 0, high: 256 },
+    ConfigRange { name: "array-slice-size", low: 256, high: 65536 },
+    ConfigRange { name: "max-new-connections-per-cycle", low: 1, high: 1000 },
+    ConfigRange { name: "max-new-tls-connections-per-cycle", low: 1, high: 1000 },
+    ConfigRange { name: "stream-idmp-duration", low: 1, high: 86400 },
+    ConfigRange { name: "stream-idmp-maxsize", low: 1, high: 10000 },
+    ConfigRange { name: "maxmemory-samples", low: 1, high: 64 },
+    ConfigRange { name: "active-expire-effort", low: 1, high: 10 },
+    ConfigRange { name: "tls-port", low: 0, high: 65535 },
+    ConfigRange { name: "cluster-announce-port", low: 0, high: 65535 },
+    ConfigRange { name: "cluster-announce-tls-port", low: 0, high: 65535 },
+    ConfigRange { name: "cluster-announce-bus-port", low: 0, high: 65535 },
+    ConfigRange { name: "replica-announce-port", low: 0, high: 65535 },
+    ConfigRange { name: "slave-announce-port", low: 0, high: 65535 },
+    ConfigRange { name: "maxclients", low: 1, high: 4294967295 },
+]
+
+priv fn listed(names: [str], name: [u8]) -> bool {
+    for n in names { if pulse.ctx.eq_ci(name, n) { return true } }
+    false
+}
+
+fn is_memory_param(name: [u8]) -> bool { listed(SIZES, name) }
+
+/// Why `val` can't be the value of the numeric setting `name`, if it can't.
+priv fn number_error(name: [u8], val: [u8]) -> Option<str> {
+    let low: i64 = 0
+    let high = std.i64.MAX
+    for r in RANGES { if pulse.ctx.eq_ci(name, r.name) { low = r.low; high = r.high } }
+    let ok = if is_memory_param(name) {
+        let n = parse_memory_bytes(val) ?? return .Some("argument must be a memory value")
+        n >= low.to_u64() && n <= high.to_u64()
+    } else {
+        let n = pulse.cmd.parse_int(val) ?? return .Some("argument couldn't be parsed into an integer")
+        n >= low && n <= high
+    }
+    if ok { .None } else { .Some("argument must be between $low and $high inclusive") }
+}
+
+priv fn config_failed(mut out: std.bytes.Bytes, name: [u8], why: str) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ERR CONFIG SET failed (possibly related to argument '")
+    pulse.cmd.push_cstr(mut b, name)
+    b.push_str("') - ")
+    b.push_str(why)
+    pulse.resp.error(mut out, b.view_of())
+    .Continue
 }
 
 fn config_value_for(ctx: pulse.ctx.Ctx, name: str) -> str {
@@ -755,15 +871,12 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                     return pulse.cmd.fail_with(mut out, "ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction")
                 }
             }
-            if pulse.cmd.name_is(pname, "databases") || pulse.cmd.name_is(pname, "daemonize")
-                || pulse.cmd.name_is(pname, "supervised") || pulse.cmd.name_is(pname, "unixsocket")
-                || pulse.cmd.name_is(pname, "pidfile") || pulse.cmd.name_is(pname, "syslog-enabled") {
-                let b = std.bytes.Bytes.new()
-                b.push_str("ERR CONFIG SET failed (possibly related to argument '")
-                pulse.cmd.push_cstr(mut b, pname)
-                b.push_str("') - can't set immutable config")
-                pulse.resp.error(mut out, b.view_of())
-                return .Continue
+            if listed(IMMUTABLE, pname) { return config_failed(mut out, pname, "can't set immutable config") }
+            if pulse.cmd.name_is(pname, "dir") || pulse.cmd.name_is(pname, "dbfilename") {
+                return config_failed(mut out, pname, "can't set protected config")
+            }
+            if pval.len() > 0 && pulse.ctx.bytes_to_str(pval).len == 0 {
+                return config_failed(mut out, pname, "Pulse accepts only UTF-8 text here")
             }
             if pulse.cmd.name_is(pname, "notify-keyspace-events") {
                 let okchars = b"Ag$lshzxeKEtmdnocaSTIV"
@@ -781,21 +894,8 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                     }
                 }
             }
-            if is_memory_param(pname) && parse_memory_bytes(pval) is .None {
-                let b = std.bytes.Bytes.new()
-                b.push_str("ERR CONFIG SET failed (possibly related to argument '")
-                pulse.cmd.push_cstr(mut b, pname)
-                b.push_str("') - argument couldn't be parsed into an integer")
-                pulse.resp.error(mut out, b.view_of())
-                return .Continue
-            }
-            if !is_memory_param(pname) && default_is_int(pname) && pulse.cmd.parse_int(pval) is .None {
-                let b = std.bytes.Bytes.new()
-                b.push_str("ERR CONFIG SET failed (possibly related to argument '")
-                pulse.cmd.push_cstr(mut b, pname)
-                b.push_str("') - argument couldn't be parsed into an integer")
-                pulse.resp.error(mut out, b.view_of())
-                return .Continue
+            if is_memory_param(pname) || default_is_int(pname) {
+                if number_error(pname, pval) is .Some(why) { return config_failed(mut out, pname, why) }
             }
             i += 2u64
         }
@@ -822,7 +922,7 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     if pulse.cmd.name_is(sub, "RESETSTAT") {
         ctx.commands_processed = 0
         ctx.connections_received = 0
-        ctx.expired_keys = 0
+        ctx.db.expired_keys = 0
         ctx.keyspace_hits = 0
         ctx.keyspace_misses = 0
         ctx.total_errors = 0
@@ -938,7 +1038,7 @@ fn info_stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("instantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\n")
     b.push_str("instantaneous_input_kbps:0.00\r\ninstantaneous_output_kbps:0.00\r\nrejected_connections:0\r\n")
     b.push_str("sync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\n")
-    b.push_str("expired_keys:"); b.push_u64(ctx.expired_keys); b.push_str("\r\n")
+    b.push_str("expired_keys:"); b.push_u64(ctx.db.expired_keys); b.push_str("\r\n")
     b.push_str("expired_stale_perc:0.00\r\nevicted_keys:0\r\nevicted_clients:0\r\n")
     b.push_str("keyspace_hits:"); b.push_u64(ctx.keyspace_hits); b.push_str("\r\n")
     b.push_str("keyspace_misses:"); b.push_u64(ctx.keyspace_misses); b.push_str("\r\n")

@@ -8,6 +8,7 @@ Run against a Pulse binary:
 """
 
 import argparse
+import concurrent.futures
 import os
 import random
 import re
@@ -1454,6 +1455,143 @@ def protocol_state_in_pipeline(ctx):
     ours, theirs = replies
     at = next((i for i, (a, b) in enumerate(zip(ours, theirs)) if a != b), min(len(ours), len(theirs)))
     ctx.check("same", ours == theirs, f"at byte {at}: pulse {ours[at - 60:at + 60]!r} redis {theirs[at - 60:at + 60]!r}")
+
+
+def run_client_script(srv, lines, wait):
+    """Runs one script of clients.txt. Returns what each client was sent after each step."""
+    clients = {}
+    out = []
+
+    def words(text):
+        return ["" if w == '""' else w for w in text.split()]
+
+    def received():
+        got = {}
+        for name, sock in sorted(clients.items()):
+            data = b""
+            sock.setblocking(False)
+            try:
+                while chunk := sock.recv(1 << 20):
+                    data += chunk
+                else:
+                    data += b"<closed>"
+            except BlockingIOError:
+                pass
+            if data:
+                # Client numbers differ, and so do idle times by some milliseconds.
+                data = re.sub(rb"(\r\nid\r\n):\d+", rb"\1:N", data)
+                got[name] = re.sub(rb":[3-9]\d\d\r\n:1\r\n$", rb":IDLE\r\n:1\r\n", data)
+        return got
+
+    with Conn(srv.host, srv.port) as c:
+        for args in (("CONFIG", "SET", "requirepass", ""), ("FLUSHALL",), ("CONFIG", "SET", "notify-keyspace-events", "")):
+            c.command(*args)
+    for line in lines:
+        if line.startswith("="):
+            wait = int(line[1:]) / 1000
+            continue
+        first, _, rest = line.partition(" ")
+        if first == "sleep":
+            time.sleep(int(rest) / 1000)
+        elif first == "close":
+            clients.pop(rest).close()
+            time.sleep(wait)
+        else:
+            name = first.rstrip("<")
+            if name not in clients:
+                clients[name] = socket.create_connection((srv.host, srv.port), timeout=5)
+            parts = rest.split(";") if first.endswith("<") else [rest]
+            clients[name].setblocking(True)
+            clients[name].sendall(b"".join(resp(*words(part)) for part in parts))
+            time.sleep(wait)
+        out.append((line, received()))
+    for sock in clients.values():
+        sock.close()
+    return out
+
+
+@test("several_clients", checks=("same",), timeout=180)
+def several_clients(ctx):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "clients.txt")) as f:
+        blocks = [[l for l in b.splitlines() if l and not l.startswith("#")] for b in f.read().split("\n\n")]
+    servers = (ctx.start_target(), ctx.start_redis())
+
+    def both(lines, wait):
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            return list(pool.map(lambda srv: run_client_script(srv, lines, wait), servers))
+
+    for lines in filter(None, blocks):
+        ours, theirs = both(lines, 0.03)
+        # A busy machine can delay a reply past its step, so a difference has to show again.
+        if ours != theirs:
+            ours, theirs = both(lines, 0.15)
+        for a, b in zip(ours, theirs):
+            ctx.check("same", a == b, f"script {lines[0]!r}: pulse {a!r} redis {b!r}")
+
+
+@test("subscriber_behind", checks=("in_order", "dropped", "alive"), pulse_only=True, timeout=60)
+def subscriber_behind(ctx):
+    srv = ctx.start_pulse()
+    size = 100_000
+    with ctx.conn(srv) as pub, ctx.conn(srv, timeout=20) as sub:
+        sub.command("SUBSCRIBE", "c")
+        # More than the socket buffers hold, sent while the subscriber reads nothing.
+        for i in range(200):
+            pub.command("PUBLISH", "c", b"%06d" % i + b"x" * size)
+        for i in range(200):
+            want = b"*3\r\n$7\r\nmessage\r\n$1\r\nc\r\n$%d\r\n%06d" % (size + 6, i) + b"x" * size + b"\r\n"
+            got = sub.read_exact(len(want))
+            ctx.check("in_order", got == want, f"message {i}: {got[:60]!r}")
+        # One that never catches up is dropped at 32 MB.
+        gone = False
+        for i in range(600):
+            raw, _ = pub.command("PUBLISH", "c", b"x" * size)
+            if raw == b":0\r\n":
+                gone = True
+                break
+        ctx.check("dropped", gone, "still subscribed with 60 MB waiting")
+        ctx.check("alive", ping_ok(srv.host, srv.port))
+
+
+@test("blocked_client_input", checks=("closed", "alive"), pulse_only=True, timeout=60)
+def blocked_client_input(ctx):
+    srv = ctx.start_pulse()
+    with socket.create_connection((srv.host, srv.port), timeout=5) as s:
+        s.sendall(resp("BLPOP", "nothing", "0"))
+        sent = 0
+        chunk = resp("SET", "k", b"x" * 1_000_000)
+        try:
+            while sent < 400_000_000:
+                s.sendall(chunk)
+                sent += len(chunk)
+            closed = False
+        except OSError:
+            closed = not isinstance(sys.exc_info()[1], socket.timeout)
+        ctx.check("closed", closed, f"sent {sent} bytes")
+    ctx.check("alive", ping_ok(srv.host, srv.port))
+
+
+@test("aof_databases_and_fields", checks=("database", "fields"), pulse_only=True, timeout=60)
+def aof_databases_and_fields(ctx):
+    path = os.path.join(ctx.tmpdir, "dbs.aof")
+    flags = ["--databases", "40"]
+    srv = ctx.start_pulse(aof=path, extra_args=flags)
+    names = [f"f{i}" for i in range(5000)]
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SELECT", "39"), b"+OK\r\n")
+        expect_raw(c, ("SET", "k", "v"), b"+OK\r\n")
+        expect_raw(c, ("HSET", "h", "stays", "1", *(x for n in names for x in (n, "v"))), b":5001\r\n")
+        c.command("HPEXPIRE", "h", "50", "FIELDS", "5000", *names)
+        time.sleep(0.3)
+        expect_raw(c, ("HLEN", "h"), b":1\r\n")
+    srv.signal_and_wait(signal.SIGINT, 3.0)
+    srv = ctx.start_pulse(aof=path, extra_args=flags)
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("SELECT", "39"), b"+OK\r\n")
+        raw, _ = c.command("GET", "k")
+        ctx.check("database", raw == b"$1\r\nv\r\n", repr(raw))
+        raw, _ = c.command("HGETALL", "h")
+        ctx.check("fields", raw == b"*2\r\n$5\r\nstays\r\n$1\r\n1\r\n", repr(raw[:200]))
 
 
 @test("time_is_wall_clock", checks=("close",))

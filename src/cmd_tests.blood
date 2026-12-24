@@ -903,3 +903,33 @@ test "clients in different databases share one log that replays" {
     let _ = send(mut c2, mut c, rq(["SELECT", "12"]), 1006)
     assert std.bytes.eq(send(mut c2, mut c, rq(["GET", "k"]), 1006).view_of(), b"$6\r\ntwelve\r\n")
 }
+
+priv fn failed(name: str, why: str) -> Vec<u8> {
+    std.bytes.of_str("-ERR CONFIG SET failed (possibly related to argument '$name') - $why\r\n")
+}
+
+test "config set checks numbers, sizes and text" {
+    let db = new_db()
+    let i32s = "argument must be between 0 and 2147483647 inclusive"
+    expect(mut db, rq(["CONFIG", "SET", "lfu-log-factor", "2147483648"]), 10, failed("lfu-log-factor", i32s))
+    expect(mut db, rq(["CONFIG", "SET", "lfu-log-factor", "-1"]), 10, failed("lfu-log-factor", i32s))
+    expect(mut db, rq(["CONFIG", "SET", "lfu-log-factor", "x"]), 10, failed("lfu-log-factor", "argument couldn't be parsed into an integer"))
+    expect(mut db, rq(["CONFIG", "SET", "lfu-log-factor", "2147483647"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["CONFIG", "SET", "proto-max-bulk-len", "1kb"]), 10, failed("proto-max-bulk-len", "argument must be between 1048576 and 9223372036854775807 inclusive"))
+    expect(mut db, rq(["CONFIG", "SET", "proto-max-bulk-len", "x"]), 10, failed("proto-max-bulk-len", "argument must be a memory value"))
+    expect(mut db, rq(["CONFIG", "SET", "proto-max-bulk-len", "2mb"]), 10, b"+OK\r\n")
+    expect(mut db, rq(["CONFIG", "SET", "databases", "3"]), 10, failed("databases", "can't set immutable config"))
+    // A password that Pulse can't keep must not leave the server open.
+    let odd = b"*4\r\n$6\r\nCONFIG\r\n$3\r\nSET\r\n$11\r\nrequirepass\r\n$2\r\n\xff\xfe\r\n"
+    expect(mut db, odd, 10, failed("requirepass", "Pulse accepts only UTF-8 text here"))
+}
+
+test "command getkeys with wrong key counts" {
+    let db = new_db()
+    for n in ["9223372036854775807", "2", "0", "-1", "x"] {
+        expect(mut db, rq(["COMMAND", "GETKEYS", "ZUNION", n.clone(), "a"]), 10, b"-ERR Invalid arguments specified for command\r\n")
+        expect(mut db, rq(["COMMAND", "GETKEYS", "EVAL", "s", n.clone(), "a"]), 10, b"*0\r\n")
+    }
+    expect(mut db, rq(["COMMAND", "GETKEYS", "EVAL", "s", "1", "a"]), 10, b"*1\r\n$1\r\na\r\n")
+    expect(mut db, rq(["COMMAND", "GETKEYS", "ZUNION", "2", "a", "b"]), 10, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+}

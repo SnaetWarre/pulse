@@ -160,7 +160,7 @@ fn setbit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
         pulse.db.TooLong { .. } => return pulse.cmd.fail_with(mut out, MSG_BIT_OFFSET),
         pulse.db.WrongType { .. } => fail pulse.db.WrongType {},
     }
-    if res.created || res.old != bv.to_u8() {
+    if res.grown || res.old != bv.to_u8() {
         ctx.changed(k)
         ctx.event(pulse.ctx.EV_STRING, "setbit", k)
     }

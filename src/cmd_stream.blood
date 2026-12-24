@@ -255,11 +255,17 @@ priv fn log_setid(mut ctx: pulse.ctx.Ctx, k: [u8], g: [u8], last: pulse.stream.I
 }
 
 priv fn log_xack(mut ctx: pulse.ctx.Ctx, k: [u8], g: [u8], ids: [pulse.stream.Id]) {
-    pulse.resp.array(mut ctx.override, 3u64 + ids.len())
-    pulse.resp.bulk(mut ctx.override, "XACK")
-    pulse.resp.bulk(mut ctx.override, k)
-    pulse.resp.bulk(mut ctx.override, g)
-    for i in 0..ids.len() { bulk_id(mut ctx.override, ids[i]) }
+    // Several requests when there are many, since replay limits the size of one.
+    let i: u64 = 0
+    while i < ids.len() {
+        let end = pulse.cmd.least(ids.len(), i + 1000)
+        pulse.resp.array(mut ctx.override, 3u64 + end - i)
+        pulse.resp.bulk(mut ctx.override, "XACK")
+        pulse.resp.bulk(mut ctx.override, k)
+        pulse.resp.bulk(mut ctx.override, g)
+        for j in i..end { bulk_id(mut ctx.override, ids[j]) }
+        i = end
+    }
 }
 
 priv fn log_trim(mut ctx: pulse.ctx.Ctx, k: [u8], len: u64, refs: pulse.stream.RefPolicy) {
@@ -493,7 +499,7 @@ fn cmd_xadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         if nomk { return reply_null_bulk(mut out, ses) }
         ctx.db.make(k, .Stream, now)?
     }
-    let added_before = ctx.db.streams.at[f.id].entries_added()
+    let repeats = ctx.db.streams.at[f.id].duplicates()
     let len_before = ctx.db.streams.at[f.id].len()
     let id = try {
         if ctx.replay { ctx.db.streams.at[f.id].add_replay(mode, fields.view_of(), opts, now)? } else { ctx.db.streams.at[f.id].add(mode, fields.view_of(), opts, now)? }
@@ -506,9 +512,10 @@ fn cmd_xadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         pulse.stream.IdmpNeedsAutoId { .. } => return map_add_error(mut out, 5u8),
     }
     bulk_id(mut out, id)
-    if ctx.db.streams.at[f.id].entries_added() == added_before {
-        // A repeated idempotent message only changes the counters.
+    if ctx.db.streams.at[f.id].duplicates() != repeats {
+        // A repeated idempotent message only changes a counter, which the log doesn't keep.
         ctx.changed(k)
+        ctx.prop_default = false
         return .Continue
     }
     let len_after = ctx.db.streams.at[f.id].len()
@@ -1135,6 +1142,8 @@ fn cmd_xclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         return pulse.cmd.fail_with(mut out, "ERR Invalid min-idle-time argument for XCLAIM")
     }
     let opts = pulse.stream.ClaimOpts.new(min_idle)
+    // The log has only claims that were made, and there is no time while it is loaded.
+    if ctx.replay { opts.min_idle = std.i64.MIN }
     let ids: Vec<pulse.stream.Id> = []
     let i: u64 = 5
     let in_opts = false
@@ -1528,11 +1537,12 @@ priv fn end_read(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
         pulse.resp.null_array_resp(mut out, ses.resp)
         return .Continue
     }
-    if wait > std.i64.MAX - now { return pulse.cmd.fail_with(mut out, "ERR timeout is not an integer or out of range") }
+    if wait > std.i64.MAX - now { return pulse.cmd.fail_with(mut out, "ERR timeout is out of range") }
     let keys: Vec<Vec<u8>> = Vec.with_capacity(a.n)
     for j in 0..a.n { keys.push(p.arg(buf, a.keys + j).to_vec()) }
-    ses.block_timeout_kind = 0
-    ctx.block(mut ses, move keys, if wait == 0i64 { 0i64 } else { now + wait })
+    // A group read also ends, with an error, when its stream or group goes.
+    let kind: Option<pulse.db.Kind> = if a.group == 0u64 { .Some(.Stream) } else { .None }
+    ctx.block(mut ses, move keys, kind, if wait == 0i64 { 0i64 } else { now + wait })
     .Continue
 }
 
@@ -1667,7 +1677,19 @@ fn cmd_xreadgroup(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         if new_consumer && lines.len() == 0u64 { log_createconsumer(mut ctx, k, group, consumer) }
         if new_last != last || new_read != read { log_setid(mut ctx, k, group, new_last, new_read) }
     }
-    end_read(mut ctx, mut ses, p, buf, a, r, now, mut out)
+    let act = end_read(mut ctx, mut ses, p, buf, a, r, now, mut out)
+    if ses.blocked && claim is .Some(min_idle) {
+        // A pending entry can become old enough without any command.
+        let first = std.i64.MAX
+        for j in 0..a.n {
+            let .Some(f) = ctx.db.look(p.arg(buf, a.keys + j), .Stream, now)? else { continue }
+            if ctx.db.streams.at[f.id].group_first_due(group) is .Some(at) {
+                if at.saturating_add(min_idle) < first { first = at.saturating_add(min_idle) }
+            }
+        }
+        if first != std.i64.MAX { ctx.retry_at(ses, if first < now + 100 { now + 100 } else { first }) }
+    }
+    act
 }
 
 fn cmd_xgroup_create(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {

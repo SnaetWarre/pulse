@@ -534,7 +534,7 @@ fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
         .Some(ms) => if ms == 0 {
             -1
         } else if at {
-            ms / unit
+            ms / unit + (if ms % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
         } else {
             // Rounded to the nearest unit, as Redis does.
             (ms - now) / unit + (if (ms - now) % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
@@ -662,10 +662,10 @@ fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     }
     let had = if all { ctx.db.any_keys() } else { ctx.db.len() > 0 }
     if all {
-        ctx.watch_everything()
+        for d in 0..ctx.db.databases { ctx.replacing(d, d) }
         ctx.db.flush_all()
     } else {
-        ctx.watch_all_db(ctx.db.active)
+        ctx.replacing(ctx.db.active, ctx.db.active)
         ctx.db.flush()
     }
     if had {
@@ -872,11 +872,10 @@ fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     if a < 0i64 || b < 0i64 || a.to_u64() >= ctx.db.databases || b.to_u64() >= ctx.db.databases {
         return pulse.cmd.fail_with(mut out, "ERR DB index is out of range")
     }
+    if a != b { ctx.replacing(a.to_u64(), b.to_u64()) }
     let _ = ctx.db.swap_db(a.to_u64(), b.to_u64())
     ctx.prop_default = true
     ctx.dirty += 1
-    ctx.watch_all_db(a.to_u64())
-    ctx.watch_all_db(b.to_u64())
     pulse.resp.simple(mut out, "OK")
     .Continue
 }

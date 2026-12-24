@@ -477,3 +477,67 @@ test "an approximate trim keeps a block that held a newer entry, deleted or not"
     says(mut db, "XTRIM s MINID ~ 50", b":0\r\n")
     says(mut db, "XTRIM s MINID 50", b":1\r\n")
 }
+
+test "an entry added below a deleted one, after xsetid" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    says(mut db, "XADD s 5 a 1", b"$3\r\n5-0\r\n")
+    says(mut db, "XADD s 9 a 1", b"$3\r\n9-0\r\n")
+    says(mut db, "XGROUP CREATE s g 0", b"+OK\r\n")
+    let _ = says_at(mut db, 1000, ["XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", ">"])
+    says(mut db, "XACK s g 9", b":1\r\n")
+    says(mut db, "XTRIM s MAXLEN 0 ACKED", b":1\r\n")
+    says(mut db, "XSETID s 6", b"+OK\r\n")
+    says(mut db, "XADD s 7 b 2", b"$3\r\n7-0\r\n")
+    says(mut db, "XRANGE s 7 7", b"*1\r\n*2\r\n$3\r\n7-0\r\n*2\r\n$1\r\nb\r\n$1\r\n2\r\n")
+    says(mut db, "XADD s 9 c 3", b"$3\r\n9-0\r\n")
+    says(mut db, "XRANGE s 9 9", b"*1\r\n*2\r\n$3\r\n9-0\r\n*2\r\n$1\r\nc\r\n$1\r\n3\r\n")
+    says(mut db, "XDEL s 5 7 9", b":3\r\n")
+}
+
+priv fn says_at(mut db: pulse.db.Db, now: i64, args: [str]) -> Vec<u8> needs { std.test.Asserts } {
+    let req = std.bytes.Bytes.new()
+    pulse.resp.array(mut req, args.len())
+    for a in args { pulse.resp.bulk_str(mut req, a) }
+    let p = pulse.resp.Parser.new()
+    assert p.next(req.view_of()) is .Ready
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec(mut db, p, req.view_of(), now, mut out)
+    p.finish()
+    out.into_vec()
+}
+
+test "the log rebuilds repeated idempotent IDs and claims" {
+    let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
+    db.journaling = true
+    assert std.bytes.eq(says_at(mut db, 1000, ["XADD", "s", "IDMP", "p", "i", "*", "a", "1"]), b"$6\r\n1000-0\r\n")
+    let log = db.journal.len()
+    // A repeat is answered with the first ID and logs nothing.
+    assert std.bytes.eq(says_at(mut db, 1001, ["XADD", "s", "IDMP", "p", "i", "*", "a", "1"]), b"$6\r\n1000-0\r\n")
+    assert db.journal.len() == log
+    // After the 100 seconds that an ID is kept, the same one is a new message.
+    assert std.bytes.eq(says_at(mut db, 200000, ["XADD", "s", "IDMP", "p", "i", "*", "a", "1"]), b"$8\r\n200000-0\r\n")
+    assert std.bytes.eq(says_at(mut db, 200000, ["XGROUP", "CREATE", "s", "g", "0"]), b"+OK\r\n")
+    let _ = says_at(mut db, 200000, ["XREADGROUP", "GROUP", "g", "a", "STREAMS", "s", ">"])
+    assert std.bytes.eq(says_at(mut db, 200500, ["XCLAIM", "s", "g", "b", "100", "1000", "JUSTID"]), b"*1\r\n$6\r\n1000-0\r\n")
+
+    let back = pulse.db.Db.new(std.crypto.SipKey.from_bytes([18; 16]))
+    let ctx = pulse.cmd.lend(mut back, 0)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let p = pulse.resp.Parser.new()
+    let sink = std.bytes.Bytes.new()
+    while p.next(db.journal.view_of()) is .Ready {
+        assert pulse.cmd.replay(mut ctx, mut ses, p, db.journal.view_of(), mut sink)
+        p.finish()
+    }
+    pulse.cmd.give_back(mut ctx, mut back)
+    for now in [200600i64, 200601] {
+        for text in ["XRANGE s - +", "XPENDING s g - + 9", "XADD s IDMP p i * a 1"] {
+            let line: Vec<str> = []
+            for w in text.split(" ") { line.push(w.clone()) }
+            let ours = says_at(mut back, now, line)
+            assert std.bytes.eq(ours, says_at(mut db, now, line))
+            assert ours[0] != '-'
+        }
+    }
+}

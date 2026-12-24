@@ -101,7 +101,9 @@ Loading the log calls the same handler with `now` at 0 and `ctx.replay` true, an
 
 ### Blocking
 
-Try the command first. With nothing to return, and outside `ses.in_exec`, call `ctx.block(mut ses, move keys, deadline_ms)`, where 0 means no deadline, and return without a reply. `ses.block_timeout_kind` picks the reply for a timeout: 0 a null array, 1 a null bulk. The server runs the same request again when `ctx.changed` names one of the keys.
+Try the command first. With nothing to return, and outside `ses.in_exec`, call `pulse.cmd.wait_for`, which reads the timeout and registers the client, and return without a reply. `kind` is the type of value the command waits for, or `.None` to try again after any change. The server runs the same request again when `ctx.changed` names one of the keys and it holds a value of that type. The first deadline stays. A wait that runs out gets a null array.
+
+Messages, expired-key events and waiting clients are served between two commands: `ctx.db.news` tells the server loop that there is something to do, and it returns to the client whose command caused it afterwards. This keeps the order that Redis has.
 
 ### Replies
 
@@ -123,4 +125,8 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, sorted set, st
 - `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed.
 - `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
+- The largest negative count of `HRANDFIELD` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
+- `CONFIG SET` accepts only UTF-8 text, also for `requirepass`.
+- A floating-point argument of more than about 5,000 characters is refused.
+- `LSET` and `LINSERT` move the items between that place and the nearer end. In the middle of a list of 100,000 items, `LSET` takes 0.7 ms, and 0.01 ms in Redis.
 - `COPY` of a list with 1,000 short items takes about 12 times as long as in Redis, because Pulse allocates every item.

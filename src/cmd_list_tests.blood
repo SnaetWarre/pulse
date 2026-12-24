@@ -152,7 +152,7 @@ test "blocking list commands set block state and parse timeout" {
     let out = std.bytes.Bytes.new()
     let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, 1000, mut out)
     assert ses.blocked
-    assert ses.block_keys.len() == 2u64
+    assert ctx.blocked.len() == 1 && ctx.blocked[0].keys.len() == 2
     assert ses.block_deadline_ms == 1050i64
     assert out.len() == 0u64
     pulse.cmd.give_back(mut ctx, mut db)
@@ -207,5 +207,36 @@ test "lset and linsert touch only their own position" {
             else { want.push_str("$$1\r\n$i\r\n") }
         }
         expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 10, want.view_of())
+    }
+}
+
+test "lrem against a plain list" {
+    let r: u64 = 99
+    for round in 0..400u64 {
+        let db = new_db()
+        let model: Vec<str> = []
+        let push: Vec<str> = ["RPUSH", "l"]
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let n = (r >> 40) % 12 + 1
+        for i in 0..n {
+            let v: str = if (r >> i) & 3 == 0 { "x" } else { "$i" }
+            push.push(v.clone())
+            model.push(v)
+        }
+        let _ = run(mut db, rq(push), 10)
+        let count = (r >> 50).to_i64() % 9 - 4
+        let left = if count == 0 { n } else { count.unsigned_abs() }
+        let gone: u64 = 0
+        let keep: Vec<bool> = Vec.filled(n, true)
+        for j in 0..n {
+            let at = if count < 0 { n - 1 - j } else { j }
+            if gone < left && model[at] == "x" { keep[at] = false; gone += 1 }
+        }
+        expect(mut db, rq(["LREM", "l", "$count", "x"]), 10, ":$gone\r\n")
+        let want = std.bytes.Bytes.new()
+        want.push_str("*${n - gone}\r\n")
+        for j in 0..n { if keep[j] { pulse.resp.bulk_str(mut want, model[j]) } }
+        expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 10, want.view_of())
+        assert round < 400
     }
 }

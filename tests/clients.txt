@@ -1,0 +1,235 @@
+# Scripts with several clients, which tests/integration.py runs on Pulse and on Redis at the same
+# time. Every client must have been sent the same bytes after each step.
+#
+# A blank line ends a script. `A CMD args` is one request from client A, `A< CMD ; CMD` several in
+# one write, `sleep MS` and `close A` are what they say, and `=MS` changes how long to wait for
+# replies after each step.
+
+A BLPOP k 0
+B SET k x
+B DEL k
+B RPUSH k v
+A PING
+
+A BLPOP k 1
+sleep 500
+B< MULTI ; RPUSH k v ; DEL k ; EXEC
+sleep 100
+sleep 700
+
+B SELECT 1
+B RPUSH k v
+A BLPOP k 0
+B SWAPDB 0 1
+B LLEN k
+
+A BLPOP k 0
+B HSET h a 1
+B RENAME h k
+B DEL k
+B RPUSH l v w
+B RENAME l k
+B LRANGE k 0 -1
+
+A XREAD BLOCK 0 STREAMS k $
+B SET k x
+B DEL k
+B XADD k 1-1 a 1
+
+B XADD k 1-1 a 1
+B XGROUP CREATE k g $
+A XREADGROUP GROUP g c BLOCK 0 STREAMS k >
+B DEL k
+
+B XADD k 1-1 a 1
+B XGROUP CREATE k g $
+A XREADGROUP GROUP g c BLOCK 0 STREAMS k >
+B SET k v
+
+B XADD k 1-1 a 1
+B XGROUP CREATE k g $
+A XREADGROUP GROUP g c BLOCK 0 STREAMS k >
+B XGROUP DESTROY k g
+
+B XADD k 1-1 a 1
+B XGROUP CREATE k g $
+A XREADGROUP GROUP g c BLOCK 0 STREAMS k >
+B FLUSHALL
+
+B XADD k 1-1 a 1
+B XGROUP CREATE k g $
+A XREADGROUP GROUP g c BLOCK 300 STREAMS k >
+B RENAME k z
+sleep 400
+
+B XADD s 1-1 a b
+B XGROUP CREATE s g 0
+B XREADGROUP GROUP g a STREAMS s >
+A XREADGROUP GROUP g b BLOCK 1500 CLAIM 300 STREAMS s >
+sleep 100
+sleep 300
+sleep 200
+
+A BZPOPMIN z 0
+B SET z x
+B ZADD z 1 a
+B DEL z
+B ZADD z 1 a
+
+A BLMOVE a b LEFT LEFT 0
+B SET b x
+B RPUSH a v
+B LRANGE a 0 -1
+
+A BLMOVE a b LEFT LEFT 0
+B RPUSH a v
+B LRANGE b 0 -1
+
+A BLPOP k 0
+C BLPOP k 0
+B RPUSH k 1 2 3
+B LRANGE k 0 -1
+
+A BLPOP k 0
+C BLMOVE k d LEFT LEFT 0
+D BLPOP d 0
+B RPUSH k 1 2 3
+B LRANGE k 0 -1
+
+A BLPOP k 0
+C BLPOP k 0
+D BLPOP k 0
+close C
+B RPUSH k 1 2
+B LLEN k
+
+A< BLPOP k 0 ; PING ; SET a 1 ; GET a
+B RPUSH k v
+B GET a
+
+A BLPOP k j 0
+B< MULTI ; RPUSH j 1 ; RPUSH k 2 ; EXEC
+B LLEN k
+B LLEN j
+
+A< MULTI ; BLPOP k 0 ; EXEC
+B RPUSH k v
+B LLEN k
+
+A BLPOP k 0
+B COPY k z
+B RPUSH l 1
+B COPY l k
+B LLEN k
+
+B SELECT 2
+B RPUSH l 1
+A BLPOP l 0
+B MOVE l 0
+
+A CONFIG SET requirepass pw
+B GET x
+B RESET
+B SET x 1
+B HELLO 3
+B HELLO 3 AUTH default bad
+B HELLO 3 AUTH default pw
+B GET x
+C AUTH pw
+C RESET
+C GET x
+C AUTH pw
+C GET x
+A CONFIG SET requirepass ""
+C GET x
+
+A SUBSCRIBE c
+A PING
+A PING x
+A UNSUBSCRIBE c
+A PING
+A HELLO 3
+A SUBSCRIBE c
+A PING
+A PING x
+
+A SUBSCRIBE c
+B PUBLISH c m
+A UNSUBSCRIBE c
+
+A HELLO 3
+A< SUBSCRIBE c ; PUBLISH c m ; PING ; PUBLISH c n
+A< MULTI ; PUBLISH c x ; SET a 1 ; EXEC ; PING
+
+A PSUBSCRIBE *
+B CONFIG SET notify-keyspace-events KEA
+B SET k v PX 150
+sleep 400
+
+A PSUBSCRIBE *
+B CONFIG SET notify-keyspace-events KEA
+B HSETEX n EX 10 FIELDS 1 g 1
+B HSETEX n PX 150 FIELDS 1 h 1
+sleep 400
+B SET a x
+B SETBIT a 100 0
+B HPEXPIRE n 150 FIELDS 1 g
+sleep 500
+
+A WATCH a
+B SET a x
+A< MULTI ; GET a ; EXEC
+A WATCH a
+B SETBIT a 100 0
+A< MULTI ; STRLEN a ; EXEC
+A WATCH a
+B SETBIT a 100 0
+A< MULTI ; STRLEN a ; EXEC
+
+B SET k v PX 60
+A WATCH k
+sleep 120
+A< MULTI ; PING ; EXEC
+A WATCH k
+A< MULTI ; PING ; EXEC
+
+A WATCH k
+B FLUSHALL
+A< MULTI ; PING ; EXEC
+B SET k v
+A WATCH k
+B FLUSHALL
+A< MULTI ; PING ; EXEC
+
+A COMMAND GETKEYS ZUNION 9223372036854775807 a
+A COMMAND GETKEYS ZUNION 2 a
+A COMMAND GETKEYS ZUNION 0 a
+A COMMAND GETKEYS ZUNION -1 a
+A COMMAND GETKEYS ZUNION x a
+A COMMAND GETKEYS ZUNION 2 a b
+A COMMAND GETKEYS LMPOP 1 a LEFT
+A COMMAND GETKEYS LMPOP 100000000000 a LEFT
+A COMMAND GETKEYSANDFLAGS ZUNION 9223372036854775807 a
+
+A CONFIG SET maxmemory-policy allkeys-lfu
+A CONFIG SET lfu-log-factor 9223372036854775807
+A CONFIG SET lfu-log-factor 2147483647
+A CONFIG SET lfu-log-factor -1
+A CONFIG SET lfu-log-factor x
+A CONFIG SET lfu-decay-time 9223372036854775807
+A CONFIG SET hash-max-listpack-entries -1
+A CONFIG SET proto-max-bulk-len 1
+A CONFIG SET list-max-listpack-size 99999999999
+A CONFIG SET maxmemory-policy noeviction
+A CONFIG SET lfu-log-factor 10
+A CONFIG SET proto-max-bulk-len 512mb
+A CONFIG GET proto-max-bulk-len
+
+A XREAD BLOCK 9223372036854775807 STREAMS k $
+A XREAD BLOCK 9000000000000000 STREAMS k $
+B XADD k 1-1 a 1
+A BZPOPMIN z 1e300
+A BZPOPMIN z inf
+A BLPOP z 1e300
+A BLPOP z -1
+A BZMPOP inf 1 z MIN

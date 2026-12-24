@@ -163,6 +163,14 @@ test "field expiry, conditions, lazy visibility and clearing" {
     expect(mut db, rq(["HPTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:100000\r\n")
     expect(mut db, rq(["HEXPIRETIME", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:101\r\n")
     expect(mut db, rq(["HPEXPIRETIME", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:101000\r\n")
+    // Seconds are rounded up.
+    expect(mut db, rq(["HTTL", "h", "FIELDS", "1", "a"]), 1999, b"*1\r\n:100\r\n")
+    expect(mut db, rq(["HPEXPIREAT", "h", "101001", "FIELDS", "1", "a"]), 1000, b"*1\r\n:1\r\n")
+    expect(mut db, rq(["HEXPIRETIME", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:102\r\n")
+    expect(mut db, rq(["HTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:101\r\n")
+    expect(mut db, rq(["HEXPIRE", "h", "9", "FIELDS", "2147483648", "a"]), 1000, b"-ERR Parameter `numFields` should be greater than 0\r\n")
+    expect(mut db, rq(["HGETEX", "h", "FIELDS", "2147483648", "a"]), 1000, b"-ERR invalid number of fields\r\n")
+    expect(mut db, rq(["HSETEX", "h", "FIELDS", "2147483648", "a", "1"]), 1000, b"-ERR invalid number of fields\r\n")
     expect(mut db, rq(["HPERSIST", "h", "FIELDS", "3", "a", "b", "z"]), 1000, b"*3\r\n:1\r\n:1\r\n:-2\r\n")
     expect(mut db, rq(["HTTL", "h", "FIELDS", "1", "a"]), 1000, b"*1\r\n:-1\r\n")
     // NX, XX, GT and LT conditions.
@@ -349,7 +357,7 @@ test "events and journal replay for field expiry" {
     let ses = pulse.ctx.Session.new()
     ses.db = ctx.db.active
     ctx.notify_flags = pulse.ctx.EV_HASH | pulse.ctx.EV_GENERIC
-    ctx.has_hooks = true
+    ctx.db.hooked = true
     let out = std.bytes.Bytes.new()
     exec_ses(mut ctx, mut ses, rq(["HSET", "h", "f", "v"]), 1000, mut out)
     ctx.event_count = 0

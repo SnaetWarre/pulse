@@ -28,11 +28,11 @@
 ///   next index to visit plus one, and 0 means done.
 /// - Expiry: `set_expiry(mut d, k, ms) -> bool`, `set_expiry_hashed`, `expiry(d, k) -> Option<i64>`
 ///   (missing `.None`, no expiry `.Some(0)`), `expiry_hashed`, `clear_expiry(mut d, k) -> bool`
-///   (true when an expiry was actually removed), `clear_expiry_hashed`, `expire(mut d, now, budget) -> u64`
-///   (removes at most `budget` examined entries whose nonzero expiry is `<= now`; `now == 0`
-///   means expiry is off, as in AOF replay), and `next_expiry(d) -> Option<i64>` (earliest nonzero
-///   expiry). Expiry storage is allocated only on the first nonzero expiry; when none remain the
-///   parallel array is freed and `volatile == 0` makes every expiry path return immediately.
+///   (true when an expiry was actually removed), `clear_expiry_hashed`, `expire_collect(mut d, now, budget, mut out) -> u64`
+///   (removes at most `budget` entries whose nonzero expiry is `<= now`; `now == 0` means expiry
+///   is off, as in AOF replay), and `next_expiry(mut d) -> Option<i64>` (earliest nonzero expiry).
+///   Expiry storage is allocated only on the first nonzero expiry; when none remain it is freed
+///   and `volatile == 0` makes every expiry path return immediately.
 /// - `Dict.bytes_used(d) -> u64`: allocated bytes accounted for MEMORY USAGE.
 ///
 /// Layout: one `entries` array and, past 16 entries, one power-of-two open-addressing slot table
@@ -83,8 +83,9 @@ pub struct Dict {
     expiries: Vec<i64> = []
     /// How many entries have a nonzero expiry, so dicts without one touch no expiry storage.
     volatile: u64 = 0
-    /// Where the next `expire` scan starts.
-    sweep_cursor: u64 = 0
+    /// The expiries again as (time, key hash), earliest first. An expiry that has since changed
+    /// leaves its old pair behind, which is dropped when it comes to the top.
+    due: std.BinaryHeap<std.Reverse<(i64, u64)>> = std.BinaryHeap.new()
 }
 
 pub fn Dict.new(key: std.crypto.SipKey) -> Dict {
@@ -274,21 +275,68 @@ priv fn set_expiry_at(mut d: Dict, i: u64, expire_ms: i64) {
     if d.expiries.len() == 0 {
         if expire_ms == 0 { return }
         d.expiries = Vec.filled(d.entries.len(), 0)
-        d.expiries[i] = expire_ms
-        d.volatile += 1
-        return
     }
     let old = d.expiries[i]
-    if old == 0 && expire_ms != 0 {
-        d.expiries[i] = expire_ms
-        d.volatile += 1
-    } else if old != 0 && expire_ms == 0 {
-        d.expiries[i] = 0
+    if old == expire_ms { return }
+    d.expiries[i] = expire_ms
+    if old == 0 { d.volatile += 1 }
+    if expire_ms == 0 {
         d.volatile -= 1
-        if d.volatile == 0 { d.expiries = [] }
-    } else if expire_ms != 0 {
-        d.expiries[i] = expire_ms
+        if d.volatile == 0 { drop_expiries(mut d) } else { trim_due(mut d) }
+        return
     }
+    d.due.push(std.Reverse.new((expire_ms, d.entries[i].hash)))
+    trim_due(mut d)
+}
+
+/// Frees the expiry storage once no entry expires.
+priv fn drop_expiries(mut d: Dict) {
+    d.expiries = []
+    d.due = std.BinaryHeap.new()
+}
+
+/// Once most pairs in `due` may be outdated, leaves one for each expiry.
+priv fn trim_due(mut d: Dict) {
+    if d.due.len() < 64 || d.due.len() <= d.volatile * 2 { return }
+    let old = std.mem.replace(mut d.due, std.BinaryHeap.new()).into_vec()
+    let pairs: Vec<(i64, u64)> = Vec.with_capacity(old.len())
+    for r in old { pairs.push(r.value) }
+    pairs.sort_unstable()
+    let kept: Vec<std.Reverse<(i64, u64)>> = Vec.with_capacity(d.volatile)
+    for i in 0..pairs.len() {
+        let (at, h) = pairs[i]
+        if i > 0 && pairs[i - 1].0 == at && pairs[i - 1].1 == h { continue }
+        if expiring_at(d, at, h) is .Some(_) { kept.push(std.Reverse.new((at, h))) }
+    }
+    d.due = std.BinaryHeap.from_vec(move kept)
+}
+
+/// The entry with key hash `h` that expires at `at`, if there still is one.
+priv fn expiring_at(d: Dict, at: i64, h: u64) -> Option<u64> {
+    if d.slots.len() == 0 {
+        for i in 0..d.entries.len() {
+            if d.entries[i].hash == h && d.expiries[i] == at { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = d.slots.len() - 1
+    let s = h & mask
+    while d.slots[s] != 0 {
+        let i = (d.slots[s] & INDEX) - 1
+        if d.entries[i].hash == h && d.expiries[i] == at { return .Some(i) }
+        s = (s + 1) & mask
+    }
+    .None
+}
+
+/// The entry that expires first and its time, dropping outdated pairs on the way to it.
+priv fn first_due(mut d: Dict) -> Option<(i64, u64)> {
+    while d.volatile != 0 {
+        let (at, h) = (d.due.peek_cloned() ?? return .None).value
+        if expiring_at(d, at, h) is .Some(i) { return .Some((at, i)) }
+        let _ = d.due.pop()
+    }
+    .None
 }
 
 /// Replaces the value of entry `i`, keeping its key and expiry.
@@ -354,7 +402,7 @@ priv fn remove_at(mut d: Dict, i: u64) {
         if d.expiries[i] != 0 { d.volatile -= 1 }
         if i != last { d.expiries[i] = d.expiries[last] }
         d.expiries.truncate(last)
-        if d.volatile == 0 { d.expiries = [] }
+        if d.volatile == 0 { drop_expiries(mut d) }
     }
     if last <= SMALL_AGAIN {
         d.slots = []
@@ -381,6 +429,7 @@ priv fn remove_at(mut d: Dict, i: u64) {
     let e = try { d.entries.pop()? } catch { std.NotFound { .. } => return }
     if i != last { d.entries[i] = move e }
     if d.entries.cap() > 64 && last < d.entries.cap() / 8 { shrink(mut d) }
+    trim_due(mut d)
 }
 
 /// Gives back the memory of a dict that lost most of its entries, leaving room to double.
@@ -495,9 +544,8 @@ pub fn Dict.value_mut(mut d: Dict, k: [u8]) -> Option<[u8]> from { d } {
 pub fn Dict.clear(mut d: Dict) {
     d.entries = []
     d.slots = []
-    d.expiries = []
     d.volatile = 0
-    d.sweep_cursor = 0
+    drop_expiries(mut d)
 }
 
 /// Makes room for `additional` more entries.
@@ -596,79 +644,24 @@ pub fn Dict.expiry_at(d: Dict, i: u64) -> i64 {
     d.expiries[i]
 }
 
-/// Earliest nonzero expiry, or `.None` when no entry expires. Touches no expiry storage when
-/// `volatile == 0`.
-pub fn Dict.next_expiry(d: Dict) -> Option<i64> {
-    if d.volatile == 0 { return .None }
-    let found = false
-    let best: i64 = 0
-    for i in 0..d.expiries.len() {
-        let e = d.expiries[i]
-        if e != 0 && (!found || e < best) {
-            found = true
-            best = e
-        }
-    }
-    if found { .Some(best) } else { .None }
+/// Earliest nonzero expiry, or `.None` when no entry expires.
+pub fn Dict.next_expiry(mut d: Dict) -> Option<i64> {
+    let (at, _) = first_due(mut d) ?? return .None
+    .Some(at)
 }
 
-/// Removes expired entries examined within `budget` from the last cursor, wrapping round.
-/// Returns how many were removed. `now == 0` disables expiry (AOF replay).
-pub fn Dict.expire(mut d: Dict, now: i64, budget: u64) -> u64 {
-    if d.volatile == 0 || now == 0 || budget == 0 { return 0 }
-    let n = d.entries.len()
-    if n == 0 { return 0 }
-    let limit = if budget < n { budget } else { n }
-    let i = if d.sweep_cursor < n { d.sweep_cursor } else { 0 }
-    let looked: u64 = 0
-    let removed: u64 = 0
-    while looked < limit {
-        let len = d.entries.len()
-        if len == 0 { i = 0; break }
-        if i >= len { i = 0 }
-        looked += 1
-        let exp = if d.expiries.len() == 0 { 0 } else { d.expiries[i] }
-        if exp != 0 && exp <= now {
-            remove_at(mut d, i)
-            removed += 1
-            if d.volatile == 0 { break }
-        } else {
-            i += 1
-        }
-    }
-    let len = d.entries.len()
-    d.sweep_cursor = if i < len { i } else { 0 }
-    removed
-}
-
-/// Removes up to `budget` expired entries and appends their keys to `out` (cleared first).
-/// The scan walks from the last cursor, wrapping round. `now == 0` disables expiry.
+/// Removes up to `budget` expired entries, earliest first, and appends their keys to `out`
+/// (cleared first). `now == 0` disables expiry (AOF replay).
 pub fn Dict.expire_collect(mut d: Dict, now: i64, budget: u64, mut out: Vec<Vec<u8>>) -> u64 {
     out.clear()
-    if d.volatile == 0 || now == 0 || budget == 0 { return 0 }
-    let n = d.entries.len()
-    if n == 0 { return 0 }
-    let i = if d.sweep_cursor < n { d.sweep_cursor } else { 0 }
-    let visited: u64 = 0
-    let removed: u64 = 0
-    while removed < budget && visited < n {
-        let len = d.entries.len()
-        if len == 0 { break }
-        if i >= len { i = 0 }
-        visited += 1
-        let exp = if d.expiries.len() == 0 { 0 } else { d.expiries[i] }
-        if exp != 0 && exp <= now {
-            out.push(copy_bytes(key_at(d, i)))
-            remove_at(mut d, i)
-            removed += 1
-            if d.volatile == 0 { break }
-        } else {
-            i += 1
-        }
+    if now == 0 { return 0 }
+    while out.len() < budget {
+        let (at, i) = first_due(mut d) ?? break
+        if at > now { break }
+        out.push(copy_bytes(key_at(d, i)))
+        remove_at(mut d, i)
     }
-    let len = d.entries.len()
-    d.sweep_cursor = if i < len { i } else { 0 }
-    removed
+    out.len()
 }
 
 /// Allocated bytes held by the dict: header, entry/slot/expiry arrays and heap blobs.
@@ -678,6 +671,7 @@ pub fn Dict.bytes_used(d: Dict) -> u64 {
         + d.entries.cap() * std.mem.size_of<Entry>()
         + d.slots.cap() * std.mem.size_of<u64>()
         + d.expiries.cap() * std.mem.size_of<i64>()
+        + d.due.capacity() * 16
     for i in 0..d.entries.len() {
         total += d.entries[i].blob.cap()
     }
@@ -722,7 +716,6 @@ priv fn lint_wire_dict() {
     let _ = d.has_expiries()
     let _ = d.expiry_at(0)
     let _ = d.next_expiry()
-    let _ = d.expire(20, 1)
     let gone: Vec<Vec<u8>> = []
     let _ = d.expire_collect(20, 1, mut gone)
     let _ = d.bytes_used()

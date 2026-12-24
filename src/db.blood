@@ -88,6 +88,8 @@ priv struct Entry {
 /// NO-EVICT key flag.
 pub const KEY_NO_EVICT: u8 = 1
 
+/// The largest `lfu-log-factor`, as in Redis.
+priv const LFU_FACTOR_MAX: u64 = 2_147_483_647
 /// The access counter of a new key under an LFU policy.
 priv const LFU_NEW: u32 = 5
 
@@ -95,11 +97,12 @@ priv const LFU_NEW: u32 = 5
 priv const INDEX: u64 = 0xff_ffff_ffff
 priv const TAG: u64 = 0xffff_ff00_0000_0000
 
-/// A hash field expiration applied by `tick`, waiting for a context to emit its keyspace events.
+/// A key that expired, or a hash whose `fields` did, waiting for a context to tell clients about it.
 pub struct PendingExpire {
     pub db: u64
-    pub kind: Kind
     pub key: Vec<u8> = []
+    pub fields: bool = false
+    /// Whether the hash went with its last field.
     pub emptied: bool = false
 }
 
@@ -133,6 +136,13 @@ pub struct Db {
     pub active: u64 = 0
     /// The time in units of 1024 ms, which `set_clock` keeps current.
     clock: u32 = 0
+    /// Whether anybody may watch keys, wait for them or subscribe to their events.
+    pub hooked: bool = false
+    /// Set when a command did something that concerns other clients, which the server must see to
+    /// before the next command: it published, woke a blocked client, blocked, or a key expired.
+    pub news: bool = false
+    /// How many keys expired.
+    pub expired_keys: u64 = 0
     /// Set while the memory policy counts accesses (LFU), with its two settings.
     pub lfu: bool = false
     pub lfu_factor: u64 = 10
@@ -170,7 +180,7 @@ pub struct Db {
     hash_heap: HashHeap = HashHeap {}
     /// Fresh sequence for heap entries so stale ones are skipped.
     hash_seq: u64 = 0
-    /// Keys whose fields `tick` expired, for the next command to emit events for.
+    /// What expired since `take_pending_expired`, kept only while `hooked`.
     pending_expired: Vec<PendingExpire> = []
 }
 
@@ -256,7 +266,7 @@ priv fn lfu_touch(mut db: Db, i: u64) {
         x ^= x << 17
         db.lfu_rng = x
         let above = if count > LFU_NEW { (count - LFU_NEW).to_u64() } else { 0 }
-        if (x >> 32) % (above * db.lfu_factor + 1) == 0 { count += 1 }
+        if (x >> 32) % (above * pulse.cmd.least(db.lfu_factor, LFU_FACTOR_MAX) + 1) == 0 { count += 1 }
     }
     db.entries[i].access = lfu_minutes(db) << 8 | count
 }
@@ -550,7 +560,14 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
 @cold
 priv fn drop_expired(mut db: Db, k: [u8], i: u64) {
     journal_del(mut db, k)
+    db.expired_keys += 1
+    if db.hooked { note_expired(mut db, k, false, false) }
     remove_at(mut db, i)
+}
+
+priv fn note_expired(mut db: Db, k: [u8], fields: bool, emptied: bool) {
+    db.pending_expired.push(PendingExpire { db: db.active, key: copy_bytes(k), fields, emptied })
+    db.news = true
 }
 
 /// The index of `k`'s entry. An expired key is removed first, and journaled as `DEL k`.
@@ -986,8 +1003,7 @@ pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
         let exp = db.entries[i].expire_ms
         if exp != 0 && exp <= now {
             let key = copy_bytes(db.entries[i].blob[0..db.entries[i].klen.to_u64()])
-            journal_del(mut db, key)
-            remove_at(mut db, i)
+            drop_expired(mut db, key, i)
             removed += 1
         } else {
             i += 1
@@ -1092,14 +1108,23 @@ pub fn Db.hash_has_expiries(db: Db, id: u32) -> bool {
 }
 
 /// Appends `HDEL key field...` to the journal when journaling is on.
+/// Several requests when there are many, since replay limits the size of one.
 priv fn journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>) {
     if !db.journaling || fields.len() == 0 { return }
     db.journal_here()
-    pulse.resp.array(mut db.journal, 2u64 + fields.len())
-    pulse.resp.bulk(mut db.journal, "HDEL")
-    pulse.resp.bulk(mut db.journal, key)
-    for i in 0..fields.len() {
-        pulse.resp.bulk(mut db.journal, fields[i].view_of())
+    let i: u64 = 0
+    while i < fields.len() {
+        let end = i
+        let bytes: u64 = 0
+        while end < fields.len() && end - i < 1000 && bytes < 1_048_576 {
+            bytes += fields[end].len()
+            end += 1
+        }
+        pulse.resp.array(mut db.journal, 2u64 + end - i)
+        pulse.resp.bulk(mut db.journal, "HDEL")
+        pulse.resp.bulk(mut db.journal, key)
+        for j in i..end { pulse.resp.bulk(mut db.journal, fields[j].view_of()) }
+        i = end
     }
 }
 
@@ -1150,9 +1175,7 @@ pub fn Db.tick(mut db: Db, now: i64) {
         left -= fields.len()
         journal_hash_del(mut db, key.view_of(), fields)
         let emptied = drop_hash_if_empty(mut db, e.id, key.view_of())
-        if db.pending_expired.len() < 1024u64 {
-            db.pending_expired.push(PendingExpire { db: db.active, kind: .Hash, key: copy_bytes(key.view_of()), emptied })
-        }
+        if db.hooked { note_expired(mut db, key.view_of(), true, emptied) }
         if !emptied { hash_index(mut db, e.id) }
     }
 }
@@ -1302,11 +1325,11 @@ pub fn Db.str_setrange(mut db: Db, k: [u8], offset: u64, v: [u8], now: i64, max_
     need
 }
 
-/// The old bit and whether the key was created.
+/// The old bit and whether the string got longer, or came to be.
 @derive(Copy)
 pub struct BitResult {
     pub old: u8
-    pub created: bool
+    pub grown: bool
 }
 
 /// Sets bit `offset` (MSB first) to `bit`, returning the old bit. Creates the key when missing.
@@ -1325,7 +1348,7 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
         let i = db.entries.len() - 1u64
         let pos = db.entries[i].klen.to_u64() + byte
         if bit == 1u8 { db.entries[i].blob[pos] = db.entries[i].blob[pos] | mask }
-        return BitResult { old: 0u8, created: true }
+        return BitResult { old: 0u8, grown: true }
     }
     let i = idx ?? 0u64
     if db.entries[i].kind != .Str { fail WrongType {} }
@@ -1346,5 +1369,5 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
         db.entries[i].blob[pos] = db.entries[i].blob[pos] & (255u8 ^ mask)
     }
     touch(mut db, i)
-    BitResult { old: old, created: false }
+    BitResult { old, grown: byte >= old_len }
 }
