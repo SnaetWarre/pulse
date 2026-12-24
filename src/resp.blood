@@ -327,6 +327,13 @@ pub fn Parser.arg(p: Parser, buf: [u8], i: u64) -> [u8] from { buf } {
     buf[from..from + s.len.to_u64()]
 }
 
+/// The command that the ready request names. It must have an argument.
+@inline(always)
+pub fn Parser.command(p: Parser, buf: [u8]) -> Option<u64> {
+    let s = p.args[0]
+    pulse.table.lookup_at(buf, s.off.to_u64(), s.len.to_u64())
+}
+
 /// Drops the ready request and moves to the byte after it.
 pub fn Parser.finish(mut p: Parser) {
     p.start = p.pos

@@ -1,118 +1,77 @@
-/// Hash commands: HSET, HGET, HDEL, HGETALL.
+/// Hash commands.
 namespace pulse.cmd_hash
 
 @inline(always)
-pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
-    if cmd == pulse.cmd.HSET { return .Some(cmd_hset(mut ctx, p, buf, now, mut out)); }
-    if cmd == pulse.cmd.HGET { return .Some(cmd_hget(mut ctx, mut ses, p, buf, now, mut out)); }
-    if cmd == pulse.cmd.HDEL { return .Some(cmd_hdel(mut ctx, p, buf, now, mut out)); }
-    if cmd == pulse.cmd.HGETALL { return .Some(cmd_hgetall(mut ctx, mut ses, p, buf, now, mut out)); }
-    .None
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_HSET => cmd_hset(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_HGET => cmd_hget(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_HDEL => cmd_hdel(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_HGETALL => cmd_hgetall(mut ctx, mut ses, p, buf, now, mut out)?,
+        _ => return .None,
+    })
 }
 
 @inline(always)
-fn cmd_hset(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+fn cmd_hset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
-    if argc < 4u64 || (argc - 2u64) % 2u64 != 0u64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_arity(mut out, "hset")
-        return .Continue
-    }
+    if argc % 2 != 0 { return pulse.cmd.reply_arity(mut out, "hset") }
     let k = p.arg(buf, 1)
-    let added: u64 = 0
+    let f = ctx.db.make(k, .Hash, now)?
+    let added: i64 = 0
     let i: u64 = 2
     while i < argc {
-        let new = try { ctx.db.hset(k, p.arg(buf, i), p.arg(buf, i + 1u64), now)? } catch {
-            pulse.db.WrongType { .. } => {
-                if ctx.replay { ctx.fail_replay(); return .Continue }
-                pulse.cmd.reply_wrongtype(mut out)
-                return .Continue
-            }
-        }
-        if new { added += 1 }
-        i += 2u64
+        if ctx.db.hashes.at[f.id].map.set(p.arg(buf, i), p.arg(buf, i + 1)) { added += 1 }
+        i += 2
     }
-    if !ctx.replay {
-        ctx.changed(k)
-        pulse.resp.integer(mut out, added.to_i64())
-    }
+    ctx.changed(k)
+    ctx.event(pulse.ctx.EV_HASH, "hset", k)
+    pulse.resp.integer(mut out, added)
     .Continue
 }
 
 @inline(always)
-fn cmd_hget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 3u64 {
-        pulse.cmd.reply_arity(mut out, "hget")
-        return .Continue
-    }
-    let k = p.arg(buf, 1)
-    let f = p.arg(buf, 2)
-    let v = try { ctx.db.hget(k, f, now)? } catch {
-        pulse.db.WrongType { .. } => {
-            pulse.cmd.reply_wrongtype(mut out)
-            return .Continue
-        }
-    }
-    if v is .Some(d) {
-        pulse.resp.bulk(mut out, d)
+fn cmd_hget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    if ctx.db.hget(p.arg(buf, 1), p.arg(buf, 2), now)? is .Some(v) {
+        pulse.resp.bulk(mut out, v)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
     }
     .Continue
 }
 
-@inline(always)
-fn cmd_hdel(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let argc = p.argc()
-    if argc < 3u64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_arity(mut out, "hdel")
+fn cmd_hdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .Hash, now)? else {
+        pulse.resp.integer(mut out, 0)
         return .Continue
     }
-    let k = p.arg(buf, 1)
-    let removed: u64 = 0
-    let i: u64 = 2
-    while i < argc {
-        let gone = try { ctx.db.hdel(k, p.arg(buf, i), now)? } catch {
-            pulse.db.WrongType { .. } => {
-                if ctx.replay { ctx.fail_replay(); return .Continue }
-                pulse.cmd.reply_wrongtype(mut out)
-                return .Continue
-            }
-        }
-        if gone { removed += 1 }
-        i += 1
+    let removed: i64 = 0
+    for i in 2..p.argc() {
+        if ctx.db.hashes.at[f.id].map.remove(p.arg(buf, i)) { removed += 1 }
     }
-    if !ctx.replay {
-        if removed > 0u64 { ctx.changed(k) }
-        pulse.resp.integer(mut out, removed.to_i64())
+    if removed > 0 {
+        let emptied = ctx.db.hashes.at[f.id].map.len() == 0
+        if emptied { ctx.db.drop_found(f) }
+        ctx.changed(k)
+        ctx.event(pulse.ctx.EV_HASH, "hdel", k)
+        if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     }
+    pulse.resp.integer(mut out, removed)
     .Continue
 }
 
-fn cmd_hgetall(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 2u64 {
-        pulse.cmd.reply_arity(mut out, "hgetall")
-        return .Continue
-    }
+fn cmd_hgetall(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let maybe = try { ctx.db.hash(k, now)? } catch {
-        pulse.db.WrongType { .. } => {
-            pulse.cmd.reply_wrongtype(mut out)
-            return .Continue
-        }
-    }
+    let maybe = ctx.db.hash(k, now)?
     if maybe is .Some(h) {
-        let ks = h.keys_view()
-        let vs = h.values_view()
-        let n = ks.len()
+        let n = h.len()
         pulse.resp.map(mut out, ses.resp, n)
         let i: u64 = 0
         while i < n {
-            pulse.resp.bulk(mut out, ks[i].view_of())
-            pulse.resp.bulk(mut out, vs[i].view_of())
+            let (field, value) = h.at(i)
+            pulse.resp.bulk(mut out, field)
+            pulse.resp.bulk(mut out, value)
             i += 1
         }
     } else {

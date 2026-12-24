@@ -1,40 +1,22 @@
-/// String commands: GET, SET, INCR, DECR.
+/// String commands.
 namespace pulse.cmd_string
 
 @inline(always)
-pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
-    match cmd {
-        pulse.cmd.GET => .Some(get(mut ctx, mut ses, p, buf, now, mut out)),
-        pulse.cmd.SET => {
-            if ctx.replay {
-                if set_replay(mut ctx, p, buf) { .Some(.Continue) } else { .None }
-            } else {
-                .Some(set_cmd(mut ctx, mut ses, p, buf, now, mut out))
-            }
-        },
-        pulse.cmd.INCR => incr_cmd(mut ctx, mut ses, p, buf, now, mut out, 1i64, "incr"),
-        pulse.cmd.DECR => incr_cmd(mut ctx, mut ses, p, buf, now, mut out, -1i64, "decr"),
-        _ => .None,
-    }
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_GET => get(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_SET => set(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_INCR => incr(mut ctx, mut ses, p, buf, now, mut out, 1)?,
+        pulse.table.C_DECR => incr(mut ctx, mut ses, p, buf, now, mut out, -1)?,
+        _ => return .None,
+    })
 }
 
 @inline(always)
-pub fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 2u64 {
-        pulse.cmd.reply_arity(mut out, "get")
-        return .Continue
-    }
-    let k = p.arg(buf, 1)
-    let v = try { ctx.db.get(k, now)? } catch {
-        pulse.db.WrongType { .. } => {
-            pulse.cmd.reply_wrongtype(mut out)
-            return .Continue
-        }
-    }
-    if v is .Some(d) {
+fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) {
         ctx.keyspace_hits += 1
-        pulse.resp.bulk(mut out, d)
+        pulse.resp.bulk(mut out, v)
     } else {
         ctx.keyspace_misses += 1
         pulse.resp.null_bulk_resp(mut out, ses.resp)
@@ -42,28 +24,9 @@ pub fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
     .Continue
 }
 
-fn set_replay(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) -> bool {
-    let argc = p.argc()
-    if argc == 3u64 {
-        ctx.db.set(p.arg(buf, 1), p.arg(buf, 2), 0)
-        return true
-    }
-    if argc == 5u64 && pulse.cmd.name_is(p.arg(buf, 3), "PXAT") {
-        let .Some(ms) = pulse.cmd.parse_int(p.arg(buf, 4)) else { return false }
-        if ms <= 0 { return false }
-        ctx.db.set(p.arg(buf, 1), p.arg(buf, 2), ms)
-        return true
-    }
-    false
-}
-
 @inline(always)
-pub fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
-    if argc < 3u64 {
-        pulse.cmd.reply_arity(mut out, "set")
-        return .Continue
-    }
     let nx = false
     let xx = false
     let exp_kind: u8 = 0
@@ -72,15 +35,20 @@ pub fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     while i < argc {
         let o = p.arg(buf, i)
         if pulse.cmd.name_is(o, "EX") {
-            if i + 1u64 >= argc { pulse.cmd.reply_syntax(mut out); return .Continue }
-            if exp_kind == 2u8 { pulse.cmd.reply_syntax(mut out); return .Continue }
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            if exp_kind > 1u8 { return pulse.cmd.reply_syntax(mut out) }
             exp_kind = 1
             exp_i = i + 1u64
             i += 2u64
         } else if pulse.cmd.name_is(o, "PX") {
-            if i + 1u64 >= argc { pulse.cmd.reply_syntax(mut out); return .Continue }
-            if exp_kind == 1u8 { pulse.cmd.reply_syntax(mut out); return .Continue }
+            if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
+            if exp_kind == 1u8 || exp_kind == 3u8 { return pulse.cmd.reply_syntax(mut out) }
             exp_kind = 2
+            exp_i = i + 1u64
+            i += 2u64
+        } else if pulse.cmd.name_is(o, "PXAT") {
+            if i + 1u64 >= argc || exp_kind != 0u8 { return pulse.cmd.reply_syntax(mut out) }
+            exp_kind = 3
             exp_i = i + 1u64
             i += 2u64
         } else if pulse.cmd.name_is(o, "NX") {
@@ -90,29 +58,26 @@ pub fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
             xx = true
             i += 1u64
         } else {
-            pulse.cmd.reply_syntax(mut out)
-            return .Continue
+            return pulse.cmd.reply_syntax(mut out)
         }
     }
     if nx && xx {
-        pulse.cmd.reply_syntax(mut out)
-        return .Continue
+        return pulse.cmd.reply_syntax(mut out)
     }
+    // The log holds the outcome: a fixed expiry time and no conditions.
+    if ctx.replay && (nx || xx || exp_kind == 1 || exp_kind == 2) { return pulse.cmd.reply_syntax(mut out) }
     let expire_ms: i64 = 0
     let mut_exp = expire_ms
     if exp_kind != 0u8 {
         let .Some(v) = pulse.cmd.parse_int(p.arg(buf, exp_i)) else {
-            pulse.cmd.reply_not_integer(mut out)
-            return .Continue
+            return pulse.cmd.reply_not_integer(mut out)
         }
         if v <= 0i64 {
-            pulse.cmd.reply_set_expire(mut out)
-            return .Continue
+            return pulse.cmd.reply_set_expire(mut out)
         }
-        let at = if exp_kind == 1u8 { pulse.cmd.expire_secs(v, now) } else { pulse.cmd.expire_ms_after(v, now) }
+        let at: Option<i64> = if exp_kind == 3u8 { .Some(v) } else if exp_kind == 1u8 { pulse.cmd.expire_secs(v, now) } else { pulse.cmd.expire_ms_after(v, now) }
         let .Some(ms) = at else {
-            pulse.cmd.reply_set_expire(mut out)
-            return .Continue
+            return pulse.cmd.reply_set_expire(mut out)
         }
         mut_exp = ms
     }
@@ -127,6 +92,8 @@ pub fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     }
     ctx.db.set(k, v, mut_exp)
     ctx.changed(k)
+    ctx.event(pulse.ctx.EV_STRING, "set", k)
+    if mut_exp != 0 { ctx.event(pulse.ctx.EV_GENERIC, "expire", k) }
     if argc != 3u64 {
         // Deterministic form: absolute expiry, no conditional options.
         ctx.prop_start()
@@ -141,9 +108,7 @@ pub fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
             ctx.prop_bulk(k)
             ctx.prop_bulk(v)
             ctx.prop_bulk("PXAT")
-            let b = std.bytes.Bytes.new()
-            b.push_i64(mut_exp)
-            pulse.resp.bulk(mut ctx.override, b.view_of())
+            ctx.prop_i64(mut_exp)
         }
     }
     pulse.resp.simple(mut out, "OK")
@@ -151,33 +116,15 @@ pub fn set_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 }
 
 @inline(always)
-pub fn incr_cmd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, delta: i64, cname: str) -> Option<pulse.cmd.Action> {
-    if p.argc() != 2u64 {
-        if ctx.replay { return .None }
-        pulse.cmd.reply_arity(mut out, cname)
-        return .Some(.Continue)
-    }
+fn incr(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, delta: i64) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
-    let res = try { ctx.db.incr(k, delta, now)? } catch {
-        pulse.db.WrongType { .. } => {
-            if ctx.replay { return .None }
-            pulse.cmd.reply_wrongtype(mut out)
-            return .Some(.Continue)
-        },
-        pulse.db.NotInteger { .. } => {
-            if ctx.replay { return .None }
-            pulse.cmd.reply_not_integer(mut out)
-            return .Some(.Continue)
-        },
-        pulse.db.WouldOverflow { .. } => {
-            if ctx.replay { return .None }
-            pulse.cmd.reply_overflow(mut out)
-            return .Some(.Continue)
-        },
+    let n = try { ctx.db.incr(k, delta, now)? } catch {
+        pulse.db.NotInteger { .. } => return pulse.cmd.reply_not_integer(mut out),
+        pulse.db.WouldOverflow { .. } => return pulse.cmd.reply_overflow(mut out),
+        pulse.db.WrongType { .. } => fail pulse.db.WrongType {},
     }
-    if !ctx.replay {
-        ctx.changed(k)
-        pulse.resp.integer(mut out, res)
-    }
-    .Some(.Continue)
+    ctx.changed(k)
+    ctx.event(pulse.ctx.EV_STRING, "incrby", k)
+    pulse.resp.integer(mut out, n)
+    .Continue
 }

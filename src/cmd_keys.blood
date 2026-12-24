@@ -1,137 +1,100 @@
-/// Keyspace commands: DEL, EXISTS, EXPIRE, TTL, PERSIST, TYPE, OBJECT, SELECT, SWAPDB, MOVE,
-/// FLUSHDB and FLUSHALL.
+/// Keyspace commands.
 namespace pulse.cmd_keys
 
 @inline(always)
-pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
-    if cmd == pulse.cmd.DEL { return .Some(cmd_del(mut ctx, p, buf, now, mut out)); }
-    if cmd == pulse.cmd.EXISTS { return .Some(cmd_exists(mut ctx, p, buf, now, mut out)); }
-    if cmd == pulse.cmd.EXPIRE { return .Some(cmd_expire(mut ctx, p, buf, now, mut out)); }
-    if cmd == pulse.cmd.TTL { return .Some(cmd_ttl(mut ctx, p, buf, now, mut out)); }
-    if cmd == pulse.cmd.PERSIST { return .Some(cmd_persist(mut ctx, p, buf, now, mut out)); }
-    if cmd == pulse.cmd.FLUSHDB { return .Some(cmd_flushdb(mut ctx, p, buf, mut out)); }
-    if pulse.cmd.name_is(name, "TYPE") { return .Some(cmd_type(mut ctx, p, buf, now, mut out)); }
-    if pulse.cmd.name_is(name, "OBJECT") { return .Some(cmd_object(mut ctx, mut ses, p, buf, now, mut out)); }
-    if pulse.cmd.name_is(name, "SELECT") { return cmd_select(mut ctx, mut ses, p, buf, mut out); }
-    if pulse.cmd.name_is(name, "SWAPDB") { return .Some(cmd_swapdb(mut ctx, p, buf, mut out)); }
-    if pulse.cmd.name_is(name, "MOVE") { return .Some(cmd_move(mut ctx, p, buf, now, mut out)); }
-    if pulse.cmd.name_is(name, "FLUSHALL") { return .Some(cmd_flushall(mut ctx, p, buf, mut out)); }
-    if ctx.replay && pulse.cmd.name_is(name, "PEXPIREAT") {
-        if p.argc() != 3u64 { ctx.fail_replay(); return .Some(.Continue) }
-        let .Some(ms) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
-            ctx.fail_replay(); return .Some(.Continue)
-        }
-        if ms <= 0i64 { ctx.fail_replay(); return .Some(.Continue) }
-        let _ = ctx.db.set_expiry(p.arg(buf, 1), ms, 0)
-        return .Some(.Continue)
-    }
-    .None
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_DEL | pulse.table.C_UNLINK => cmd_del(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_EXISTS | pulse.table.C_TOUCH => cmd_exists(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_EXPIRE => cmd_expire(mut ctx, mut ses, p, buf, now, mut out, "expire", 1000, false),
+        pulse.table.C_PEXPIRE => cmd_expire(mut ctx, mut ses, p, buf, now, mut out, "pexpire", 1, false),
+        pulse.table.C_EXPIREAT => cmd_expire(mut ctx, mut ses, p, buf, now, mut out, "expireat", 1000, true),
+        pulse.table.C_PEXPIREAT => cmd_expire(mut ctx, mut ses, p, buf, now, mut out, "pexpireat", 1, true),
+        pulse.table.C_TTL => cmd_ttl(mut ctx, mut ses, p, buf, now, mut out, 1000, false),
+        pulse.table.C_PTTL => cmd_ttl(mut ctx, mut ses, p, buf, now, mut out, 1, false),
+        pulse.table.C_EXPIRETIME => cmd_ttl(mut ctx, mut ses, p, buf, now, mut out, 1000, true),
+        pulse.table.C_PEXPIRETIME => cmd_ttl(mut ctx, mut ses, p, buf, now, mut out, 1, true),
+        pulse.table.C_PERSIST => cmd_persist(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_TYPE => cmd_type(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_SELECT => cmd_select(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_SWAPDB => cmd_swapdb(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_MOVE => cmd_move(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_FLUSHDB => cmd_flush(mut ctx, mut ses, p, buf, now, mut out, false),
+        pulse.table.C_FLUSHALL => cmd_flush(mut ctx, mut ses, p, buf, now, mut out, true),
+        pulse.table.C_OBJECT_ENCODING => object_encoding(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_OBJECT_REFCOUNT => object_number(mut ctx, mut ses, p, buf, now, mut out, 1),
+        pulse.table.C_OBJECT_IDLETIME => object_number(mut ctx, mut ses, p, buf, now, mut out, 0),
+        pulse.table.C_OBJECT_FREQ => object_freq(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_OBJECT_HELP => object_help(mut ctx, mut ses, p, buf, now, mut out),
+        _ => return .None,
+    })
 }
 
 @inline(always)
-fn cmd_del(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let argc = p.argc()
-    if argc < 2u64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_arity(mut out, "del")
-        return .Continue
-    }
-    let removed: u64 = 0
-    let i: u64 = 1
-    while i < argc {
+fn cmd_del(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let removed: i64 = 0
+    for i in 1..p.argc() {
         let k = p.arg(buf, i)
         if ctx.db.remove(k, now) {
             removed += 1
             ctx.changed(k)
+            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
         }
-        i += 1
     }
-    if !ctx.replay {
-        pulse.resp.integer(mut out, removed.to_i64())
-    }
+    pulse.resp.integer(mut out, removed)
     .Continue
 }
 
 @inline(always)
-fn cmd_exists(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    let argc = p.argc()
-    if argc < 2u64 {
-        pulse.cmd.reply_arity(mut out, "exists")
-        return .Continue
-    }
-    let count: u64 = 0
-    let i: u64 = 1
-    while i < argc {
+fn cmd_exists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let count: i64 = 0
+    for i in 1..p.argc() {
         if ctx.db.find(p.arg(buf, i), now) is .Some(_) { count += 1 }
-        i += 1
     }
-    pulse.resp.integer(mut out, count.to_i64())
+    pulse.resp.integer(mut out, count)
     .Continue
 }
 
-@inline(always)
-fn cmd_ttl(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 2u64 {
-        pulse.cmd.reply_arity(mut out, "ttl")
-        return .Continue
-    }
-    let e = ctx.db.expiry(p.arg(buf, 1), now)
-    if e is .None {
-        pulse.resp.integer(mut out, -2)
-    } else if e is .Some(ms) {
-        if ms == 0 {
-            pulse.resp.integer(mut out, -1)
+/// The TTL family: in units of `unit` ms, and the time itself rather than what is left with `at`.
+fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, unit: i64, at: bool) -> pulse.cmd.Action {
+    let reply: i64 = match ctx.db.expiry(p.arg(buf, 1), now) {
+        .None => -2,
+        .Some(ms) => if ms == 0 {
+            -1
+        } else if at {
+            ms / unit
         } else {
-            let ms_left = ms.checked_sub(now) ?? 0i64
-            let ttl = if ms_left >= 0i64 {
-                let q = ms_left / 1000i64
-                let r = ms_left % 1000i64
-                if r >= 500i64 { q + 1i64 } else { q }
-            } else {
-                (ms_left + 500i64) / 1000i64
-            }
-            pulse.resp.integer(mut out, ttl)
-        }
+            // Rounded to the nearest unit, as Redis does.
+            (ms - now) / unit + (if (ms - now) % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
+        },
     }
+    pulse.resp.integer(mut out, reply)
     .Continue
 }
 
-@inline(always)
-fn cmd_persist(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if p.argc() != 2u64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_arity(mut out, "persist")
-        return .Continue
-    }
+fn cmd_persist(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 1)
-    if ctx.replay {
-        let _ = ctx.db.set_expiry(k, 0, 0)
-        return .Continue
-    }
-    let old_ms = ctx.db.expiry(k, now) ?? 0i64
-    if old_ms == 0i64 {
-        pulse.resp.integer(mut out, 0)
-        return .Continue
-    }
-    if ctx.db.set_expiry(k, 0, now) {
+    let had = (ctx.db.expiry(k, now) ?? 0) != 0
+    if had {
+        let _ = ctx.db.set_expiry(k, 0, now)
         ctx.changed(k)
-        pulse.resp.integer(mut out, 1)
-    } else {
-        pulse.resp.integer(mut out, 0)
+        ctx.event(pulse.ctx.EV_GENERIC, "persist", k)
     }
+    pulse.resp.integer(mut out, if had { 1 } else { 0 })
     .Continue
 }
 
-@inline(always)
-fn cmd_expire(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
+/// When a time argument counted in `unit` ms falls, or `.None` when it is out of range. It counts
+/// from `now` unless it is `at` a fixed time.
+fn when(n: i64, unit: i64, at: bool, now: i64) -> Option<i64> {
+    let ms = try { n.checked_mul(unit)? } catch { std.Overflow { .. } => return .None }
+    if at { return .Some(ms) }
+    pulse.cmd.expire_ms_after(ms, now)
+}
+
+/// The EXPIRE family.
+fn cmd_expire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, name: str, unit: i64, at: bool) -> pulse.cmd.Action {
     let argc = p.argc()
-    if argc < 3u64 {
-        pulse.cmd.reply_arity(mut out, "expire")
-        return .Continue
-    }
     let nx = false
     let xx = false
     let gt = false
@@ -144,27 +107,29 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
         else if pulse.cmd.name_is(o, "GT") { gt = true }
         else if pulse.cmd.name_is(o, "LT") { lt = true }
         else {
-            pulse.cmd.reply_unsupported_option(mut out, o)
-            return .Continue
+            return pulse.cmd.reply_unsupported_option(mut out, o)
         }
         i += 1
     }
     if nx && (xx || gt || lt) {
-        pulse.cmd.reply_expire_nx(mut out)
-        return .Continue
+        return pulse.cmd.reply_expire_nx(mut out)
     }
     if gt && lt {
-        pulse.cmd.reply_expire_gtlt(mut out)
+        return pulse.cmd.reply_expire_gtlt(mut out)
+    }
+    let .Some(n) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
+        return pulse.cmd.reply_not_integer(mut out)
+    }
+    let .Some(expire_ms) = when(n, unit, at, now) else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR invalid expire time in '")
+        b.push_str(name)
+        b.push_str("' command")
+        pulse.resp.error(mut out, b.view_of())
         return .Continue
     }
-    let .Some(secs) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
-        pulse.cmd.reply_not_integer(mut out)
-        return .Continue
-    }
-    let .Some(expire_ms) = pulse.cmd.expire_secs(secs, now) else {
-        pulse.cmd.reply_expire_expire(mut out)
-        return .Continue
-    }
+    let past = expire_ms <= now
+    if ctx.replay && (!at || past) { return pulse.cmd.reply_syntax(mut out) }
     let k = p.arg(buf, 1)
     let .Some(old) = ctx.db.expiry(k, now) else {
         pulse.resp.integer(mut out, 0)
@@ -179,24 +144,25 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
         return .Continue
     }
     if gt {
-        if old == 0i64 || secs <= 0i64 || expire_ms <= old {
+        if old == 0i64 || expire_ms <= old {
             pulse.resp.integer(mut out, 0)
             return .Continue
         }
     }
     if lt {
-        if old != 0i64 && secs > 0i64 && expire_ms >= old {
+        if old != 0i64 && expire_ms >= old {
             pulse.resp.integer(mut out, 0)
             return .Continue
         }
     }
-    if secs <= 0i64 {
+    if past {
         if ctx.db.remove(k, now) {
             ctx.prop_start()
             ctx.prop_array(2)
             ctx.prop_bulk("DEL")
             ctx.prop_bulk(k)
             ctx.changed(k)
+            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
             pulse.resp.integer(mut out, 1)
         } else {
             pulse.resp.integer(mut out, 0)
@@ -210,6 +176,7 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
         ctx.prop_bulk(k)
         ctx.prop_i64(expire_ms)
         ctx.changed(k)
+        ctx.event(pulse.ctx.EV_GENERIC, "expire", k)
         pulse.resp.integer(mut out, 1)
     } else {
         pulse.resp.integer(mut out, 0)
@@ -217,62 +184,27 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
     .Continue
 }
 
-@inline(always)
-fn cmd_flushdb(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let argc = p.argc()
-    let bad = argc > 2u64 || (argc == 2u64 && !(pulse.cmd.name_is(p.arg(buf, 1), "ASYNC") || pulse.cmd.name_is(p.arg(buf, 1), "SYNC")))
-    if bad {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_syntax(mut out)
-        return .Continue
+fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, all: bool) -> pulse.cmd.Action {
+    if p.argc() > 2 || (p.argc() == 2 && !pulse.cmd.name_is(p.arg(buf, 1), "ASYNC") && !pulse.cmd.name_is(p.arg(buf, 1), "SYNC")) {
+        return pulse.cmd.reply_syntax(mut out)
     }
-    if ctx.replay {
-        ctx.db.flush()
-        return .Continue
-    }
-    let had = ctx.db.len() > 0u64
-    let dbi = ctx.db.active
-    ctx.db.flush()
-    if had {
-        ctx.prop_default = true
-        ctx.has_override = false
-        ctx.dirty += 1
-        ctx.watch_all_db(dbi)
-    }
-    pulse.resp.simple(mut out, "OK")
-    .Continue
-}
-
-fn cmd_flushall(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let argc = p.argc()
-    let bad = argc > 2u64 || (argc == 2u64 && !(pulse.cmd.name_is(p.arg(buf, 1), "ASYNC") || pulse.cmd.name_is(p.arg(buf, 1), "SYNC")))
-    if bad {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_syntax(mut out)
-        return .Continue
-    }
-    if ctx.replay {
-        ctx.db.flush_all()
-        return .Continue
-    }
-    let had = ctx.db.any_keys()
-    ctx.db.flush_all()
-    if had {
-        ctx.prop_default = true
-        ctx.has_override = false
-        ctx.dirty += 1
+    let had = if all { ctx.db.any_keys() } else { ctx.db.len() > 0 }
+    if all {
         ctx.watch_everything()
+        ctx.db.flush_all()
+    } else {
+        ctx.watch_all_db(ctx.db.active)
+        ctx.db.flush()
+    }
+    if had {
+        ctx.prop_default = true
+        ctx.dirty += 1
     }
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
 
-fn cmd_type(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 2u64 {
-        pulse.cmd.reply_arity(mut out, "type")
-        return .Continue
-    }
+fn cmd_type(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     if ctx.db.kind_of(p.arg(buf, 1), now) is .Some(k) {
         pulse.resp.simple(mut out, pulse.db.kind_name(k))
     } else {
@@ -281,61 +213,51 @@ fn cmd_type(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, m
     .Continue
 }
 
-fn cmd_object(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    let sub = p.arg(buf, 1)
-    if pulse.cmd.name_is(sub, "ENCODING") {
-        let k = p.arg(buf, 2)
-        let enc = ctx.db.encoding(
-            k, now,
-            ctx.config_u64(b"hash-max-listpack-entries"),
-            ctx.config_u64(b"hash-max-listpack-value"),
-            ctx.config_u64(b"set-max-intset-entries"),
-            ctx.config_u64(b"set-max-listpack-entries"),
-            ctx.config_u64(b"set-max-listpack-value"),
-            ctx.config_u64(b"zset-max-listpack-entries"),
-            ctx.config_u64(b"zset-max-listpack-value"),
-        )
-        if enc is .Some(e) {
-            pulse.resp.bulk(mut out, e)
-        } else {
-            pulse.resp.null_bulk_resp(mut out, ses.resp)
-        }
+fn object_encoding(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let k = p.arg(buf, 2)
+    let enc = ctx.db.encoding(
+        k, now,
+        ctx.config_u64(b"hash-max-listpack-entries"),
+        ctx.config_u64(b"hash-max-listpack-value"),
+        ctx.config_u64(b"set-max-intset-entries"),
+        ctx.config_u64(b"set-max-listpack-entries"),
+        ctx.config_u64(b"set-max-listpack-value"),
+        ctx.config_u64(b"zset-max-listpack-entries"),
+        ctx.config_u64(b"zset-max-listpack-value"),
+    )
+    if enc is .Some(e) {
+        pulse.resp.bulk(mut out, e)
+    } else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+    }
+    .Continue
+}
+
+fn object_number(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, n: i64) -> pulse.cmd.Action {
+    if ctx.db.find(p.arg(buf, 2), now) is .Some(_) {
+        pulse.resp.integer(mut out, n)
+    } else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+    }
+    .Continue
+}
+
+fn object_freq(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let k = p.arg(buf, 2)
+    if ctx.db.kind_of(k, now) is .None {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
-    if pulse.cmd.name_is(sub, "REFCOUNT") {
-        let k = p.arg(buf, 2)
-        if ctx.db.kind_of(k, now) is .Some(_) {
-            pulse.resp.integer(mut out, 1)
-        } else {
-            pulse.resp.null_bulk_resp(mut out, ses.resp)
-        }
-        return .Continue
+    let pol = ctx.config_get(b"maxmemory-policy") ?? "noeviction"
+    if !pulse.ctx.str_eq_ci(pol, "allkeys-lfu") && !pulse.ctx.str_eq_ci(pol, "volatile-lfu") {
+        pulse.resp.error(mut out, "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
+    } else {
+        pulse.resp.integer(mut out, 5)
     }
-    if pulse.cmd.name_is(sub, "IDLETIME") {
-        let k = p.arg(buf, 2)
-        if ctx.db.kind_of(k, now) is .Some(_) {
-            pulse.resp.integer(mut out, 0)
-        } else {
-            pulse.resp.null_bulk_resp(mut out, ses.resp)
-        }
-        return .Continue
-    }
-    if pulse.cmd.name_is(sub, "FREQ") {
-        let k = p.arg(buf, 2)
-        if ctx.db.kind_of(k, now) is .None {
-            pulse.resp.null_bulk_resp(mut out, ses.resp)
-            return .Continue
-        }
-        let pol = ctx.config_get(b"maxmemory-policy") ?? "noeviction"
-        if !pulse.ctx.str_eq_ci(pol, "allkeys-lfu") && !pulse.ctx.str_eq_ci(pol, "volatile-lfu") {
-            pulse.resp.error(mut out, "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.")
-        } else {
-            pulse.resp.integer(mut out, 5)
-        }
-        return .Continue
-    }
-    // HELP
+    .Continue
+}
+
+fn object_help(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let lines: Vec<str> = [
         "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         "ENCODING <key>",
@@ -358,109 +280,64 @@ fn cmd_object(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     .Continue
 }
 
-fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> Option<pulse.cmd.Action> {
-    if p.argc() != 2u64 {
-        if ctx.replay { ctx.fail_replay(); return .Some(.Continue) }
-        pulse.cmd.reply_arity(mut out, "select")
-        return .Some(.Continue)
-    }
+fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let .Some(n) = pulse.cmd.parse_int(p.arg(buf, 1)) else {
-        if ctx.replay { ctx.fail_replay(); return .Some(.Continue) }
-        pulse.cmd.reply_not_integer(mut out)
-        return .Some(.Continue)
+        return pulse.cmd.reply_not_integer(mut out)
     }
     if n < 0i64 || n.to_u64() >= ctx.db.databases {
-        if ctx.replay { ctx.fail_replay(); return .Some(.Continue) }
         pulse.resp.error(mut out, "ERR DB index is out of range")
-        return .Some(.Continue)
+        return .Continue
     }
     let dbi = n.to_u64()
-    let old = ses.db
-    ses.db = dbi
-    let _ = ctx.db.use_db(dbi)
-    if !ctx.replay {
-        if dbi != old && ctx.db.journaling {
-            ctx.prop_start()
-            ctx.prop_array(2)
-            ctx.prop_bulk("SELECT")
-            let b = std.bytes.Bytes.new()
-            b.push_u64(dbi)
-            pulse.resp.bulk(mut ctx.override, b.view_of())
-        }
+    if dbi != ses.db {
+        ses.db = dbi
+        let _ = ctx.db.use_db(dbi)
         ctx.update_client(ses)
-        pulse.resp.simple(mut out, "OK")
     }
-    .Some(.Continue)
+    pulse.resp.simple(mut out, "OK")
+    .Continue
 }
 
-fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let argc = p.argc()
-    if argc != 3u64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_arity(mut out, "swapdb")
-        return .Continue
-    }
+fn cmd_swapdb(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let a_opt = pulse.cmd.parse_int(p.arg(buf, 1))
     if a_opt is .None {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.resp.error(mut out, "ERR invalid first DB index")
-        return .Continue
+        return pulse.cmd.fail_with(mut out, "ERR invalid first DB index")
     }
     let b_opt = pulse.cmd.parse_int(p.arg(buf, 2))
     if b_opt is .None {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.resp.error(mut out, "ERR invalid second DB index")
-        return .Continue
+        return pulse.cmd.fail_with(mut out, "ERR invalid second DB index")
     }
     let a = a_opt ?? 0i64
     let b = b_opt ?? 0i64
     if a < 0i64 || b < 0i64 || a.to_u64() >= ctx.db.databases || b.to_u64() >= ctx.db.databases {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.resp.error(mut out, "ERR DB index is out of range")
-        return .Continue
+        return pulse.cmd.fail_with(mut out, "ERR DB index is out of range")
     }
     let _ = ctx.db.swap_db(a.to_u64(), b.to_u64())
-    if !ctx.replay {
-        ctx.prop_default = true
-        ctx.has_override = false
-        ctx.dirty += 1
-        ctx.watch_all_db(a.to_u64())
-        ctx.watch_all_db(b.to_u64())
-        pulse.resp.simple(mut out, "OK")
-    }
+    ctx.prop_default = true
+    ctx.dirty += 1
+    ctx.watch_all_db(a.to_u64())
+    ctx.watch_all_db(b.to_u64())
+    pulse.resp.simple(mut out, "OK")
     .Continue
 }
 
-fn cmd_move(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let argc = p.argc()
-    if argc != 3u64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_arity(mut out, "move")
-        return .Continue
-    }
+fn cmd_move(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let .Some(dst) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_not_integer(mut out)
-        return .Continue
+        return pulse.cmd.reply_not_integer(mut out)
     }
     if dst < 0i64 || dst.to_u64() >= ctx.db.databases {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.resp.error(mut out, "ERR DB index is out of range")
-        return .Continue
+        return pulse.cmd.fail_with(mut out, "ERR DB index is out of range")
     }
     let k = p.arg(buf, 1)
     let res = ctx.db.move_key(k, dst.to_u64(), now)
-    if ctx.replay {
-        if res != .Moved { ctx.fail_replay() }
-        return .Continue
-    }
     if res == .SameDb {
-        pulse.resp.error(mut out, "ERR source and destination objects are the same")
-        return .Continue
+        return pulse.cmd.fail_with(mut out, "ERR source and destination objects are the same")
     }
     if res == .Moved {
         ctx.changed(k)
         ctx.watch_key_db(dst.to_u64(), k)
+        ctx.event(pulse.ctx.EV_GENERIC, "move_from", k)
+        ctx.event_in(dst.to_u64(), pulse.ctx.EV_GENERIC, "move_to", k)
         pulse.resp.integer(mut out, 1)
     } else {
         pulse.resp.integer(mut out, 0)

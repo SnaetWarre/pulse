@@ -153,11 +153,8 @@ pub struct Ctx {
     pub loading: bool = false
     pub shutdown: bool = false
     pub requirepass: str = ""
-    pub replay_failed: bool = false
     pub override: std.bytes.Bytes = std.bytes.Bytes.new()
     pub current_cmd: str = ""
-    pub current_event: str = ""
-    pub current_event_class: u32 = 0
     /// Keyspace events emitted since the last drain.
     pub event_count: u64 = 0
 }
@@ -375,9 +372,6 @@ pub fn Ctx.remove_blocked(mut ctx: Ctx, sid: u64) {
     ctx.ready_blocked = move keep
 }
 
-/// Marks the current replay attempt as rejected.
-pub fn Ctx.fail_replay(mut ctx: Ctx) { ctx.replay_failed = true }
-
 /// Marks watches on one key in database `db` dirty.
 pub fn Ctx.watch_key_db(mut ctx: Ctx, db: u64, key: [u8]) {
     for i in 0..ctx.watches.len() {
@@ -412,7 +406,6 @@ priv fn Ctx.changed_slow(mut ctx: Ctx, key: [u8]) {
             }
         }
     }
-    if ctx.notify_flags != 0u32 { ctx.emit_event(key) }
 }
 
 fn BlockedEntry.has_key(b: BlockedEntry, key: [u8]) -> bool {
@@ -422,15 +415,30 @@ fn BlockedEntry.has_key(b: BlockedEntry, key: [u8]) -> bool {
     false
 }
 
-/// Emits a keyspace/keyevent notification when CONFIG notify-keyspace-events asks for it.
-/// Delivery to pub/sub clients is queued in `ctx.pushes` for the server loop.
-pub fn Ctx.emit_event(mut ctx: Ctx, key: [u8]) {
+/// Classes of keyspace events, as in `notify-keyspace-events`.
+pub const EV_GENERIC: u32 = 4
+pub const EV_STRING: u32 = 8
+pub const EV_LIST: u32 = 16
+pub const EV_SET: u32 = 32
+pub const EV_HASH: u32 = 64
+pub const EV_ZSET: u32 = 128
+pub const EV_EXPIRED: u32 = 256
+pub const EV_EVICTED: u32 = 512
+pub const EV_STREAM: u32 = 1024
+
+/// Tells keyspace-event subscribers that `ev` happened to `key`. Costs one test while they are off.
+@inline(always)
+pub fn Ctx.event(mut ctx: Ctx, class: u32, ev: str, key: [u8]) {
+    if ctx.notify_flags & class != 0 { ctx.emit_event(ctx.db.active, ev, key) }
+}
+
+/// Like `event`, for a key in database `db`.
+pub fn Ctx.event_in(mut ctx: Ctx, db: u64, class: u32, ev: str, key: [u8]) {
+    if ctx.notify_flags & class != 0 { ctx.emit_event(db, ev, key) }
+}
+
+priv fn Ctx.emit_event(mut ctx: Ctx, dbi: u64, ev: str, key: [u8]) {
     let f = ctx.notify_flags
-    if f == 0u32 { return }
-    if (f & ctx.current_event_class) == 0u32 { return }
-    let ev = ctx.current_event
-    if ev.len == 0 { return }
-    let dbi = ctx.db.active
     let db_text = std.bytes.Bytes.new()
     db_text.push_u64(dbi)
     let dbs = db_text.to_str() ?? "0"
@@ -579,51 +587,6 @@ priv fn glob_match_bytes(pat: [u8], text: [u8]) -> bool {
     }
     while pi < pat.len() && pat[pi] == 42u8 { pi += 1 }
     pi == pat.len()
-}
-
-/// Sets the keyspace event name and class for the current command.
-pub fn Ctx.set_event(mut ctx: Ctx, name: [u8]) {
-    if ctx.notify_flags == 0u32 { return }
-    if name_is(name, "INCR") { ctx.current_event = "incrby"; ctx.current_event_class = 8u32; return }
-    if name_is(name, "DECR") { ctx.current_event = "decrby"; ctx.current_event_class = 8u32; return }
-    if name_is(name, "SETEX") || name_is(name, "PSETEX") || name_is(name, "SETNX") || name_is(name, "GETSET") {
-        ctx.current_event = "set"; ctx.current_event_class = 8u32; return
-    }
-    if name_is(name, "GETDEL") { ctx.current_event = "del"; ctx.current_event_class = 4u32; return }
-    if name_is(name, "BLPOP") || name_is(name, "BLMPOP") || name_is(name, "BLMOVE") {
-        ctx.current_event = "lpop"; ctx.current_event_class = 16u32; return
-    }
-    if name_is(name, "BRPOP") { ctx.current_event = "rpop"; ctx.current_event_class = 16u32; return }
-    // Lowercase the command name; the family is inferred from the command group below.
-    let b = std.bytes.Bytes.with_capacity(name.len())
-    for i in 0..name.len() {
-        let c = name[i]
-        let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
-        b.push_byte(lc)
-    }
-    ctx.current_event = b.to_str() ?? ""
-    // Class by command family; unknown families count as generic.
-    if name_is(name, "LPUSH") || name_is(name, "RPUSH") || name_is(name, "LPOP") || name_is(name, "RPOP")
-        || name_is(name, "BLPOP") || name_is(name, "BRPOP") || name_is(name, "BLMOVE") || name_is(name, "BLMPOP")
-        || name_is(name, "LMPOP") || name_is(name, "LMOVE") || name_is(name, "RPOPLPUSH") || name_is(name, "LINSERT")
-        || name_is(name, "LSET") || name_is(name, "LREM") || name_is(name, "LTRIM") {
-        ctx.current_event_class = 16u32
-    } else if name_is(name, "HSET") || name_is(name, "HDEL") || name_is(name, "HINCRBY") || name_is(name, "HINCRBYFLOAT") {
-        ctx.current_event_class = 64u32
-    } else if name_is(name, "SADD") || name_is(name, "SREM") || name_is(name, "SPOP") || name_is(name, "SINTERSTORE")
-        || name_is(name, "SUNIONSTORE") || name_is(name, "SDIFFSTORE") || name_is(name, "SMOVE") {
-        ctx.current_event_class = 32u32
-    } else if name_is(name, "ZADD") || name_is(name, "ZREM") || name_is(name, "ZINCRBY") || name_is(name, "ZPOPMIN")
-        || name_is(name, "ZPOPMAX") || name_is(name, "ZRANGESTORE") {
-        ctx.current_event_class = 128u32
-    } else if name_is(name, "XADD") || name_is(name, "XDEL") || name_is(name, "XTRIM") {
-        ctx.current_event_class = 1024u32
-    } else if name_is(name, "SET") || name_is(name, "INCR") || name_is(name, "DECR") || name_is(name, "INCRBY")
-        || name_is(name, "DECRBY") || name_is(name, "APPEND") || name_is(name, "SETRANGE") || name_is(name, "INCRBYFLOAT") {
-        ctx.current_event_class = 8u32
-    } else {
-        ctx.current_event_class = 4u32
-    }
 }
 
 fn name_is(a: [u8], lit: str) -> bool {

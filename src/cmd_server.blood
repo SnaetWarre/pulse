@@ -1,25 +1,21 @@
-/// Server commands: DBSIZE, COMMAND, CONFIG, INFO, TIME, LOLWUT, SHUTDOWN.
+/// Server and introspection commands.
 namespace pulse.cmd_server
 
-@inline(always)
-pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
-    if cmd == pulse.cmd.DBSIZE { return .Some(cmd_dbsize(mut ctx, p, buf, mut out)); }
-    if pulse.cmd.name_is(name, "COMMAND") { return .Some(cmd_command(mut ctx, mut ses, p, buf, mut out)); }
-    if pulse.cmd.name_is(name, "CONFIG") { return .Some(cmd_config(mut ctx, mut ses, p, buf, mut out)); }
-    if pulse.cmd.name_is(name, "INFO") { return .Some(cmd_info(mut ctx, mut ses, p, buf, mut out)); }
-    if pulse.cmd.name_is(name, "TIME") { return .Some(cmd_time(mut ctx, mut ses, p, buf, mut out)); }
-    if pulse.cmd.name_is(name, "LOLWUT") { return .Some(cmd_lolwut(mut ctx, p, buf, mut out)); }
-    if pulse.cmd.name_is(name, "SHUTDOWN") { return .Some(cmd_shutdown(mut ctx, p, buf, mut out)); }
-    .None
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match pulse.table.TOP[id].to_u64() {
+        pulse.table.C_DBSIZE => cmd_dbsize(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_COMMAND => cmd_command(mut ctx, mut ses, p, buf, now, mut out, id),
+        pulse.table.C_CONFIG => cmd_config(mut ctx, mut ses, p, buf, now, mut out, id),
+        pulse.table.C_INFO => cmd_info(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_TIME => cmd_time(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_LOLWUT => cmd_lolwut(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_SHUTDOWN => cmd_shutdown(mut ctx, mut ses, p, buf, now, mut out),
+        _ => return .None,
+    })
 }
 
 @inline(always)
-fn cmd_dbsize(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 1u64 {
-        pulse.cmd.reply_arity(mut out, "dbsize")
-        return .Continue
-    }
+fn cmd_dbsize(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     pulse.resp.integer(mut out, ctx.db.len().to_i64())
     .Continue
 }
@@ -503,8 +499,7 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
     }
 }
 
-fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
+fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc == 1u64 {
         pulse.resp.array(mut out, pulse.table.TOP_COUNT)
@@ -549,10 +544,9 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
             if pulse.cmd.name_is(kind, "MODULE") { mode = 1 }
             else if pulse.cmd.name_is(kind, "ACLCAT") { mode = 2 }
             else if pulse.cmd.name_is(kind, "PATTERN") { mode = 3 }
-            else { pulse.cmd.reply_syntax(mut out); return .Continue }
+            else { return pulse.cmd.reply_syntax(mut out) }
         } else {
-            pulse.cmd.reply_syntax(mut out)
-            return .Continue
+            return pulse.cmd.reply_syntax(mut out)
         }
         let aclbit: u32 = 0
         if mode == 2u8 {
@@ -666,7 +660,7 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         for i in 0..lines.len() { pulse.resp.simple_str(mut out, lines[i]) }
         return .Continue
     }
-    pulse.cmd.unsupported_sub(mut out, "command", sub)
+    pulse.cmd.unsupported(mut out, id)
     .Continue
 }
 
@@ -737,12 +731,11 @@ fn default_is_int(name: [u8]) -> bool {
     false
 }
 
-fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
+fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> pulse.cmd.Action {
     let argc = p.argc()
     let sub = p.arg(buf, 1)
     if pulse.cmd.name_is(sub, "GET") {
-        if argc < 3u64 { pulse.cmd.reply_arity(mut out, "config|get"); return .Continue }
+        if argc < 3u64 { return pulse.cmd.reply_arity(mut out, "config|get") }
         let out_names: Vec<str> = []
         let out_vals: Vec<str> = []
         let seen: Vec<str> = []
@@ -779,8 +772,7 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     if pulse.cmd.name_is(sub, "SET") {
         if argc < 4u64 || (argc - 2u64) % 2u64 != 0u64 {
-            pulse.cmd.reply_syntax(mut out)
-            return .Continue
+            return pulse.cmd.reply_syntax(mut out)
         }
         let i: u64 = 2
         while i < argc {
@@ -801,8 +793,7 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                     || pulse.cmd.name_is(pval, "allkeys-lfu") || pulse.cmd.name_is(pval, "allkeys-random")
                     || pulse.cmd.name_is(pval, "allkeys-lrm") || pulse.cmd.name_is(pval, "noeviction")
                 if !ok {
-                    pulse.resp.error(mut out, "ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction")
-                    return .Continue
+                    return pulse.cmd.fail_with(mut out, "ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction")
                 }
             }
             if pulse.cmd.name_is(pname, "databases") || pulse.cmd.name_is(pname, "daemonize")
@@ -880,8 +871,7 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         return .Continue
     }
     if pulse.cmd.name_is(sub, "REWRITE") {
-        pulse.resp.error(mut out, "ERR The server is running without a config file")
-        return .Continue
+        return pulse.cmd.fail_with(mut out, "ERR The server is running without a config file")
     }
     if pulse.cmd.name_is(sub, "HELP") {
         let lines: Vec<str> = [
@@ -901,7 +891,7 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         for i in 0..lines.len() { pulse.resp.simple_str(mut out, lines[i]) }
         return .Continue
     }
-    pulse.cmd.unsupported_sub(mut out, "config", sub)
+    pulse.cmd.unsupported(mut out, id)
     .Continue
 }
 
@@ -1045,8 +1035,7 @@ fn build_info(ctx: pulse.ctx.Ctx, section: [u8]) -> Vec<u8> {
     b.into_vec()
 }
 
-fn cmd_info(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
+fn cmd_info(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc > 2u64 {
         // Multiple sections: concatenate them.
@@ -1067,9 +1056,8 @@ fn cmd_info(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     .Continue
 }
 
-fn cmd_time(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 1u64 { pulse.cmd.reply_arity(mut out, "time"); return .Continue }
+fn cmd_time(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() != 1u64 { return pulse.cmd.reply_arity(mut out, "time") }
     let us = if ctx.now_us != 0i64 { ctx.now_us } else { ctx.now_ms * 1000i64 }
     let secs = us / 1_000_000i64
     let micros = us % 1_000_000i64
@@ -1079,8 +1067,7 @@ fn cmd_time(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     .Continue
 }
 
-fn cmd_lolwut(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
+fn cmd_lolwut(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let art = "Pulse, a redis-compatible server in Blood\nRedis ver. 8.12.2\n"
     let b = std.bytes.Bytes.with_capacity(96u64)
     let version = false
@@ -1098,8 +1085,7 @@ fn cmd_lolwut(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: 
     .Continue
 }
 
-fn cmd_shutdown(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
+fn cmd_shutdown(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let i: u64 = 1
     let abort = false
     while i < p.argc() {
@@ -1107,14 +1093,12 @@ fn cmd_shutdown(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out
         if pulse.cmd.name_is(a, "ABORT") { abort = true }
         else if pulse.cmd.name_is(a, "SAVE") || pulse.cmd.name_is(a, "NOSAVE") || pulse.cmd.name_is(a, "NOW") || pulse.cmd.name_is(a, "FORCE") {
         } else {
-            pulse.cmd.reply_syntax(mut out)
-            return .Continue
+            return pulse.cmd.reply_syntax(mut out)
         }
         i += 1
     }
     if abort {
-        pulse.resp.error(mut out, "ERR No shutdown in progress.")
-        return .Continue
+        return pulse.cmd.fail_with(mut out, "ERR No shutdown in progress.")
     }
     ctx.shutdown = true
     .Close

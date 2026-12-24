@@ -1,0 +1,27 @@
+/// AUTH and ACL commands.
+namespace pulse.cmd_acl
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_AUTH => cmd_auth(mut ctx, mut ses, p, buf, now, mut out),
+        _ => return .None,
+    })
+}
+
+fn cmd_auth(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let argc = p.argc()
+    if argc != 2u64 && argc != 3u64 {
+        return pulse.cmd.reply_arity(mut out, "auth")
+    }
+    let user: [u8] = if argc == 3u64 { p.arg(buf, 1) } else { b"default" }
+    let pass: [u8] = if argc == 3u64 { p.arg(buf, 2) } else { p.arg(buf, 1) }
+    if ctx.requirepass.len == 0u64 {
+        return pulse.cmd.fail_with(mut out, "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
+    }
+    if !pulse.ctx.eq_ci(user, "default") || !pulse.ctx.bytes_eq_str(pass, ctx.requirepass) {
+        return pulse.cmd.fail_with(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
+    }
+    ses.authenticated = true
+    pulse.resp.simple(mut out, "OK")
+    .Continue
+}

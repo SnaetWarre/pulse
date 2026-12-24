@@ -6,6 +6,7 @@ Defaults to $REDIS8 or ~/.local/opt/pulse-tools/redis-8.12.2.
 """
 import json
 import os
+import random
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -65,6 +66,25 @@ def topo_order(lists):
             if indeg[b] == 0:
                 q.append(b)
     return order
+
+
+FAMILIES = ["STRING", "BITMAP", "KEYS", "LIST", "HASH", "SET", "ZSET", "GEO", "HLL", "STREAM",
+            "ARRAY", "VECTOR", "PUBSUB", "SCRIPT", "TX", "CONN", "SERVER", "ACL", "SAVE", "REPL",
+            "CLUSTER"]
+GROUPS = {"string": "STRING", "bitmap": "BITMAP", "generic": "KEYS", "list": "LIST", "hash": "HASH",
+          "set": "SET", "sorted-set": "ZSET", "geo": "GEO", "hyperloglog": "HLL", "stream": "STREAM",
+          "array": "ARRAY", "module": "VECTOR", "pubsub": "PUBSUB", "scripting": "SCRIPT",
+          "transactions": "TX", "connection": "CONN", "server": "SERVER", "cluster": "CLUSTER"}
+MOVED = {"select": "KEYS", "swapdb": "KEYS", "flushdb": "KEYS", "flushall": "KEYS",
+         "restore-asking": "KEYS", "acl": "ACL", "auth": "ACL", "save": "SAVE", "bgsave": "SAVE",
+         "bgrewriteaof": "SAVE", "lastsave": "SAVE", "backup": "SAVE", "sync": "REPL",
+         "psync": "REPL", "replconf": "REPL", "replicaof": "REPL", "slaveof": "REPL",
+         "failover": "REPL", "role": "REPL", "wait": "REPL", "waitaof": "REPL",
+         "migrate": "CLUSTER", "trimslots": "CLUSTER"}
+
+
+def family(name, group):
+    return MOVED.get(name) or GROUPS[group]
 
 
 def main():
@@ -413,6 +433,49 @@ def main():
         )
     w("]")
     w("")
+    w("/// Position of each command in `COMMANDS`, for `match`.")
+    for idx, e in enumerate(entries):
+        w("pub const C_%s: u64 = %d" % (e[0].upper().replace("|", "_").replace("-", "_"), idx))
+    w("")
+    w("/// The file that runs a command.")
+    for i, f in enumerate(FAMILIES):
+        w(f"pub const F_{f}: u8 = {i}")
+    tops = [e[0].split("|")[0] for e in entries]
+    n = len(entries)
+    # Dispatch reads these for every request, so they stay out of the large `CmdInfo`.
+    w(f"pub const FAMILY: [u8; {n}] = [" + ", ".join(
+        str(FAMILIES.index(family(t, docs_by_name[t].get("group", "")))) for t in tops) + "]")
+    w(f"pub const TOP: [u16; {n}] = [" + ", ".join(str(next(
+        i for i, e in enumerate(entries) if e[0] == t)) for t in tops) + "]")
+    w(f"pub const ARITY: [i16; {n}] = [" + ", ".join(str(e[1]) for e in entries) + "]")
+    w(f"pub const FLAGS: [u32; {n}] = [" + ", ".join(str(mask(e[2], flag_bit)) for e in entries) + "]")
+    w(f"pub const SUBS: [u8; {n}] = [" + ", ".join(str(sub_count[i]) for i in range(n)) + "]")
+    w("")
+    # Names of up to 7 letters fit in a u64. This multiplier gives each its own slot.
+    keys = {}
+    for i, e in enumerate(entries):
+        if len(e[0]) <= 7 and e[0].isalpha():
+            keys[len(e[0]) << 56 | sum(ord(c) << 8 * k for k, c in enumerate(e[0]))] = i
+    rng = random.Random(1)
+    while True:
+        magic = rng.getrandbits(64) | 1
+        spots = {(k * magic & 0xFFFFFFFFFFFFFFFF) >> 52: (k, i) for k, i in keys.items()}
+        if len(spots) == len(keys):
+            break
+    short = [0] * 4096
+    name_keys = [0] * n
+    for spot, (k, i) in spots.items():
+        short[spot] = i
+        name_keys[i] = k
+    w("/// Finds a name of up to 7 letters with one multiplication: `SHORT` has the only command it can")
+    w("/// be, and `NAME_KEYS` that command's `name_key`, 0 for a longer name.")
+    w(f"const SHORT_MAGIC: u64 = {magic}")
+    w("const SHORT: [u16; 4096] = [")
+    for i in range(0, 4096, 32):
+        w("    " + ", ".join(str(x) for x in short[i:i + 32]) + ",")
+    w("]")
+    w(f"const NAME_KEYS: [u64; {n}] = [" + ", ".join(str(x) for x in name_keys) + "]")
+    w("")
     w(f"pub const LOOKUP: [u32; {LOOKUP_N}] = [")
     for i in range(0, LOOKUP_N, 16):
         w("    " + ", ".join(str(x) for x in slots[i:i + 16]) + ",")
@@ -449,8 +512,29 @@ def main():
     w("    true")
     w("}")
     w("")
-    w("/// O(1) case-insensitive command lookup: index into COMMANDS, or None.")
-    w("pub fn lookup(name: [u8]) -> Option<u64> {")
+    w('/// Packs the first bytes of a name, `n` long and at most 7, into a u64: byte `i` lowercased in bits')
+    w("/// `8*i`, the length in the top byte. A byte that isn't a letter never packs to one.")
+    w('@inline(always)')
+    w('fn pack(w: u64, n: u64) -> u64 { (w | 0x0020_2020_2020_2020) & ((1 << (n * 8)) - 1) | n << 56 }')
+    w('')
+    w('@inline(always)')
+    w('fn find_short(key: u64) -> Option<u64> {')
+    w('    let id = SHORT[key.wrapping_mul(SHORT_MAGIC) >> 52].to_u64()')
+    w('    if NAME_KEYS[id] == key { .Some(id) } else { .None }')
+    w('}')
+    w('')
+    w("/// Case-insensitive command lookup for a request's first argument, at `at` in `buf`: its position in")
+    w('/// `COMMANDS`.')
+    w('@inline(always)')
+    w('pub fn lookup_at(buf: [u8], at: u64, n: u64) -> Option<u64> {')
+    w('    if n > 0 && n <= 7 && at + 8 <= buf.len() {')
+    w('        if find_short(pack(std.bytes.load_u64_le(buf, at), n)) is .Some(id) { return .Some(id) }')
+    w('    }')
+    w('    lookup(buf[at..at + n])')
+    w('}')
+    w('')
+    w('/// Case-insensitive command lookup: position in `COMMANDS`, or None.')
+    w('pub fn lookup(name: [u8]) -> Option<u64> {')
     w("    if name.len() == 0 { return .None }")
     w("    let h = fnv_name(name)")
     w("    let mask = LOOKUP_N - 1")

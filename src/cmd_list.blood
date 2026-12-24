@@ -42,52 +42,87 @@ fn deadline_of(t: TimeoutParse, now: i64) -> Option<i64> {
 }
 
 @inline(always)
-pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<pulse.cmd.Action> {
-    if cmd == pulse.cmd.LPUSH { return .Some(cmd_push(mut ctx, p, buf, now, mut out, true, "lpush")); }
-    if cmd == pulse.cmd.RPUSH { return .Some(cmd_push(mut ctx, p, buf, now, mut out, false, "rpush")); }
-    if cmd == pulse.cmd.LPOP { return .Some(cmd_pop(mut ctx, mut ses, p, buf, now, mut out, true, "lpop")); }
-    if cmd == pulse.cmd.RPOP { return .Some(cmd_pop(mut ctx, mut ses, p, buf, now, mut out, false, "rpop")); }
-    if cmd == pulse.cmd.LRANGE { return .Some(cmd_lrange(mut ctx, p, buf, now, mut out)); }
-    if pulse.cmd.name_is(name, "BLPOP") {
-        return .Some(cmd_bpop(mut ctx, mut ses, p, buf, now, mut out, true));
-    }
-    if pulse.cmd.name_is(name, "BRPOP") {
-        return .Some(cmd_bpop(mut ctx, mut ses, p, buf, now, mut out, false));
-    }
-    if pulse.cmd.name_is(name, "BLMOVE") {
-        return .Some(cmd_blmove(mut ctx, mut ses, p, buf, now, mut out));
-    }
-    if pulse.cmd.name_is(name, "BLMPOP") {
-        return .Some(cmd_blmpop(mut ctx, mut ses, p, buf, now, mut out));
-    }
-    .None
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
+    .Some(match id {
+        pulse.table.C_LPUSH => push(mut ctx, mut ses, p, buf, now, mut out, true)?,
+        pulse.table.C_RPUSH => push(mut ctx, mut ses, p, buf, now, mut out, false)?,
+        pulse.table.C_LPOP => pop(mut ctx, mut ses, p, buf, now, mut out, true)?,
+        pulse.table.C_RPOP => pop(mut ctx, mut ses, p, buf, now, mut out, false)?,
+        pulse.table.C_LRANGE => cmd_lrange(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_BLPOP => cmd_bpop(mut ctx, mut ses, p, buf, now, mut out, true)?,
+        pulse.table.C_BRPOP => cmd_bpop(mut ctx, mut ses, p, buf, now, mut out, false)?,
+        pulse.table.C_BLMOVE => cmd_blmove(mut ctx, mut ses, p, buf, now, mut out)?,
+        pulse.table.C_BLMPOP => cmd_blmpop(mut ctx, mut ses, p, buf, now, mut out)?,
+        _ => return .None,
+    })
+}
+
+fn note_push(mut ctx: pulse.ctx.Ctx, k: [u8], front: bool) {
+    ctx.changed(k)
+    ctx.event(pulse.ctx.EV_LIST, if front { "lpush" } else { "rpush" }, k)
+}
+
+/// Records that items were popped from the list `k`, now `left` long.
+@inline(always)
+fn note_pop(mut ctx: pulse.ctx.Ctx, k: [u8], front: bool, left: u64) {
+    ctx.changed(k)
+    ctx.event(pulse.ctx.EV_LIST, if front { "lpop" } else { "rpop" }, k)
+    if left == 0 { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
 }
 
 @inline(always)
-pub fn cmd_push(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool, cname: str) -> pulse.cmd.Action {
-    let argc = p.argc()
-    if argc < 3u64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_arity(mut out, cname)
+fn push(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let k = p.arg(buf, 1)
+    let f = ctx.db.make(k, .List, now)?
+    for i in 2..p.argc() {
+        let item = p.arg(buf, i).to_vec()
+        if front { ctx.db.lists.at[f.id].items.push_front(move item) } else { ctx.db.lists.at[f.id].items.push_back(move item) }
+    }
+    note_push(mut ctx, k, front)
+    pulse.resp.integer(mut out, ctx.db.lists.at[f.id].items.len().to_i64())
+    .Continue
+}
+
+@inline(always)
+fn pop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    if p.argc() != 2 { return pop_count(mut ctx, mut ses, p, buf, now, mut out, front)? }
+    let k = p.arg(buf, 1)
+    let .Some(f) = ctx.db.look(k, .List, now)? else {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
-    let k = p.arg(buf, 1)
-    let last: u64 = 0
-    let i: u64 = 2
-    while i < argc {
-        let item = p.arg(buf, i)
-        last = try { ctx.db.push(k, item, front, now)? } catch {
-            pulse.db.WrongType { .. } => {
-                if ctx.replay { ctx.fail_replay(); return .Continue }
-                pulse.cmd.reply_wrongtype(mut out)
-                return .Continue
-            }
-        }
-        i += 1
+    let left = pop_items(mut ctx, f, front, 1, mut out)
+    note_pop(mut ctx, k, front, left)
+    .Continue
+}
+
+/// Moves `n` items, at most as many as there are, from the list at `f` into the reply, and returns
+/// how many stay. The key goes when its list empties.
+@inline(always)
+fn pop_items(mut ctx: pulse.ctx.Ctx, f: pulse.db.Found, front: bool, n: u64, mut out: std.bytes.Bytes) -> u64 {
+    for _ in 0..n {
+        let item = if front { ctx.db.lists.at[f.id].items.pop_front() } else { ctx.db.lists.at[f.id].items.pop_back() }
+        if item is .Some(v) { pulse.resp.bulk(mut out, v.view_of()) }
     }
-    if !ctx.replay {
-        ctx.changed(k)
-        pulse.resp.integer(mut out, last.to_i64())
+    let left = ctx.db.lists.at[f.id].items.len()
+    if left == 0 { ctx.db.drop_found(f) }
+    left
+}
+
+fn pop_count(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    if p.argc() > 3 { return pulse.cmd.reply_arity(mut out, if front { "lpop" } else { "rpop" }) }
+    let k = p.arg(buf, 1)
+    let count = pulse.cmd.parse_int(p.arg(buf, 2)) ?? -1
+    if count < 0 { return pulse.cmd.reply_pop_range(mut out) }
+    let .Some(f) = ctx.db.look(k, .List, now)? else {
+        pulse.resp.null_array_resp(mut out, ses.resp)
+        return .Continue
+    }
+    let take = pulse.cmd.least(count.to_u64(), ctx.db.lists.at[f.id].items.len())
+    pulse.resp.array(mut out, take)
+    if take > 0 {
+        let left = pop_items(mut ctx, f, front, take, mut out)
+        note_pop(mut ctx, k, front, left)
     }
     .Continue
 }
@@ -97,100 +132,15 @@ fn list_len(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) -> Option<u64> fails { pu
     if maybe is .Some(l) { .Some(l.len()) } else { .None }
 }
 
-@inline(always)
-pub fn cmd_pop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool, cname: str) -> pulse.cmd.Action {
-    let argc = p.argc()
-    if argc != 2u64 && argc != 3u64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_arity(mut out, cname)
-        return .Continue
-    }
-    let k = p.arg(buf, 1)
-    if argc == 2u64 {
-        let popped = try { ctx.db.pop(k, front, now)? } catch {
-            pulse.db.WrongType { .. } => {
-                if ctx.replay { ctx.fail_replay(); return .Continue }
-                pulse.cmd.reply_wrongtype(mut out)
-                return .Continue
-            }
-        }
-        if ctx.replay { return .Continue }
-        if popped is .Some(v) {
-            ctx.changed(k)
-            pulse.resp.bulk(mut out, v.view_of())
-        } else {
-            pulse.resp.null_bulk_resp(mut out, ses.resp)
-        }
-        return .Continue
-    }
-    let .Some(c) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_pop_range(mut out)
-        return .Continue
-    }
-    if c < 0i64 {
-        if ctx.replay { ctx.fail_replay(); return .Continue }
-        pulse.cmd.reply_pop_range(mut out)
-        return .Continue
-    }
-    let count_u = c.to_u64()
-    let total = try { list_len(mut ctx, k, now)? } catch {
-        pulse.db.WrongType { .. } => {
-            if ctx.replay { ctx.fail_replay(); return .Continue }
-            pulse.cmd.reply_wrongtype(mut out)
-            return .Continue
-        }
-    }
-    let .Some(len) = total else {
-        if ctx.replay { return .Continue }
-        pulse.resp.null_array_resp(mut out, ses.resp)
-        return .Continue
-    }
-    let take: u64 = if count_u < len { count_u } else { len }
-    if ctx.replay {
-        let j: u64 = 0
-        while j < take {
-            let _ = ctx.db.pop(k, front, now) ?? .None
-            j += 1
-        }
-        return .Continue
-    }
-    pulse.resp.array(mut out, take)
-    let j: u64 = 0
-    while j < take {
-        let item = ctx.db.pop(k, front, now) ?? .None
-        if item is .Some(v) {
-            pulse.resp.bulk(mut out, v.view_of())
-        } else {
-            pulse.resp.null_bulk(mut out)
-        }
-        j += 1
-    }
-    if take > 0u64 { ctx.changed(k) }
-    .Continue
-}
-
-fn cmd_lrange(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 4u64 {
-        pulse.cmd.reply_arity(mut out, "lrange")
-        return .Continue
-    }
+fn cmd_lrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let .Some(start) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
-        pulse.cmd.reply_not_integer(mut out)
-        return .Continue
+        return pulse.cmd.reply_not_integer(mut out)
     }
     let .Some(stop) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
-        pulse.cmd.reply_not_integer(mut out)
-        return .Continue
+        return pulse.cmd.reply_not_integer(mut out)
     }
     let k = p.arg(buf, 1)
-    let maybe = try { ctx.db.list(k, now)? } catch {
-        pulse.db.WrongType { .. } => {
-            pulse.cmd.reply_wrongtype(mut out)
-            return .Continue
-        }
-    }
+    let maybe = ctx.db.list(k, now)?
     if maybe is .Some(list) {
         let n = list.len().to_i64()
         let floor = 0i64 - n
@@ -222,13 +172,8 @@ fn cmd_lrange(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
     .Continue
 }
 
-fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
+fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
-    if argc < 3u64 {
-        pulse.cmd.reply_arity(mut out, if front { "blpop" } else { "brpop" })
-        return .Continue
-    }
     let t = parse_timeout(p.arg(buf, argc - 1u64))
     if t == .Bad || t == .Negative {
         timeout_error(mut out, t)
@@ -238,22 +183,13 @@ fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let i: u64 = 1
     while i < last_key {
         let k = p.arg(buf, i)
-        let l = try { ctx.db.list(k, now)? } catch {
-            pulse.db.WrongType { .. } => {
-                pulse.cmd.reply_wrongtype(mut out)
-                return .Continue
-            }
-        }
+        let l = ctx.db.list(k, now)?
         if l is .Some(list) {
             if list.len() > 0u64 {
-                let item = try { ctx.db.pop(k, front, now)? } catch {
-                    pulse.db.WrongType { .. } => {
-                        pulse.cmd.reply_wrongtype(mut out)
-                        return .Continue
-                    }
-                }
+                let left = list.len() - 1
+                let item = ctx.db.pop(k, front, now)?
                 if item is .Some(v) {
-                    ctx.changed(k)
+                    note_pop(mut ctx, k, front, left)
                     ctx.prop_start()
                     ctx.prop_array(2)
                     if front { ctx.prop_bulk("LPOP") } else { ctx.prop_bulk("RPOP") }
@@ -287,23 +223,16 @@ fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     .Continue
 }
 
-fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
-    if p.argc() != 6u64 {
-        pulse.cmd.reply_arity(mut out, "blmove")
-        return .Continue
-    }
+fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let src = p.arg(buf, 1)
     let dst = p.arg(buf, 2)
     let from = p.arg(buf, 3)
     let to = p.arg(buf, 4)
     if !(pulse.cmd.name_is(from, "LEFT") || pulse.cmd.name_is(from, "RIGHT")) {
-        pulse.cmd.reply_syntax(mut out)
-        return .Continue
+        return pulse.cmd.reply_syntax(mut out)
     }
     if !(pulse.cmd.name_is(to, "LEFT") || pulse.cmd.name_is(to, "RIGHT")) {
-        pulse.cmd.reply_syntax(mut out)
-        return .Continue
+        return pulse.cmd.reply_syntax(mut out)
     }
     let t = parse_timeout(p.arg(buf, 5))
     if t == .Bad || t == .Negative {
@@ -312,37 +241,17 @@ fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     let from_left = pulse.cmd.name_is(from, "LEFT")
     let to_left = pulse.cmd.name_is(to, "LEFT")
-    let src_len = try { list_len(mut ctx, src, now)? } catch {
-        pulse.db.WrongType { .. } => {
-            pulse.cmd.reply_wrongtype(mut out)
-            return .Continue
-        }
-    }
+    let src_len = list_len(mut ctx, src, now)?
     if src_len is .Some(n) && n > 0u64 {
         if !src.eq(dst) {
-            let dst_ok = try { ctx.db.list(dst, now)? } catch {
-                pulse.db.WrongType { .. } => {
-                    pulse.cmd.reply_wrongtype(mut out)
-                    return .Continue
-                }
-            }
+            let dst_ok = ctx.db.list(dst, now)?
             let _ = dst_ok
         }
-        let popped = try { ctx.db.pop(src, from_left, now)? } catch {
-            pulse.db.WrongType { .. } => {
-                pulse.cmd.reply_wrongtype(mut out)
-                return .Continue
-            }
-        }
+        let popped = ctx.db.pop(src, from_left, now)?
         if popped is .Some(v) {
-            let _ = try { ctx.db.push(dst, v.view_of(), to_left, now)? } catch {
-                pulse.db.WrongType { .. } => {
-                    pulse.cmd.reply_wrongtype(mut out)
-                    return .Continue
-                }
-            }
-            ctx.changed(src)
-            if !src.eq(dst) { ctx.changed(dst) }
+            let _ = ctx.db.push(dst, v.view_of(), to_left, now)?
+            note_push(mut ctx, dst, to_left)
+            note_pop(mut ctx, src, from_left, if src.eq(dst) { n } else { n - 1 })
             ctx.prop_start()
             ctx.prop_array(2)
             if from_left { ctx.prop_bulk("LPOP") } else { ctx.prop_bulk("RPOP") }
@@ -371,77 +280,56 @@ fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     .Continue
 }
 
-fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.replay { ctx.fail_replay(); return .Continue }
+fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
-    if argc < 5u64 {
-        pulse.cmd.reply_arity(mut out, "blmpop")
-        return .Continue
-    }
     let t = parse_timeout(p.arg(buf, 1))
     if t == .Bad || t == .Negative {
         timeout_error(mut out, t)
         return .Continue
     }
     let .Some(nk) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
-        pulse.cmd.reply_not_integer(mut out)
-        return .Continue
+        return pulse.cmd.reply_not_integer(mut out)
     }
     if nk <= 0i64 {
-        pulse.resp.error(mut out, "ERR numkeys should be greater than 0")
-        return .Continue
+        return pulse.cmd.fail_with(mut out, "ERR numkeys should be greater than 0")
     }
     let numkeys = nk.to_u64()
     let after_keys = 3u64 + numkeys
     if argc != after_keys + 1u64 && argc != after_keys + 3u64 {
-        pulse.cmd.reply_syntax(mut out)
-        return .Continue
+        return pulse.cmd.reply_syntax(mut out)
     }
     let dir = p.arg(buf, after_keys)
     if !(pulse.cmd.name_is(dir, "LEFT") || pulse.cmd.name_is(dir, "RIGHT")) {
-        pulse.cmd.reply_syntax(mut out)
-        return .Continue
+        return pulse.cmd.reply_syntax(mut out)
     }
     let left = pulse.cmd.name_is(dir, "LEFT")
     let mut_count: u64 = 1
     if argc == after_keys + 3u64 {
         if !pulse.cmd.name_is(p.arg(buf, after_keys + 1u64), "COUNT") {
-            pulse.cmd.reply_syntax(mut out)
-            return .Continue
+            return pulse.cmd.reply_syntax(mut out)
         }
         let .Some(c) = pulse.cmd.parse_int(p.arg(buf, after_keys + 2u64)) else {
-            pulse.resp.error(mut out, "ERR count should be greater than 0")
-            return .Continue
+            return pulse.cmd.fail_with(mut out, "ERR count should be greater than 0")
         }
         if c <= 0i64 {
-            pulse.resp.error(mut out, "ERR count should be greater than 0")
-            return .Continue
+            return pulse.cmd.fail_with(mut out, "ERR count should be greater than 0")
         }
         mut_count = c.to_u64()
     }
     let i: u64 = 0
     while i < numkeys {
         let k = p.arg(buf, 3u64 + i)
-        let l = try { ctx.db.list(k, now)? } catch {
-            pulse.db.WrongType { .. } => {
-                pulse.cmd.reply_wrongtype(mut out)
-                return .Continue
-            }
-        }
+        let l = ctx.db.list(k, now)?
         if l is .Some(list) {
             if list.len() > 0u64 {
                 let take: u64 = if mut_count < list.len() { mut_count } else { list.len() }
+                let left_over = list.len() - take
                 pulse.resp.array(mut out, 2)
                 pulse.resp.bulk(mut out, k)
                 pulse.resp.array(mut out, take)
                 let j: u64 = 0
                 while j < take {
-                    let item = try { ctx.db.pop(k, left, now)? } catch {
-                        pulse.db.WrongType { .. } => {
-                            pulse.cmd.reply_wrongtype(mut out)
-                            return .Continue
-                        }
-                    }
+                    let item = ctx.db.pop(k, left, now)?
                     if item is .Some(v) {
                         pulse.resp.bulk(mut out, v.view_of())
                     } else {
@@ -449,14 +337,12 @@ fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                     }
                     j += 1
                 }
-                ctx.changed(k)
+                note_pop(mut ctx, k, left, left_over)
                 ctx.prop_start()
                 ctx.prop_array(3)
                 if left { ctx.prop_bulk("LPOP") } else { ctx.prop_bulk("RPOP") }
                 ctx.prop_bulk(k)
-                let b = std.bytes.Bytes.new()
-                b.push_u64(take)
-                pulse.resp.bulk(mut ctx.override, b.view_of())
+                ctx.prop_i64(take.to_i64())
                 return .Continue
             }
         }

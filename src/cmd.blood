@@ -1,5 +1,5 @@
-/// Command dispatch: fast path for hot commands, table-driven arity/subcommand checks, MULTI
-/// queueing, automatic propagation, and the legacy single-Db entry points used by unit tests.
+/// Command dispatch: finds the command in the table, checks it, queues it in MULTI or runs it in the
+/// file of its family, and logs what it changed.
 namespace pulse.cmd
 
 @derive(Copy, Eq)
@@ -22,47 +22,6 @@ pub fn name_is(name: [u8], lit: str) -> bool {
     }
     true
 }
-
-/// Packs a command name of 1..7 ASCII bytes into a u64: byte `i` lowercased in bits `8*i`, length
-/// in the top byte. All command names are letters, so OR with 32 maps A-Z and a-z exactly onto the
-/// lowercase spelling. Longer names return 0, which no command has.
-pub fn name_key(name: [u8]) -> u64 {
-    let n = name.len()
-    if n == 0 || n > 7 { return 0 }
-    let key: u64 = n << 56
-    let i: u64 = 0
-    while i < n {
-        key |= (name[i] | 32u8).to_u64() << (i * 8)
-        i += 1
-    }
-    key
-}
-
-// `name_key` of each hot command, written out because a pattern can't call a function.
-pub const GET: u64 = 0x0300_0000_0074_6567
-pub const SET: u64 = 0x0300_0000_0074_6573
-pub const DEL: u64 = 0x0300_0000_006c_6564
-pub const TTL: u64 = 0x0300_0000_006c_7474
-pub const PING: u64 = 0x0400_0000_676e_6970
-pub const ECHO: u64 = 0x0400_0000_6f68_6365
-pub const QUIT: u64 = 0x0400_0000_7469_7571
-pub const INCR: u64 = 0x0400_0000_7263_6e69
-pub const DECR: u64 = 0x0400_0000_7263_6564
-pub const LPOP: u64 = 0x0400_0000_706f_706c
-pub const RPOP: u64 = 0x0400_0000_706f_7072
-pub const HSET: u64 = 0x0400_0000_7465_7368
-pub const HGET: u64 = 0x0400_0000_7465_6768
-pub const HDEL: u64 = 0x0400_0000_6c65_6468
-pub const POST: u64 = 0x0400_0000_7473_6f70
-pub const LPUSH: u64 = 0x0500_0068_7375_706c
-pub const RPUSH: u64 = 0x0500_0068_7375_7072
-pub const EXPIRE: u64 = 0x0600_6572_6970_7865
-pub const EXISTS: u64 = 0x0600_7374_7369_7865
-pub const DBSIZE: u64 = 0x0600_657a_6973_6264
-pub const LRANGE: u64 = 0x0600_6567_6e61_726c
-pub const PERSIST: u64 = 0x0774_7369_7372_6570
-pub const FLUSHDB: u64 = 0x0762_6468_7375_6c66
-pub const HGETALL: u64 = 0x076c_6c61_7465_6768
 
 /// Strict signed 64-bit decimal: digits only, optional '-', no leading zeros and no "-0".
 pub fn parse_int(s: [u8]) -> Option<i64> {
@@ -105,56 +64,73 @@ pub fn expire_ms_after(ms: i64, now: i64) -> Option<i64> {
     .Some(at)
 }
 
-pub fn reply_arity(mut out: std.bytes.Bytes, name: str) {
+/// Replies with an error and carries on: `return pulse.cmd.fail_with(mut out, "ERR ...")`.
+pub fn fail_with(mut out: std.bytes.Bytes, text: str) -> Action {
+    pulse.resp.error(mut out, text)
+    .Continue
+}
+
+pub fn reply_arity(mut out: std.bytes.Bytes, name: str) -> Action {
     let b = std.bytes.Bytes.new()
     b.push_str("ERR wrong number of arguments for '")
     b.push_str(name)
     b.push_str("' command")
     pulse.resp.error(mut out, b.view_of())
+    .Continue
 }
 
-pub fn reply_arity_bytes(mut out: std.bytes.Bytes, name: [u8]) {
+pub fn reply_arity_bytes(mut out: std.bytes.Bytes, name: [u8]) -> Action {
     let b = std.bytes.Bytes.new()
     b.push_str("ERR wrong number of arguments for '")
     push_cstr(mut b, name)
     b.push_str("' command")
     pulse.resp.error(mut out, b.view_of())
+    .Continue
 }
 
-pub fn reply_syntax(mut out: std.bytes.Bytes) {
+pub fn reply_syntax(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "ERR syntax error")
+    .Continue
 }
 
-pub fn reply_wrongtype(mut out: std.bytes.Bytes) {
+pub fn reply_wrongtype(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+    .Continue
 }
 
-pub fn reply_not_integer(mut out: std.bytes.Bytes) {
+pub fn reply_not_integer(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "ERR value is not an integer or out of range")
+    .Continue
 }
 
-pub fn reply_overflow(mut out: std.bytes.Bytes) {
+pub fn reply_overflow(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "ERR increment or decrement would overflow")
+    .Continue
 }
 
-pub fn reply_pop_range(mut out: std.bytes.Bytes) {
+pub fn reply_pop_range(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "ERR value is out of range, must be positive")
+    .Continue
 }
 
-pub fn reply_set_expire(mut out: std.bytes.Bytes) {
+pub fn reply_set_expire(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "ERR invalid expire time in 'set' command")
+    .Continue
 }
 
-pub fn reply_expire_expire(mut out: std.bytes.Bytes) {
+pub fn reply_expire_expire(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "ERR invalid expire time in 'expire' command")
+    .Continue
 }
 
-pub fn reply_expire_nx(mut out: std.bytes.Bytes) {
+pub fn reply_expire_nx(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "ERR NX and XX, GT or LT options at the same time are not compatible")
+    .Continue
 }
 
-pub fn reply_expire_gtlt(mut out: std.bytes.Bytes) {
+pub fn reply_expire_gtlt(mut out: std.bytes.Bytes) -> Action {
     pulse.resp.error(mut out, "ERR GT and LT options at the same time are not compatible")
+    .Continue
 }
 
 /// Appends the bytes before the first NUL, matching C-string formatting in Redis error texts.
@@ -163,42 +139,18 @@ pub fn push_cstr(mut b: std.bytes.Bytes, s: [u8]) {
     b.push_bytes(s[0..end])
 }
 
-pub fn reply_unsupported_option(mut out: std.bytes.Bytes, opt: [u8]) {
+pub fn reply_unsupported_option(mut out: std.bytes.Bytes, opt: [u8]) -> Action {
     let b = std.bytes.Bytes.new()
     b.push_str("ERR Unsupported option ")
     push_cstr(mut b, opt)
     pulse.resp.error(mut out, b.view_of())
+    .Continue
 }
 
-pub fn unsupported(mut out: std.bytes.Bytes, name: [u8]) {
+pub fn unsupported(mut out: std.bytes.Bytes, id: u64) {
     let b = std.bytes.Bytes.new()
     b.push_str("ERR Pulse does not support '")
-    push_cstr(mut b, name)
-    b.push_str("' yet")
-    pulse.resp.error(mut out, b.view_of())
-}
-
-pub fn unsupported_str(mut out: std.bytes.Bytes, name: str) {
-    let b = std.bytes.Bytes.new()
-    b.push_str("ERR Pulse does not support '")
-    b.push_str(name)
-    b.push_str("' yet")
-    pulse.resp.error(mut out, b.view_of())
-}
-
-pub fn unsupported_sub(mut out: std.bytes.Bytes, parent: str, sub: [u8]) {
-    let b = std.bytes.Bytes.new()
-    b.push_str("ERR Pulse does not support '")
-    b.push_str(parent)
-    b.push_byte(124u8)
-    let i: u64 = 0
-    while i < sub.len() {
-        let c = sub[i]
-        if c == 0u8 { break }
-        let lc: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
-        b.push_byte(lc)
-        i += 1
-    }
+    b.push_str(pulse.table.COMMANDS[id].name)
     b.push_str("' yet")
     pulse.resp.error(mut out, b.view_of())
 }
@@ -245,6 +197,7 @@ fn journal_raw(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) {
 fn finish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
     if ctx.prop_default || ctx.has_override {
         if ctx.db.journaling && !ctx.replay {
+            ctx.db.journal_here()
             if ctx.has_override {
                 ctx.db.journal.push_bytes(ctx.override.view_of())
             } else {
@@ -259,305 +212,244 @@ fn finish(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8]) {
     }
 }
 
-fn arity_ok(arity: i32, argc: u64) -> bool {
-    if arity >= 0 { argc == arity.to_i64().to_u64() } else { argc >= (0i64 - arity.to_i64()).to_u64() }
-}
+/// The smaller of two counts.
+@inline(always)
+pub fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 fn upper_of(name: str) -> str {
     let b = std.bytes.Bytes.with_capacity(name.len)
-    let i: u64 = 0
-    while i < name.len {
+    for i in 0..name.len {
         let c = name.byte(i)
-        let uc: u8 = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
-        b.push_byte(uc)
-        i += 1
+        b.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
     }
     b.to_str() ?? ""
 }
 
-fn set_multi_error(mut ses: pulse.ctx.Session, on: bool) {
-    if on { ses.multi_error = true }
+@inline(always)
+fn arity_ok(id: u64, argc: u64) -> bool {
+    let want = pulse.table.ARITY[id].to_i64()
+    if want >= 0 { argc.to_i64() == want } else { argc.to_i64() >= 0 - want }
 }
 
-priv fn dispatch(
-    mut ctx: pulse.ctx.Ctx,
-    mut ses: pulse.ctx.Session,
-    p: pulse.resp.Parser,
-    buf: [u8],
-    now: i64,
-    mut out: std.bytes.Bytes,
-    replay: bool,
-    in_queued: bool,
-) -> Option<Action> {
-    let argc = p.argc()
-    if argc == 0u64 {
-        if replay { return .None }
-        return .Some(.Continue)
+/// The file of each command family. `.None` means that Pulse doesn't have the command yet.
+@inline(always)
+fn route(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<Action> fails { pulse.db.WrongType } {
+    match pulse.table.FAMILY[id] {
+        pulse.table.F_STRING => pulse.cmd_string.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_KEYS => pulse.cmd_keys.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_LIST => pulse.cmd_list.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_HASH => pulse.cmd_hash.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_SET => pulse.cmd_set.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_ZSET => pulse.cmd_zset.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_BITMAP => pulse.cmd_bitmap.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_GEO => pulse.cmd_geo.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_HLL => pulse.cmd_hll.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_STREAM => pulse.cmd_stream.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_ARRAY => pulse.cmd_array.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_VECTOR => pulse.cmd_vector.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_PUBSUB => pulse.cmd_pubsub.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_SCRIPT => pulse.cmd_script.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_TX => pulse.cmd_tx.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_CONN => pulse.cmd_conn.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_SERVER => pulse.cmd_server.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_ACL => pulse.cmd_acl.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_SAVE => pulse.cmd_save.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_REPL => pulse.cmd_repl.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        pulse.table.F_CLUSTER => pulse.cmd_cluster.dispatch(mut ctx, mut ses, p, buf, now, mut out, id)?,
+        _ => .None,
     }
-    let name = p.arg(buf, 0)
+}
 
-    // General path: command table validation, subcommands, auth/loading and MULTI queueing.
-    ctx.replay = replay
-    ctx.replay_failed = false
+/// Runs command `id`, whose name and argument count are checked, and records what it changed.
+@inline(always)
+fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
     ctx.now_ms = now
-    ctx.prop_default = false
-    ctx.has_override = false
-    if ctx.override.len() > 0u64 { ctx.override.clear() }
-    let idx_opt = pulse.table.lookup(name)
-    if idx_opt is .None {
-        if replay { return .None }
-        if ses.multi && !ses.in_exec && !in_queued { ses.multi_error = true }
-        if name_is(name, "Host:") { return .Some(.Close) }
-        reply_unknown(mut out, p, buf)
-        return .Some(.Continue)
+    if ctx.db.active != ses.db { let _ = ctx.db.use_db(ses.db) }
+    let before = out.len()
+    let done: Option<Action> = try { route(mut ctx, mut ses, p, buf, now, mut out, id)? } catch {
+        pulse.db.WrongType { .. } => {
+            out.truncate(before)
+            ctx.total_errors += 1
+            .Some(reply_wrongtype(mut out))
+        }
     }
-    let top_idx = idx_opt ?? 0
-    let top = pulse.table.COMMANDS[top_idx]
-    let mut_idx = top_idx
-    let has_sub = top.sub_count > 0u64
-    let immediate = name_is(name, "MULTI") || name_is(name, "EXEC") || name_is(name, "DISCARD")
-        || name_is(name, "WATCH") || name_is(name, "RESET") || name_is(name, "QUIT")
-    if !arity_ok(top.arity, argc) {
-        if replay { return .None }
-        if ses.multi && !ses.in_exec && !in_queued && !immediate { ses.multi_error = true }
-        reply_arity(mut out, top.name)
-        return .Some(.Continue)
+    if done is .None { unsupported(mut out, id) }
+    if ses.blocked && ses.block_args.len() == 0 { ses.block_args = copy_args(p, buf) }
+    finish(mut ctx, p, buf)
+    done ?? .Continue
+}
+
+fn copy_args(p: pulse.resp.Parser, buf: [u8]) -> Vec<Vec<u8>> {
+    let args: Vec<Vec<u8>> = Vec.with_capacity(p.argc())
+    for i in 0..p.argc() { args.push(p.arg(buf, i).to_vec()) }
+    args
+}
+
+/// Commands that run at once inside MULTI.
+fn is_immediate(id: u64) -> bool {
+    match id {
+        pulse.table.C_MULTI | pulse.table.C_EXEC | pulse.table.C_DISCARD | pulse.table.C_WATCH
+            | pulse.table.C_RESET | pulse.table.C_QUIT => true,
+        _ => false,
     }
-    if has_sub && argc >= 2u64 {
-        let sub_name = p.arg(buf, 1)
-        let sub_opt = pulse.table.lookup_sub(top_idx, sub_name)
-        if sub_opt is .None {
-            if replay { return .None }
-            if ses.multi && !ses.in_exec && !in_queued && !immediate { ses.multi_error = true }
+}
+
+/// Commands that a RESP2 client may send while it has subscriptions.
+fn allowed_subscribed(id: u64) -> bool {
+    match id {
+        pulse.table.C_SUBSCRIBE | pulse.table.C_UNSUBSCRIBE | pulse.table.C_PSUBSCRIBE
+            | pulse.table.C_PUNSUBSCRIBE | pulse.table.C_SSUBSCRIBE | pulse.table.C_SUNSUBSCRIBE
+            | pulse.table.C_PING | pulse.table.C_QUIT | pulse.table.C_RESET => true,
+        _ => false,
+    }
+}
+
+/// Checks everything that can refuse a command before it runs, or queues it in MULTI. Returns the id
+/// to run, which is that of the subcommand when there is one. Otherwise the reply is in `out`.
+fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, top: u64) -> Option<u64> {
+    let argc = p.argc()
+    let id = top
+    if arity_ok(id, argc) && pulse.table.SUBS[top] != 0 && argc >= 2 {
+        let sub = p.arg(buf, 1)
+        let .Some(found) = pulse.table.lookup_sub(top, sub) else {
             let b = std.bytes.Bytes.new()
             b.push_str("ERR unknown subcommand '")
-            push_cstr(mut b, sub_name)
+            push_cstr(mut b, sub[0..least(sub.len(), 128)])
             b.push_str("'. Try ")
-            b.push_str(upper_of(top.name))
+            b.push_str(upper_of(pulse.table.COMMANDS[top].name))
             b.push_str(" HELP.")
             pulse.resp.error(mut out, b.view_of())
-            return .Some(.Continue)
+            return .None
         }
-        let sub_idx = sub_opt ?? 0
-        let sub = pulse.table.COMMANDS[sub_idx]
-        if !arity_ok(sub.arity, argc) {
-            if replay { return .None }
-            if ses.multi && !ses.in_exec && !in_queued && !immediate { ses.multi_error = true }
-            reply_arity(mut out, sub.name)
-            return .Some(.Continue)
-        }
-        mut_idx = sub_idx
+        id = found
     }
-
-    // Auth and loading checks from the command table.
-    let used = pulse.table.COMMANDS[mut_idx]
-    if ctx.requirepass.len > 0u64 && !ses.authenticated && (used.flags & pulse.table.FLAG_NO_AUTH) == 0u32
-        && !name_is(name, "AUTH") && !name_is(name, "HELLO") && !name_is(name, "QUIT") {
-        if replay { return .None }
-        if ses.multi && !ses.in_exec && !in_queued { ses.multi_error = true }
-        pulse.resp.error(mut out, "NOAUTH Authentication required.")
-        return .Some(.Continue)
-    }
-    if ctx.loading && (used.flags & pulse.table.FLAG_LOADING) == 0u32 {
-        if replay { return .None }
-        if ses.multi && !ses.in_exec && !in_queued { ses.multi_error = true }
-        pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
-        return .Some(.Continue)
-    }
-    if ses.restricted_pubsub && !replay {
-        let ok = name_is(name, "SUBSCRIBE") || name_is(name, "UNSUBSCRIBE") || name_is(name, "PSUBSCRIBE")
-            || name_is(name, "PUNSUBSCRIBE") || name_is(name, "PING") || name_is(name, "QUIT")
-            || name_is(name, "RESET") || name_is(name, "SSUBSCRIBE") || name_is(name, "SUNSUBSCRIBE")
-        if !ok {
-            let b = std.bytes.Bytes.new()
-            b.push_str("ERR Can't execute '")
-            b.push_str(used.name)
-            b.push_str("': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
-            pulse.resp.error(mut out, b.view_of())
-            return .Some(.Continue)
+    if !arity_ok(id, argc) {
+        if id == pulse.table.C_EXEC && ses.multi {
+            pulse.cmd_tx.abandon(mut ctx, mut ses)
+            pulse.resp.error(mut out, "EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command")
+            return .None
         }
-    }
-    if ctx.notify_flags != 0u32 { ctx.set_event(p.arg(buf, 0)) }
-
-    // MULTI queueing.
-    if ses.multi && !ses.in_exec && !in_queued && !immediate {
-        if (used.flags & pulse.table.FLAG_NO_MULTI) != 0u32 {
-            if !replay { ses.multi_error = true }
-            if !replay {
-                pulse.resp.error(mut out, "ERR Command not allowed inside a transaction")
-                return .Some(.Continue)
-            }
-        }
-        if !replay {
-            let args: Vec<Vec<u8>> = Vec.with_capacity(argc)
-            let i: u64 = 0
-            while i < argc {
-                args.push(p.arg(buf, i).to_vec())
-                i += 1
-            }
-            ses.multi_queue.push(pulse.ctx.Queued { args: move args })
-            ctx.update_client(ses)
-            pulse.resp.simple(mut out, "QUEUED")
-            return .Some(.Continue)
-        }
-    }
-
-    // Switch the active keyspace to the session's selected database.
-    if ctx.db.active != ses.db {
-        let _ = ctx.db.use_db(ses.db)
-        if !replay && ctx.db.journaling {
-            ctx.db.journal_select(ses.db)
-        }
-    }
-
-    // Route to the command family that owns the command. Each implemented command is matched in
-    // exactly one family file.
-    let cmd = name_key(name)
-    let before = out.len()
-    let old_mode = ses.reply_mode
-    let old_skip = ses.skip_replies
-    let is_client_reply = name_is(name, "CLIENT") && argc >= 2u64 && name_is(p.arg(buf, 1), "REPLY")
-    let res: Option<Action> = .None
-    if res is .None { res = cmd_string_dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name) }
-    if res is .None { res = cmd_keys_dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name) }
-    if res is .None { res = cmd_list_dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name) }
-    if res is .None { res = cmd_hash_dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name) }
-    if res is .None { res = cmd_conn_dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name) }
-    if res is .None { res = cmd_server_dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name) }
-
-    if res is .None {
-        if replay { return .None }
-        if ses.multi && !ses.in_exec && !in_queued { ses.multi_error = true }
-        if !replay {
-            // Reset any partial output and report the table name as unsupported.
-            if out.len() > before { out.truncate(before) }
-            unsupported_str(mut out, used.name)
-            return .Some(.Continue)
-        }
+        let _ = reply_arity(mut out, pulse.table.COMMANDS[id].name)
         return .None
     }
-    if replay {
-        if ctx.replay_failed { return .None }
-        return .Some(.Continue)
+    let flags = pulse.table.FLAGS[id]
+    if ctx.password_set && !ses.authenticated && flags & pulse.table.FLAG_NO_AUTH == 0 {
+        pulse.resp.error(mut out, "NOAUTH Authentication required.")
+        return .None
     }
-    let act = res ?? .Continue
-    if ses.blocked && ses.block_args.len() == 0u64 {
-        let i: u64 = 0
-        while i < argc {
-            ses.block_args.push(p.arg(buf, i).to_vec())
-            i += 1
+    if ses.restricted_pubsub && !allowed_subscribed(id) {
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR Can't execute '")
+        b.push_str(pulse.table.COMMANDS[id].name)
+        b.push_str("': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
+        pulse.resp.error(mut out, b.view_of())
+        return .None
+    }
+    if ctx.loading && flags & pulse.table.FLAG_LOADING == 0 {
+        pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
+        return .None
+    }
+    if ses.multi && !is_immediate(id) {
+        if flags & pulse.table.FLAG_NO_MULTI != 0 {
+            pulse.resp.error(mut out, "ERR Command not allowed inside a transaction")
+            return .None
         }
+        ses.multi_queue.push(pulse.ctx.Queued { args: copy_args(p, buf) })
+        ctx.update_client(ses)
+        pulse.resp.simple(mut out, "QUEUED")
+        return .None
     }
-    // Reply suppression for CLIENT REPLY OFF / SKIP.
-    if !is_client_reply {
-        if old_mode == 1u8 {
-            if out.len() > before { out.truncate(before) }
-        } else if old_skip > 0u64 {
-            if out.len() > before { out.truncate(before) }
-            ses.skip_replies = old_skip - 1u64
-        }
-    }
-    finish(mut ctx, p, buf);
-    .Some(act)
+    .Some(id)
 }
 
-@inline(always)
-fn cmd_string_dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<Action> {
-    pulse.cmd_string.dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name)
-}
-@inline(always)
-fn cmd_keys_dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<Action> {
-    pulse.cmd_keys.dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name)
-}
-@inline(always)
-fn cmd_list_dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<Action> {
-    pulse.cmd_list.dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name)
-}
-@inline(always)
-fn cmd_hash_dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<Action> {
-    pulse.cmd_hash.dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name)
-}
-@inline(always)
-fn cmd_conn_dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<Action> {
-    pulse.cmd_conn.dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name)
-}
-@inline(always)
-fn cmd_server_dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, cmd: u64, name: [u8]) -> Option<Action> {
-    pulse.cmd_server.dispatch(mut ctx, mut ses, p, buf, now, mut out, cmd, name)
+/// The path for everything but a plain command from a client in no special state.
+fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, top: Option<u64>) -> Action {
+    let before = out.len()
+    let silent = ses.reply_mode == 1 || ses.skip_replies > 0
+    let act: Action = .Continue
+    let queued = ses.multi_queue.len()
+    if top is .Some(t) {
+        if admit(mut ctx, mut ses, p, buf, mut out, t) is .Some(id) {
+            if id == pulse.table.C_CLIENT_REPLY { return run_command(mut ctx, mut ses, p, buf, now, mut out, id) }
+            act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+        } else if ses.multi_queue.len() == queued {
+            ctx.total_errors += 1
+            if ses.multi { ses.multi_error = true }
+        }
+    } else {
+        let name = p.arg(buf, 0)
+        // A browser sent here by a hostile page talks HTTP: hang up before it reaches a body.
+        if name_is(name, "Host:") || name_is(name, "POST") { return .Close }
+        ctx.total_errors += 1
+        if ses.multi { ses.multi_error = true }
+        reply_unknown(mut out, p, buf)
+    }
+    if silent {
+        out.truncate(before)
+        if ses.skip_replies > 0 { ses.skip_replies -= 1 }
+    }
+    act
 }
 
-/// Runs one command for the server's long-lived context and session.
+/// Runs one request of a client.
 @inline(always)
 pub fn exec_ctx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
     ctx.commands_processed += 1
-    let argc = p.argc()
-    if argc > 0u64 && !ses.multi && ses.reply_mode == 0u8 && ses.skip_replies == 0u64
-        && ctx.db.active == ses.db && !ctx.password_set && !ses.restricted_pubsub {
-        let name = p.arg(buf, 0)
-        if ctx.notify_flags != 0u32 { ctx.set_event(name) }
-        let cmd = name_key(name)
-        let handled: Option<Action> = match cmd {
-            GET => .Some(pulse.cmd_string.get(mut ctx, mut ses, p, buf, now, mut out)),
-            SET => .Some(pulse.cmd_string.set_cmd(mut ctx, mut ses, p, buf, now, mut out)),
-            INCR => pulse.cmd_string.incr_cmd(mut ctx, mut ses, p, buf, now, mut out, 1i64, "incr"),
-            DECR => pulse.cmd_string.incr_cmd(mut ctx, mut ses, p, buf, now, mut out, -1i64, "decr"),
-            LPUSH => .Some(pulse.cmd_list.cmd_push(mut ctx, p, buf, now, mut out, true, "lpush")),
-            RPUSH => .Some(pulse.cmd_list.cmd_push(mut ctx, p, buf, now, mut out, false, "rpush")),
-            LPOP => .Some(pulse.cmd_list.cmd_pop(mut ctx, mut ses, p, buf, now, mut out, true, "lpop")),
-            RPOP => .Some(pulse.cmd_list.cmd_pop(mut ctx, mut ses, p, buf, now, mut out, false, "rpop")),
-            _ => .None,
-        };
-        if handled is .Some(act) {
-            finish(mut ctx, p, buf);
-            return act;
+    if p.argc() == 0 { return .Continue }
+    let top = p.command(buf)
+    if top is .Some(id) {
+        if pulse.table.SUBS[id] == 0 && !ses.multi && ses.reply_mode == 0 && ses.skip_replies == 0
+            && !ses.restricted_pubsub && !ctx.password_set && !ctx.loading {
+            if arity_ok(id, p.argc()) { return run_command(mut ctx, mut ses, p, buf, now, mut out, id) }
         }
     }
-    dispatch(mut ctx, mut ses, p, buf, now, mut out, false, false) ?? .Continue
+    run_checked(mut ctx, mut ses, p, buf, now, mut out, top)
+}
+
+/// The id of a request that needs no checks because a queue or a log holds it.
+fn resolve(p: pulse.resp.Parser, buf: [u8]) -> Option<u64> {
+    if p.argc() == 0 { return .None }
+    let .Some(id) = pulse.table.lookup(p.arg(buf, 0)) else { return .None }
+    if pulse.table.SUBS[id] != 0 && p.argc() >= 2 { return pulse.table.lookup_sub(id, p.arg(buf, 1)) }
+    .Some(id)
 }
 
 /// Runs one queued command inside EXEC.
 pub fn dispatch_queued(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
-    let act = dispatch(mut ctx, mut ses, p, buf, now, mut out, false, true) ?? .Continue
-    ctx.prop_default = false
-    ctx.has_override = false
-    act
+    let .Some(id) = resolve(p, buf) else { return .Continue }
+    run_command(mut ctx, mut ses, p, buf, now, mut out, id)
 }
 
-priv fn legacy_ctx(move db: pulse.db.Db, now: i64) -> pulse.ctx.Ctx {
-    let ctx = pulse.ctx.Ctx.new(move db, now)
-    ctx.now_us = now * 1000
-    ctx
+/// Repeats one request of the append-only file on `ctx`. `ses` keeps the selected database between
+/// calls and `sink` takes the reply. Returns false when it is not something that is logged, or fails.
+/// The clock stands at 0, so nothing expires while loading and every logged expiry is in the future.
+pub fn replay(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut sink: std.bytes.Bytes) -> bool {
+    let .Some(id) = resolve(p, buf) else { return false }
+    if !arity_ok(id, p.argc()) { return false }
+    if pulse.table.FLAGS[id] & pulse.table.FLAG_WRITE == 0 && id != pulse.table.C_SELECT { return false }
+    sink.clear()
+    ctx.replay = true
+    let _ = run_command(mut ctx, mut ses, p, buf, 0, mut sink, id)
+    ctx.replay = false
+    sink.len() > 0 && sink.view_of()[0] != '-'
 }
 
-/// Legacy single-keyspace entry point used by the unit tests and the model checker.
+/// Moves `db` into a context of its own; `give_back` returns it.
+pub fn lend(mut db: pulse.db.Db, now: i64) -> pulse.ctx.Ctx {
+    let empty = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
+    pulse.ctx.Ctx.new(std.mem.replace(mut db, move empty), now)
+}
+
+pub fn give_back(mut ctx: pulse.ctx.Ctx, mut db: pulse.db.Db) {
+    std.mem.swap(mut ctx.db, mut db)
+}
+
+/// Runs one request on a bare keyspace, for the unit tests and the model checker.
 pub fn exec(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
-    let placeholder = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
-    let old = std.mem.replace(mut db, placeholder)
-    let ctx = legacy_ctx(move old, now)
+    let ctx = lend(mut db, now)
     let ses = pulse.ctx.Session.new()
-    ses.id = 0
-    ses.resp = 2
     ses.db = ctx.db.active
     let act = exec_ctx(mut ctx, mut ses, p, buf, now, mut out)
-    let done = std.mem.replace(mut ctx.db, pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])))
-    let _ = std.mem.replace(mut db, move done)
+    give_back(mut ctx, mut db)
     act
-}
-
-/// Repeats one journaled request on `db`. Returns false when it is not something the journal
-/// writes, or when it fails.
-pub fn replay(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8]) -> bool {
-    let placeholder = pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
-    let old = std.mem.replace(mut db, placeholder)
-    let ctx = legacy_ctx(move old, 0)
-    let ses = pulse.ctx.Session.new()
-    ses.id = 0
-    ses.resp = 2
-    ses.db = ctx.db.active
-    let sink = std.bytes.Bytes.new()
-    let res = dispatch(mut ctx, mut ses, p, buf, 0, mut sink, true, false)
-    let _ = res
-    let done = std.mem.replace(mut ctx.db, pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])))
-    let _ = std.mem.replace(mut db, move done)
-    res is .Some(_)
 }
