@@ -156,43 +156,27 @@ def print_result_failure(r):
         lines.append(f"  target reply:    {harness._show(r.target_reply, 500)}")
     if r.reference_reply is not None:
         lines.append(f"  reference reply: {harness._show(r.reference_reply, 500)}")
+    if r.target_reply is not None and r.reference_reply is not None:
+        lines.append(f"  first difference: "
+                     f"{harness.first_diff(r.target_reply, r.reference_reply)}")
     if r.diff:
-        lines.append(f"  difference: {r.diff}")
+        lines.append(f"  comparator detail: {r.diff}")
     if r.comparator:
         lines.append(f"  comparator: {r.comparator}")
     print("\n".join(lines))
 
 
 def compute_score(results, all_names, family_commands, selected_families,
-                  selected_cases, resp_label):
+                  selected_cases, resp_label, only_used=False):
     selected_cmds = {c.command for c in selected_cases}
     if selected_families:
         allowed_cmds = set()
         for fam in selected_families:
             allowed_cmds.update(family_commands.get(fam, []))
-        if selected_cases and len(selected_cases) < sum(
-                1 for c in selected_cases if c.command in selected_cmds):
-            pass
-        if any(True for _ in []):
-            pass
-        # If --only was used, restrict to commands that actually had selected
-        # cases; otherwise use every command in the chosen families.
-        if len(selected_cmds) < len(allowed_cmds) and selected_cmds:
-            # A --family filter with no --only selects all commands of those
-            # families; only shrink when commands are actually missing.
-            missing_cases_fams = set()
-            for fam in selected_families:
-                fc = set(family_commands.get(fam, []))
-                if fc - selected_cmds and not (fc <= selected_cmds):
-                    missing_cases_fams.add(fam)
-            if not missing_cases_fams:
-                allowed_cmds = selected_cmds
     else:
         allowed_cmds = set(all_names)
-        if selected_cmds != allowed_cmds and selected_cmds:
-            # --only filter was used.
-            allowed_cmds = selected_cmds
-    by_family = {}
+    if only_used:
+        allowed_cmds &= selected_cmds
     results_by_cmd = {}
     results_by_fam = {}
     for r in results:
@@ -329,7 +313,7 @@ def main(argv=None):
     if args.score:
         score = compute_score(
             all_results, all_names, family_commands, families,
-            selected, args.resp)
+            selected, args.resp, only_used=bool(args.only))
         score["target"] = "reference" if args.reference else target_cfg["binary"]
         score["elapsed_seconds"] = round(elapsed, 3)
         score["results"] = {

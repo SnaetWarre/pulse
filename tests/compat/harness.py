@@ -496,6 +496,50 @@ def _numeric(node):
     return None
 
 
+def _near_equal(nt, nr, ms):
+    """Compare replies numerically within ms; recurse through aggregates."""
+    tt, vt = nt
+    tr, vr = nr
+    if tt != tr:
+        return False, f"type {tt!r} vs {tr!r}"
+    a = _numeric(nt)
+    b = _numeric(nr)
+    if a is not None and b is not None:
+        if abs(a - b) <= ms:
+            return True, ""
+        return False, f"{a} vs {b} differ by {abs(a - b)}"
+    if tt in (b"*", b"~", b">"):
+        if vt is None or vr is None:
+            if vt is None and vr is None:
+                return True, ""
+            return False, "null vs non-null array"
+        if len(vt) != len(vr):
+            return False, f"array lengths {len(vt)} vs {len(vr)}"
+        for x, y in zip(vt, vr):
+            ok, d = _near_equal(x, y, ms)
+            if not ok:
+                return False, d
+        return True, ""
+    if tt == b"%":
+        if vt is None or vr is None:
+            if vt is None and vr is None:
+                return True, ""
+            return False, "null vs non-null map"
+        if len(vt) != len(vr):
+            return False, f"map lengths {len(vt)} vs {len(vr)}"
+        mb = {_canon(k): v for k, v in vr}
+        for k, v in vt:
+            if _canon(k) not in mb:
+                return False, "map keys differ"
+            ok, d = _near_equal(v, mb[_canon(k)], ms)
+            if not ok:
+                return False, d
+        return True, ""
+    if nt == nr:
+        return True, ""
+    return False, "non-numeric values differ"
+
+
 def compare_replies(target_raw, ref_raw, cmp_spec):
     """Return (ok, detail).  cmp_spec None means exact bytes."""
     if cmp_spec is None:
@@ -532,20 +576,13 @@ def compare_replies(target_raw, ref_raw, cmp_spec):
             f"target={_show(target_raw)} reference={_show(ref_raw)}"
         )
     if name == "near":
-        vt, vr = _numeric(nt), _numeric(nr)
-        if vt is None or vr is None:
-            # Nulls and non-numeric errors must match exactly.
-            if target_raw == ref_raw:
-                return True, ""
-            return False, (
-                f"near comparator got non-numeric replies: "
-                f"target={_show(target_raw)} reference={_show(ref_raw)}"
-            )
-        if abs(vt - vr) <= cmp_spec["ms"]:
+        ok, detail = _near_equal(nt, nr, cmp_spec["ms"])
+        if ok:
             return True, ""
         return False, (
             f"near({cmp_spec['ms']}ms) mismatch ({cmp_spec['reason']}): "
-            f"target={vt} reference={vr} diff={abs(vt - vr)}"
+            f"{detail}; target={_show(target_raw)} "
+            f"reference={_show(ref_raw)}"
         )
     if name == "shape":
         if cmp_spec.get("ignore_lengths"):

@@ -162,29 +162,14 @@ SKIP_AUTO_VALID = {
 # Commands for which auto-generated option/limits cases are skipped because
 # their replies are dynamic or their valid options need semantic values.
 NO_AUTO_OPTIONS = set(DYNAMIC_BASIC) | {
-    "hello", "set", "getex", "expire", "pexpire", "expireat", "pexpireat",
-    "bitfield", "bitfield_ro", "xadd", "xread", "xreadgroup", "xrange",
-    "xrevrange", "xclaim", "xautoclaim", "xpending", "xgroup|create",
-    "xgroup|setid", "xinfo|stream", "xinfo|groups", "xinfo|consumers",
-    "xinfo|group", "zadd", "zrange", "zrangebyscore", "zrangebylex",
-    "zrevrangebyscore", "zrevrangebylex", "zrangestore", "sort", "sort_ro",
-    "hsetex", "hgetex", "hexpire", "hpexpire", "hexpireat", "hpexpireat",
-    "hpersist", "httl", "hpttl", "hexpiretime", "hpexpiretime",
-    "himport", "hgetdel", "hgetdel", "setex", "psetex", "msetex",
-    "geosearch", "geosearchstore", "georadius", "georadiusbymember",
-    "georadius_ro", "georadiusbymember_ro", "geoadd", "geodist", "geopos",
-    "geohash", "lmpop", "zmpop", "sintercard", "zintercard", "zunion",
-    "zinter", "zdiff", "zunionstore", "zinterstore", "zdiffstore",
-    "lcs", "digest", "delex", "increx", "set", "setnx", "getset",
-    "client|kill", "client|pause", "client|tracking", "client|reply",
-    "cluster|set-config-epoch",
-    "eval", "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro",
-    "acl|setuser", "acl|deluser", "acl|getuser", "acl|dryrun",
-    "module|load", "module|loadex", "module|unload",
+    # Dynamic-reply commands need hand-written exact error/option cases so a
+    # shape comparator cannot hide an error text difference.
+    "hello",
+    # Stateful/dangerous option combinations are covered by hand cases.
+    "acl|setuser", "client|kill", "client|pause", "client|tracking",
+    "client|reply", "module|load", "module|loadex", "module|unload",
     "function|load", "function|restore", "function|delete", "script|load",
-    "sort", "bitcount", "bitpos", "bitop", "bitfield", "bitfield_ro",
-    "bitrangeintarray", "setbit", "getbit",
-    "vadd", "vsim", "vrange", "vrandmember", "vsetattr", "vgetattr",
+    "eval", "evalsha", "eval_ro", "evalsha_ro", "fcall", "fcall_ro",
 }
 
 # Commands with a key argument where the string/list/hash wrong-type setup is
