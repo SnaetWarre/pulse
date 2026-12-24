@@ -178,7 +178,9 @@ pub struct Ctx {
 }
 
 pub fn Ctx.new(move db: pulse.db.Db, now_ms: i64) -> Ctx {
-    Ctx { db: move db, start_ms: now_ms, now_ms, now_us: now_ms * 1000, rng: now_ms.to_u64() }
+    let ctx = Ctx { db: move db, start_ms: now_ms, now_ms, now_us: now_ms * 1000, rng: now_ms.to_u64() }
+    ctx.db.set_clock(now_ms)
+    ctx
 }
 
 /// A pseudo-random number (splitmix64), for commands that pick random elements.
@@ -279,6 +281,9 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
+    if eq_ci(name, "maxmemory-policy") { ctx.db.lfu = str_eq_ci(value, "allkeys-lfu") || str_eq_ci(value, "volatile-lfu") }
+    if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
+    if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
     if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
     if ctx.notify_flags != 0u32 { ctx.has_hooks = true }
 }
@@ -408,25 +413,20 @@ pub fn Ctx.remove_blocked(mut ctx: Ctx, sid: u64) {
     ctx.ready_blocked = move keep
 }
 
-/// Marks watches on one key in database `db` dirty.
-pub fn Ctx.watch_key_db(mut ctx: Ctx, db: u64, key: [u8]) {
-    for i in 0..ctx.watches.len() {
-        if ctx.watches[i].db == db && ctx.watches[i].key.view_of().eq(key) {
-            ctx.watches[i].dirty = true
-        }
-    }
-}
-
-/// Marks a key changed: false when nothing was watching or blocked and notifications are off.
+/// Records that a command changed `key`, for the log and for clients that watch or wait for it.
 @inline(always)
-pub fn Ctx.changed(mut ctx: Ctx, key: [u8]) {
+pub fn Ctx.changed(mut ctx: Ctx, key: [u8]) { ctx.changed_in(ctx.db.active, key) }
+
+/// Like `changed`, for a key in database `db`.
+@inline(always)
+pub fn Ctx.changed_in(mut ctx: Ctx, db: u64, key: [u8]) {
     ctx.prop_default = true
     ctx.dirty += 1
-    if ctx.has_hooks { ctx.changed_slow(key) }
+    if ctx.has_hooks { ctx.wake(db, key) }
 }
 
-priv fn Ctx.changed_slow(mut ctx: Ctx, key: [u8]) {
-    let dbi = ctx.db.active
+/// Tells the clients that watch or wait for `key` in database `dbi` that it changed.
+pub fn Ctx.wake(mut ctx: Ctx, dbi: u64, key: [u8]) {
     for i in 0..ctx.watches.len() {
         if ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
             ctx.watches[i].dirty = true
@@ -580,7 +580,8 @@ pub fn Ctx.publish(mut ctx: Ctx, channel: [u8], payload: [u8]) -> u64 {
                 count += 1
             }
         } else {
-            if glob_match_bytes(name, chan.view_of()) {
+            // Unlike KEYS, a `*` here does not match an empty name.
+            if if chan.len() == 0 { name.len() == 0 } else { pulse.glob.matches(name, chan.view_of(), false) } {
                 let pat = ctx.pubsub[i].name.clone()
                 let ch = chan.clone()
                 ctx.pushes.push_back(PendingPush { sid: sub_sid, pattern: true, target: pat, channel: ch, payload: payload.to_vec() })
@@ -589,40 +590,6 @@ pub fn Ctx.publish(mut ctx: Ctx, channel: [u8], payload: [u8]) -> u64 {
         }
     }
     count
-}
-
-priv fn glob_match_bytes(pat: [u8], text: [u8]) -> bool {
-    let pi: u64 = 0
-    let ti: u64 = 0
-    let star: u64 = 0
-    let mark: u64 = 0
-    let has_star = false
-    while ti < text.len() {
-        if pi < pat.len() {
-            let pc = pat[pi]
-            if pc == 42u8 {
-                star = pi
-                mark = ti
-                has_star = true
-                pi += 1
-                continue
-            }
-            if pc == 63u8 || pc == text[ti] {
-                pi += 1
-                ti += 1
-                continue
-            }
-        }
-        if has_star {
-            mark += 1
-            ti = mark
-            pi = star + 1
-            continue
-        }
-        return false
-    }
-    while pi < pat.len() && pat[pi] == 42u8 { pi += 1 }
-    pi == pat.len()
 }
 
 fn name_is(a: [u8], lit: str) -> bool {

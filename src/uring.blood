@@ -90,6 +90,7 @@ priv fn serve_uring(
         let now_ns = std.sys.Clock.now()
         let now_ms = std.sys.Clock.wall().ns / 1_000_000
         ctx.now_ms = now_ms
+        ctx.db.set_clock(now_ms)
         ctx.now_us = (now_ns / 1000u64).to_i64()
 
         if now_ns >= next_sweep {

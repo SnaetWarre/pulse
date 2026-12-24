@@ -23,51 +23,10 @@ fn cmd_dbsize(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 // ---------------------------------------------------------------------------
 // Glob matching for CONFIG GET and COMMAND LIST PATTERN.
 
-fn eq_char(a: u8, b: u8, ci: bool) -> bool {
-    if !ci { return a == b }
-    let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
-    let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-    al == bl
-}
-
-fn glob_match(pat: [u8], text: str, ci: bool) -> bool {
-    let pi: u64 = 0
-    let ti: u64 = 0
-    let star: u64 = 0
-    let mark: u64 = 0
-    let has_star = false
-    while ti < text.len {
-        if pi < pat.len() {
-            let pc = pat[pi]
-            if pc == '*' {
-                star = pi
-                mark = ti
-                has_star = true
-                pi += 1
-                continue
-            }
-            if pc == '?' || eq_char(pc, text.byte(ti), ci) {
-                pi += 1
-                ti += 1
-                continue
-            }
-        }
-        if has_star {
-            mark += 1
-            ti = mark
-            pi = star + 1
-            continue
-        }
-        return false
-    }
-    while pi < pat.len() && pat[pi] == '*' { pi += 1 }
-    pi == pat.len()
-}
-
 fn has_glob(pat: [u8]) -> bool {
     for i in 0..pat.len() {
         let c = pat[i]
-        if c == '*' || c == '?' { return true }
+        if c == '*' || c == '?' || c == '[' { return true }
     }
     false
 }
@@ -575,12 +534,12 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
                 0u8 => true,
                 1u8 => (c.flags & pulse.table.FLAG_MODULE) != 0u32 && pulse.ctx.eq_ci(filt, "vectorset"),
                 2u8 => (c.acl & aclbit) != 0u32,
-                _ => glob_match(filt, c.name, true),
+                _ => pulse.glob.matches(filt, c.name, true),
             }
             let _ = keep
             if mode == 0u8 || (mode == 1u8 && (c.flags & pulse.table.FLAG_MODULE) != 0u32 && pulse.ctx.eq_ci(filt, "vectorset"))
                 || (mode == 2u8 && (c.acl & aclbit) != 0u32)
-                || (mode == 3u8 && glob_match(filt, c.name, true)) {
+                || (mode == 3u8 && pulse.glob.matches(filt, c.name, true)) {
                 count += 1
             }
         }
@@ -589,7 +548,7 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
             let c = pulse.table.COMMANDS[i]
             if mode == 0u8 || (mode == 1u8 && (c.flags & pulse.table.FLAG_MODULE) != 0u32 && pulse.ctx.eq_ci(filt, "vectorset"))
                 || (mode == 2u8 && (c.acl & aclbit) != 0u32)
-                || (mode == 3u8 && glob_match(filt, c.name, true)) {
+                || (mode == 3u8 && pulse.glob.matches(filt, c.name, true)) {
                 pulse.resp.bulk_str(mut out, c.name)
             }
         }
@@ -745,7 +704,7 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
             let wildcard = has_glob(pat)
             if wildcard {
                 for d in pulse.table.CONFIG_DEFAULTS {
-                    if glob_match(pat, d.name, true) && !str_list_has(seen, d.name) {
+                    if pulse.glob.matches(pat, d.name, true) && !str_list_has(seen, d.name) {
                         let cn = d.name.clone()
                         out_names.push(cn.clone())
                         out_vals.push(config_value_for(ctx, cn))

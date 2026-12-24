@@ -162,7 +162,7 @@ pub fn drain_expired_events(mut ctx: pulse.ctx.Ctx) {
     let events = ctx.db.take_pending_expired()
     for i in 0..events.len() {
         let e = events[i]
-        ctx.watch_key_db(e.db, e.key.view_of())
+        ctx.wake(e.db, e.key.view_of())
         ctx.dirty += 1
         if e.kind == .Hash {
             ctx.event_in(e.db, pulse.ctx.EV_HASH, "hexpired", e.key.view_of())
@@ -603,6 +603,7 @@ fn cmd_hexpire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         return .Continue
     }
     let .Some(f) = maybe else { return .Continue }
+    ctx.db.hashes.at[f.id].timed = true
     let past = now != 0i64 && target <= now
     let set_idx: Vec<u64> = []
     let del_idx: Vec<u64> = []
@@ -848,6 +849,7 @@ fn cmd_hgetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let del_idx: Vec<u64> = []
     let pers_idx: Vec<u64> = []
     let past = exp_kind != 0u8 && exp_kind != 5u8 && now != 0i64 && target <= now
+    if exp_kind != 0u8 { ctx.db.hashes.at[f.id].timed = true }
     let j: u64 = 0
     while j < count {
         let field = p.arg(buf, first + j)
@@ -981,6 +983,7 @@ fn cmd_hsetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     let f: pulse.db.Found = if maybe is .Some(found) { found } else { ctx.db.make(k, .Hash, now)? }
     let past = exp_kind != 0u8 && exp_kind != 5u8 && now != 0i64 && target <= now
+    if exp_kind != 0u8 && exp_kind != 5u8 { ctx.db.hashes.at[f.id].timed = true }
     let idxs: Vec<u64> = Vec.with_capacity(count)
     let j: u64 = 0
     while j < count {
