@@ -1,0 +1,156 @@
+/// LZF compression used by RDB strings: literal and back-reference streams.
+namespace pulse.lzf
+
+/// Worst-case compressed size for `n` input bytes.
+pub fn compress_bound(n: u64) -> u64 {
+    n + (n + 31u64) / 32u64 + 1u64
+}
+
+/// Decompresses an LZF stream into `dst`, returning bytes written. Fails on malformed,
+/// truncated, or overlong input; never reads or writes outside the slices.
+@overflow(wrap)
+pub fn decompress(src: [u8], mut dst: [u8]) -> Option<u64> {
+    let sn = src.len()
+    let dn = dst.len()
+    let ip: u64 = 0u64
+    let op: u64 = 0u64
+    while ip < sn {
+        let ctrl = src[ip]
+        ip += 1u64
+        if ctrl < 32u8 {
+            let len = ctrl.to_u64() + 1u64
+            if ip + len > sn || op + len > dn { return .None }
+            let k: u64 = 0u64
+            while k < len {
+                dst[op + k] = src[ip + k]
+                k += 1u64
+            }
+            ip += len
+            op += len
+        } else {
+            let len = (ctrl >> 5u8).to_u64()
+            let high = (ctrl & 0x1fu8).to_u64()
+            if len == 7u64 {
+                if ip >= sn { return .None }
+                len += src[ip].to_u64()
+                ip += 1u64
+            }
+            if ip >= sn { return .None }
+            let low = src[ip].to_u64()
+            ip += 1u64
+            len += 2u64
+            let off = (high << 8u64) | low
+            let dist = off + 1u64
+            if dist > op || op + len > dn { return .None }
+            let from = op - dist
+            let k: u64 = 0u64
+            while k < len {
+                dst[op + k] = dst[from + k]
+                k += 1u64
+            }
+            op += len
+        }
+    }
+    .Some(op)
+}
+
+/// Compresses `src` into a fresh vector.
+pub fn compress(src: [u8]) -> Vec<u8> {
+    let bound = compress_bound(src.len())
+    let out: Vec<u8> = Vec.with_capacity(bound)
+    out.resize_u8(bound, 0u8)
+    let n = compress_into(src, mut out.view_of_mut())
+    if n is .Some(written) { out.truncate(written) }
+    out
+}
+
+@overflow(wrap)
+priv fn hash3(a: u8, b: u8, c: u8) -> u64 {
+    let h: u32 = (a.to_u32() << 16u32) | (b.to_u32() << 8u32) | c.to_u32()
+    ((h.wrapping_mul(2654435761u32)) >> 19u32).to_u64() & 8191u64
+}
+
+/// Compresses `src` into `dst`; returns bytes written, or None when `dst` is too small.
+@overflow(wrap)
+pub fn compress_into(src: [u8], mut dst: [u8]) -> Option<u64> {
+    let n = src.len()
+    let cap = dst.len()
+    if n == 0u64 { return .Some(0u64) }
+    let table: [u32; 8192] = [0u32; 8192]
+    let ip: u64 = 0u64
+    let op: u64 = 0u64
+    let lit_start: u64 = 0u64
+    // flush literals lit_start..upto
+    while ip + 3u64 <= n {
+        let h = hash3(src[ip], src[ip + 1u64], src[ip + 2u64])
+        let entry = table[h]
+        let cand: i64 = if entry == 0u32 { -1i64 } else { entry.to_i64() - 1i64 }
+        table[h] = (ip + 1u64).to_u32()
+        if cand >= 0i64 {
+            let rf = cand.to_u64()
+            if ip > rf && ip - rf <= 8191u64
+                && src[rf] == src[ip] && src[rf + 1u64] == src[ip + 1u64]
+                && src[rf + 2u64] == src[ip + 2u64] {
+                let mlen: u64 = 3u64
+                let maxm: u64 = if n - ip < 264u64 { n - ip } else { 264u64 }
+                while mlen < maxm && src[rf + mlen] == src[ip + mlen] {
+                    mlen += 1u64
+                }
+                // flush literals
+                let l: u64 = lit_start
+                while l < ip {
+                    let chunk: u64 = if ip - l > 32u64 { 32u64 } else { ip - l }
+                    if op + 1u64 + chunk > cap { return .None }
+                    dst[op] = (chunk - 1u64).to_u8()
+                    op += 1u64
+                    let k: u64 = 0u64
+                    while k < chunk { dst[op + k] = src[l + k]; k += 1u64 }
+                    op += chunk
+                    l += chunk
+                }
+                let off = ip - rf - 1u64
+                let lenfield = mlen - 2u64
+                if op + 2u64 > cap { return .None }
+                if lenfield < 7u64 {
+                    dst[op] = ((lenfield << 5u64) | (off >> 8u64)).to_u8()
+                    op += 1u64
+                } else {
+                    if op + 3u64 > cap { return .None }
+                    dst[op] = (0xe0u64 | (off >> 8u64)).to_u8()
+                    op += 1u64
+                    dst[op] = (lenfield - 7u64).to_u8()
+                    op += 1u64
+                }
+                dst[op] = (off & 255u64).to_u8()
+                op += 1u64
+                // update tables within the match
+                let j: u64 = ip + 1u64
+                let stop = ip + mlen
+                while j + 3u64 <= n && j < stop {
+                    let hh = hash3(src[j], src[j + 1u64], src[j + 2u64])
+                    table[hh] = (j + 1u64).to_u32()
+                    j += 1u64
+                }
+                ip += mlen
+                lit_start = ip
+            } else {
+                ip += 1u64
+            }
+        } else {
+            ip += 1u64
+        }
+    }
+    // flush remaining literals
+    let l: u64 = lit_start
+    while l < n {
+        let chunk: u64 = if n - l > 32u64 { 32u64 } else { n - l }
+        if op + 1u64 + chunk > cap { return .None }
+        dst[op] = (chunk - 1u64).to_u8()
+        op += 1u64
+        let k: u64 = 0u64
+        while k < chunk { dst[op + k] = src[l + k]; k += 1u64 }
+        op += chunk
+        l += chunk
+    }
+    .Some(op)
+}

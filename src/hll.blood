@@ -1,0 +1,543 @@
+/// Redis-compatible HyperLogLog: byte-compatible sparse/dense values, MurmurHash64A,
+/// PFADD, PFCOUNT with cached cardinality, and PFMERGE.
+namespace pulse.hll
+
+const REGS: u64 = 16384u64
+const SPARSE_MAX_BODY: u64 = 2984u64
+const DENSE_LEN: u64 = 12304u64
+const HLL_ALPHA_INF: f64 = 0.721347520444481703680f64
+
+/// MurmurHash64A with Redis's HLL seed.
+@overflow(wrap)
+pub fn murmur64a(data: [u8]) -> u64 {
+    let m: u64 = 0xc6a4_a793_5bd1_e995u64
+    let rshift: u32 = 47u32
+    let seed: u64 = 0xadc8_3b19u64
+    let n = data.len()
+    let h0: u64 = seed ^ n.wrapping_mul(m)
+    let h: u64 = h0
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let k0 = std.bytes.load_u64_le(data, i)
+        let k1 = k0.wrapping_mul(m)
+        let k2 = k1 ^ (k1 >> rshift)
+        let k = k2.wrapping_mul(m)
+        h = (h ^ k).wrapping_mul(m)
+        i += 8u64
+    }
+    let rem = n - i
+    if rem > 0u64 {
+        let k: u64 = 0u64
+        let j: u64 = rem
+        while j > 0u64 {
+            j -= 1u64
+            k = (k << 8u64) | data[i + j].to_u64()
+        }
+        h = (h ^ k).wrapping_mul(m)
+    }
+    h = h ^ (h >> rshift)
+    h = h.wrapping_mul(m)
+    h = h ^ (h >> rshift)
+    h
+}
+
+priv fn index_value(elem: [u8]) -> (u64, u8) {
+    let h = murmur64a(elem)
+    let idx = h & 0x3fffu64
+    let x0 = (h >> 14u64) | (1u64 << 50u64)
+    let x: u64 = x0
+    let count: u64 = 1u64
+    while (x & 1u64) == 0u64 {
+        count += 1u64
+        x = x >> 1u64
+    }
+    (idx, count.to_u8())
+}
+
+/// A fresh empty sparse HyperLogLog with an invalid cached cardinality.
+pub fn create() -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(18u64)
+    push_header(mut v, 1u8)
+    v.push_byte(0x7fu8)
+    v.push_byte(0xffu8)
+    v
+}
+
+priv fn push_header(mut v: Vec<u8>, enc: u8) {
+    v.push_byte(72u8) // H
+    v.push_byte(89u8) // Y
+    v.push_byte(76u8) // L
+    v.push_byte(76u8) // L
+    v.push_byte(enc)
+    v.push_byte(0u8)
+    v.push_byte(0u8)
+    v.push_byte(0u8)
+    let i: u64 = 0u64
+    while i < 7u64 {
+        v.push_byte(0u8)
+        i += 1u64
+    }
+    v.push_byte(0x80u8) // cache invalid
+}
+
+/// True when `h` has a valid header and (for dense) the exact payload length.
+pub fn is_valid(h: [u8]) -> bool {
+    let n = h.len()
+    if n < 16u64 { return false }
+    if h[0] != 72u8 || h[1] != 89u8 || h[2] != 76u8 || h[3] != 76u8 { return false }
+    let enc = h[4]
+    if enc == 0u8 { return n == DENSE_LEN }
+    if enc == 1u8 { return true }
+    false
+}
+
+pub fn is_dense(h: [u8]) -> bool { h[4] == 0u8 }
+
+pub fn cache_valid(h: [u8]) -> bool { (h[15] & 0x80u8) == 0u8 }
+
+fn read_u64_le8(d: [u8], at: u64) -> u64 {
+    d[at].to_u64()
+        | (d[at + 1u64].to_u64() << 8u64)
+        | (d[at + 2u64].to_u64() << 16u64)
+        | (d[at + 3u64].to_u64() << 24u64)
+        | (d[at + 4u64].to_u64() << 32u64)
+        | (d[at + 5u64].to_u64() << 40u64)
+        | (d[at + 6u64].to_u64() << 48u64)
+        | (d[at + 7u64].to_u64() << 56u64)
+}
+
+pub fn cached_count(h: [u8]) -> u64 {
+    read_u64_le8(h, 8u64) & 0x7fff_ffff_ffff_ffffu64
+}
+
+pub fn invalidate_cache(mut h: Vec<u8>) {
+    if h.len() >= 16u64 {
+        h[15] = h[15] | 0x80u8
+    }
+}
+
+pub fn write_cache(mut h: Vec<u8>, count: u64) {
+    let v = count & 0x7fff_ffff_ffff_ffffu64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        h[8u64 + i] = ((v >> (i * 8u64)) & 255u64).to_u8()
+        i += 1u64
+    }
+}
+
+priv fn dense_get(h: [u8], idx: u64) -> u8 {
+    let bit = idx * 6u64
+    let byte = 16u64 + (bit >> 3u64)
+    let off = (bit & 7u64).to_u32()
+    let b0 = h[byte].to_u32()
+    let b1: u32 = if byte + 1u64 < h.len() { h[byte + 1u64].to_u32() } else { 0u32 }
+    if off <= 2u32 {
+        ((b0 >> off) & 63u32).to_u8()
+    } else {
+        (((b0 >> off) | (b1 << (8u32 - off))) & 63u32).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn dense_set(mut h: Vec<u8>, idx: u64, val: u8) {
+    let bit = idx * 6u64
+    let byte = 16u64 + (bit >> 3u64)
+    let off = (bit & 7u64).to_u32()
+    let mask: u32 = 63u32 << off
+    let v0 = h[byte].to_u32()
+    h[byte] = (((v0 & ~mask) | (val.to_u32() << off)) & 255u32).to_u8()
+    if off > 2u32 {
+        let mask2: u32 = 63u32 >> (8u32 - off)
+        let v1 = h[byte + 1u64].to_u32()
+        h[byte + 1u64] = (((v1 & ~mask2) | (val.to_u32() >> (8u32 - off))) & 255u32).to_u8()
+    }
+}
+
+/// Value of register `idx` in a sparse body, treating anything past the encoded runs as zero.
+priv fn sparse_get(body: [u8], idx: u64) -> u8 {
+    let i: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = body.len()
+    while i < n && pos <= idx {
+        let b = body[i]
+        if (b & 0xc0u8) == 0u8 {
+            let run = (b & 0x3fu8).to_u64() + 1u64
+            i += 1u64
+            if idx < pos + run { return 0u8 }
+            pos += run
+        } else if (b & 0xc0u8) == 0x40u8 {
+            let b2: u8 = if i + 1u64 < n { body[i + 1u64] } else { 0u8 }
+            let run = (((b & 0x3fu8).to_u64() << 8u64) | b2.to_u64()) + 1u64
+            i += 2u64
+            if idx < pos + run { return 0u8 }
+            pos += run
+        } else {
+            let val = (((b >> 2u8) & 0x1fu8) + 1u8)
+            let run = (b & 0x03u8).to_u64() + 1u64
+            i += 1u64
+            if idx < pos + run { return val }
+            pos += run
+        }
+    }
+    0u8
+}
+
+priv fn sparse_to_regs(body: [u8]) -> Vec<u8> {
+    let regs: Vec<u8> = Vec.with_capacity(REGS)
+    regs.resize_u8(REGS, 0u8)
+    let i: u64 = 0u64
+    let pos: u64 = 0u64
+    let n = body.len()
+    while i < n && pos < REGS {
+        let b = body[i]
+        let val: u8 = 0u8
+        let run: u64 = 0u64
+        if (b & 0xc0u8) == 0u8 {
+            val = 0u8
+            run = (b & 0x3fu8).to_u64() + 1u64
+            i += 1u64
+        } else if (b & 0xc0u8) == 0x40u8 {
+            val = 0u8
+            let b2: u8 = if i + 1u64 < n { body[i + 1u64] } else { 0u8 }
+            run = (((b & 0x3fu8).to_u64() << 8u64) | b2.to_u64()) + 1u64
+            i += 2u64
+        } else {
+            val = ((b >> 2u8) & 0x1fu8) + 1u8
+            run = (b & 0x03u8).to_u64() + 1u64
+            i += 1u64
+        }
+        let left = REGS - pos
+        let count = if run < left { run } else { left }
+        let k: u64 = 0u64
+        while k < count {
+            regs[pos + k] = val
+            k += 1u64
+        }
+        pos += count
+    }
+    regs
+}
+
+/// Canonical sparse body, or None if a value exceeds 32 or the body would exceed 2984 bytes.
+priv fn encode_sparse(regs: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(256u64)
+    let i: u64 = 0u64
+    while i < REGS {
+        let v = regs[i]
+        let j: u64 = i + 1u64
+        while j < REGS && regs[j] == v {
+            j += 1u64
+        }
+        let run = j - i
+        if v == 0u8 {
+            if run <= 64u64 {
+                out.push_byte((run - 1u64).to_u8())
+            } else {
+                let x = run - 1u64
+                out.push_byte((0x40u64 | (x >> 8u64)).to_u8())
+                out.push_byte((x & 255u64).to_u8())
+            }
+        } else {
+            if v > 32u8 { return .None }
+            let left: u64 = run
+            let k: u64 = 0u64
+            let chunks = (left + 3u64) / 4u64
+            while k < chunks {
+                let rem = left - k * 4u64
+                let c = if rem >= 4u64 { 4u64 } else { rem }
+                let op = 0x80u64 | ((v - 1u8).to_u64() << 2u64) | (c - 1u64)
+                out.push_byte(op.to_u8())
+                k += 1u64
+            }
+        }
+        if out.len() > SPARSE_MAX_BODY { return .None }
+        i = j
+    }
+    .Some(out)
+}
+
+priv fn dense_from_regs(old_header: [u8], regs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(DENSE_LEN)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        v.push_byte(if i == 4u64 { 0u8 } else if i == 15u64 { old_header[i] | 0x80u8 } else { old_header[i] })
+        i += 1u64
+    }
+    v.resize_u8(DENSE_LEN, 0u8)
+    let r: u64 = 0u64
+    while r < REGS {
+        let val = regs[r]
+        if val != 0u8 { dense_set(mut v, r, val) }
+        r += 1u64
+    }
+    v
+}
+
+/// Adds one element. `None` if the value is not a valid HLL; otherwise whether a register rose.
+pub fn add(mut h: Vec<u8>, elem: [u8]) -> Option<bool> {
+    if !is_valid(h) { return .None }
+    let (idx, val) = index_value(elem)
+    if is_dense(h) {
+        let old = dense_get(h, idx)
+        if val <= old { return .Some(false) }
+        dense_set(mut h, idx, val)
+        h[15] = h[15] | 0x80u8
+        return .Some(true)
+    }
+    let body = h[16u64..]
+    let old = sparse_get(body, idx)
+    if val <= old { return .Some(false) }
+    let regs = sparse_to_regs(body)
+    regs[idx] = val
+    let old_header: [u8; 16] = [0u8; 16]
+    let tmp = old_header
+    let k: u64 = 0u64
+    while k < 16u64 {
+        tmp[k] = h[k]
+        k += 1u64
+    }
+    // preserve old cached count bits; mark invalid
+    tmp[15] = tmp[15] | 0x80u8
+    if encode_sparse(regs) is .Some(sp) {
+        let out: Vec<u8> = Vec.with_capacity(16u64 + sp.len())
+        let q: u64 = 0u64
+        while q < 16u64 {
+            out.push_byte(tmp[q])
+            q += 1u64
+        }
+        out.push_bytes(sp)
+        h = out
+    } else {
+        let out = dense_from_regs(tmp, regs)
+        h = out
+    }
+    .Some(true)
+}
+
+/// Adds a batch of elements to one HLL, returning whether anything changed. One decode/encode
+/// for the whole batch.
+pub fn add_many(mut h: Vec<u8>, elems: [[u8]]) -> Option<bool> {
+    if !is_valid(h) { return .None }
+    let changed: bool = false
+    if is_dense(h) {
+        let n = elems.len()
+        let i: u64 = 0u64
+        while i < n {
+            let (idx, val) = index_value(elems[i])
+            let old = dense_get(h, idx)
+            if val > old {
+                dense_set(mut h, idx, val)
+                changed = true
+            }
+            i += 1u64
+        }
+        if changed { h[15] = h[15] | 0x80u8 }
+        return .Some(changed)
+    }
+    let regs = sparse_to_regs(h[16u64..])
+    let n = elems.len()
+    let i: u64 = 0u64
+    while i < n {
+        let (idx, val) = index_value(elems[i])
+        if val > regs[idx] {
+            regs[idx] = val
+            changed = true
+        }
+        i += 1u64
+    }
+    if !changed { return .Some(false) }
+    if encode_sparse(regs) is .Some(sp) {
+        let old: Vec<u8> = Vec.with_capacity(16u64)
+        let q: u64 = 0u64
+        while q < 16u64 {
+            old.push_byte(h[q])
+            q += 1u64
+        }
+        old[15] = old[15] | 0x80u8
+        old.push_bytes(sp)
+        h = old
+    } else {
+        let old: Vec<u8> = Vec.with_capacity(16u64)
+        let q: u64 = 0u64
+        while q < 16u64 {
+            old.push_byte(h[q])
+            q += 1u64
+        }
+        let d = dense_from_regs(old, regs)
+        h = d
+    }
+    .Some(true)
+}
+
+priv fn tau(x0: f64) -> f64 {
+    if x0 == 0.0f64 || x0 == 1.0f64 { return 0.0f64 }
+    let x: f64 = x0
+    let y: f64 = 1.0f64
+    let z: f64 = 1.0f64 - x
+    loop {
+        x = x.sqrt()
+        let zp = z
+        y = y * 0.5f64
+        let d = 1.0f64 - x
+        z = z - d * d * y
+        if zp == z { break }
+    }
+    z / 3.0f64
+}
+
+priv fn sigma(x0: f64) -> f64 {
+    if x0 == 1.0f64 { return 1.0f64 / 0.0f64 }
+    let x: f64 = x0
+    let y: f64 = 1.0f64
+    let z: f64 = x
+    loop {
+        x = x * x
+        let zp = z
+        z = z + x * y
+        y = y + y
+        if zp == z { break }
+    }
+    z
+}
+
+/// Cardinality from the raw estimator, ignoring the header cache.
+pub fn count(h: [u8]) -> Option<u64> {
+    if !is_valid(h) { return .None }
+    let hist: [u64; 64] = [0u64; 64]
+    if is_dense(h) {
+        let i: u64 = 0u64
+        while i < REGS {
+            let r = dense_get(h, i)
+            hist[r.to_u64()] += 1u64
+            i += 1u64
+        }
+    } else {
+        let body = h[16u64..]
+        let n = body.len()
+        let i: u64 = 0u64
+        let pos: u64 = 0u64
+        while i < n && pos < REGS {
+            let b = body[i]
+            let val: u64 = 0u64
+            let run: u64 = 0u64
+            if (b & 0xc0u8) == 0u8 {
+                val = 0u64
+                run = (b & 0x3fu8).to_u64() + 1u64
+                i += 1u64
+            } else if (b & 0xc0u8) == 0x40u8 {
+                val = 0u64
+                let b2: u8 = if i + 1u64 < n { body[i + 1u64] } else { 0u8 }
+                run = (((b & 0x3fu8).to_u64() << 8u64) | b2.to_u64()) + 1u64
+                i += 2u64
+            } else {
+                val = ((b >> 2u8) & 0x1fu8).to_u64() + 1u64
+                run = (b & 0x03u8).to_u64() + 1u64
+                i += 1u64
+            }
+            let left = REGS - pos
+            let take = if run < left { run } else { left }
+            hist[val] += take
+            pos += take
+        }
+        if pos < REGS { hist[0] += REGS - pos }
+    }
+    let m: f64 = 16384.0f64
+    let z: f64 = m * tau((m - hist[51].to_f64()) / m)
+    let j: i64 = 50i64
+    while j >= 1i64 {
+        z = z + hist[j.to_u64()].to_f64()
+        z = z * 0.5f64
+        j -= 1i64
+    }
+    z = z + m * sigma(hist[0].to_f64() / m)
+    let e: f64 = HLL_ALPHA_INF * m * m / z
+    .Some((e + 0.5f64).to_u64())
+}
+
+/// Returns the cached cardinality if valid, else computes it and writes it into the header.
+pub fn count_cached(mut h: Vec<u8>) -> Option<u64> {
+    if !is_valid(h) { return .None }
+    if cache_valid(h) { return .Some(cached_count(h)) }
+    let c = count(h) ?? { return .None }
+    write_cache(mut h, c)
+    .Some(c)
+}
+
+/// Merges `src` into `dst` (max of registers), invalidating dst's cache. Returns None when
+/// either value is invalid. The bool says whether any register increased.
+pub fn merge_into(mut dst: Vec<u8>, src: [u8]) -> Option<bool> {
+    if !is_valid(dst) || !is_valid(src) { return .None }
+    let dst_dense = is_dense(dst)
+    let src_dense = is_dense(src)
+    if dst_dense {
+        let changed: bool = false
+        let i: u64 = 0u64
+        while i < REGS {
+            let sv: u8 = if src_dense { dense_get(src, i) } else { 0u8 }
+            if !src_dense {
+                // sparse source: decode once below would be faster; this path is handled by
+                // a register array instead
+                break
+            }
+            let dv = dense_get(dst, i)
+            if sv > dv {
+                dense_set(mut dst, i, sv)
+                changed = true
+            }
+            i += 1u64
+        }
+        if !src_dense {
+            let sr = sparse_to_regs(src[16u64..])
+            let k: u64 = 0u64
+            while k < REGS {
+                let sv = sr[k]
+                let dv = dense_get(dst, k)
+                if sv > dv {
+                    dense_set(mut dst, k, sv)
+                    changed = true
+                }
+                k += 1u64
+            }
+        }
+        dst[15] = dst[15] | 0x80u8
+        return .Some(changed)
+    }
+    // dst is sparse
+    let dr = sparse_to_regs(dst[16u64..])
+    let sr: Vec<u8> = if src_dense {
+        let regs: Vec<u8> = Vec.with_capacity(REGS)
+        regs.resize_u8(REGS, 0u8)
+        let i: u64 = 0u64
+        while i < REGS {
+            regs[i] = dense_get(src, i)
+            i += 1u64
+        }
+        regs
+    } else {
+        sparse_to_regs(src[16u64..])
+    }
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < REGS {
+        if sr[i] > dr[i] {
+            dr[i] = sr[i]
+            changed = true
+        }
+        i += 1u64
+    }
+    let old: Vec<u8> = Vec.with_capacity(16u64)
+    let q: u64 = 0u64
+    while q < 16u64 {
+        old.push_byte(dst[q])
+        q += 1u64
+    }
+    old[15] = old[15] | 0x80u8
+    if !src_dense && encode_sparse(dr) is .Some(sp) {
+        old.push_bytes(sp)
+        dst = old
+    } else {
+        let d = dense_from_regs(old, dr)
+        dst = d
+    }
+    .Some(changed)
+}

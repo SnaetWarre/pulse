@@ -1,0 +1,68 @@
+namespace pulse.glob
+
+priv fn m(p: str, t: str) -> bool { matches(std.bytes.of_str(p), std.bytes.of_str(t), false) }
+
+test "glob basics" {
+    assert m("", "")
+    assert !m("", "a")
+    assert m("*", "")
+    assert m("*", "anything")
+    assert m("a*", "abc")
+    assert !m("a*", "bac")
+    assert m("a?c", "abc")
+    assert !m("a?c", "ac")
+    assert m("a*c", "ac")
+    assert m("a*c", "abbbc")
+    assert m("\\*", "*")
+    assert !m("\\*", "x")
+    assert m("\\", "\\")
+    assert m("a\\", "a\\")
+    assert !m("a\\", "a")
+    assert m("[abc]", "b")
+    assert !m("[abc]", "d")
+    assert m("[a-z]", "m")
+    assert m("[z-a]", "m")
+    assert m("[^a]", "b")
+    assert !m("[^a]", "a")
+    assert m("[a-c-e]", "-")
+    assert m("[a-c-e]", "e")
+    assert !m("[a-c-e]", "d")
+    assert m("[-a]", "-")
+    assert m("[-a]", "a")
+    assert !m("[-a]", "b")
+    assert m("[a-]", "a")
+    assert !m("[a-]", "-")
+    assert m("[a-]", "]")
+    assert m("[\\]]", "]")
+    assert !m("[\\]]", "\\")
+    assert m("[\\a]", "a")
+    assert m("[a-\\c]", "\\")
+    assert m("[a-c", "b")
+    assert !m("[a-c", "d")
+    assert m("[a-", "a")
+    assert m("[a-", "-")
+    assert !m("[", "a")
+    assert !m("[]a", "a")
+    assert m("[^]", "]")
+    assert m("[^]", "a")
+    assert m("[^]a", "]a")
+    assert !m("[^]a", "a]")
+    assert m("a**b", "ab")
+    assert m("a**b", "axxb")
+}
+
+test "glob case insensitive" {
+    assert matches(std.bytes.of_str("AbC*"), std.bytes.of_str("aBcdef"), true)
+    assert !matches(std.bytes.of_str("AbC*"), std.bytes.of_str("aBcdef"), false)
+    assert matches(std.bytes.of_str("[A-Z]"), std.bytes.of_str("m"), true)
+    assert matches(std.bytes.of_str("\\A"), std.bytes.of_str("a"), true)
+}
+
+test "glob no exponential backtracking" {
+    // a*a*a*a*b against many a's must finish at once.
+    let p = std.bytes.of_str("a*a*a*a*b")
+    let t: Vec<u8> = Vec.with_capacity(4096)
+    let i: u64 = 0u64
+    while i < 4096u64 { t.push_byte(97u8); i += 1u64 }
+    assert !matches(p, t, false)
+}

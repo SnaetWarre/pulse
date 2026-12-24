@@ -1,0 +1,1434 @@
+/// Numbers: Redis's strict integer and double conversion, the double reply format, and the
+/// x87-extended arithmetic behind INCRBYFLOAT and HINCRBYFLOAT.
+namespace pulse.num
+
+// ---------------------------------------------------------------------------
+// Integers
+
+/// Strict signed 64-bit decimal: an optional '-', no leading zeros (except "0"), no '-0',
+/// no '+', no whitespace, and a value in `i64`'s range. Matches Redis's INCRBY parser.
+pub fn parse_i64(d: [u8]) -> Option<i64> {
+    let n = d.len()
+    if n == 0u64 { return .None }
+    let neg = d[0] == 45u8
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    if neg && n == 1u64 { return .None }
+    let first = d[i]
+    if first < 48u8 || first > 57u8 { return .None }
+    if first == 48u8 {
+        if neg || i + 1u64 != n { return .None }
+        return .Some(0i64)
+    }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let j = i
+    let mag: u64 = 0u64
+    while j < n {
+        let c = d[j]
+        if c < 48u8 || c > 57u8 { return .None }
+        let digit = (c - 48u8).to_u64()
+        if mag > (limit - digit) / 10u64 { return .None }
+        mag = mag * 10u64 + digit
+        j += 1u64
+    }
+    if neg {
+        if mag == 9_223_372_036_854_775_808u64 { return .Some(std.i64.MIN) }
+        .Some(0i64 - mag.to_i64())
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+/// Strict unsigned 64-bit decimal: digits only, no leading zeros (except "0").
+pub fn parse_u64(d: [u8]) -> Option<u64> {
+    let n = d.len()
+    if n == 0u64 { return .None }
+    let first = d[0]
+    if first < 48u8 || first > 57u8 { return .None }
+    if first == 48u8 {
+        if n != 1u64 { return .None }
+        return .Some(0u64)
+    }
+    let j: u64 = 0u64
+    let mag: u64 = 0u64
+    while j < n {
+        let c = d[j]
+        if c < 48u8 || c > 57u8 { return .None }
+        let digit = (c - 48u8).to_u64()
+        if mag > (18_446_744_073_709_551_615u64 - digit) / 10u64 { return .None }
+        mag = mag * 10u64 + digit
+        j += 1u64
+    }
+    .Some(mag)
+}
+
+pub fn push_u64(mut out: str, v: u64) {
+    out.push_u64(v)
+}
+
+pub fn push_i64(mut out: str, v: i64) {
+    out.push_i64(v)
+}
+
+pub fn format_u64(v: u64) -> str {
+    let out: str = ""
+    out.push_u64(v)
+    out
+}
+
+pub fn format_i64(v: i64) -> str {
+    let out: str = ""
+    out.push_i64(v)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Doubles: parsing
+
+/// `true` for an ASCII digit.
+priv fn is_digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+/// A double as Redis accepts it in ZADD/ZINCRBY: like `strtod` with no leading or trailing
+/// space, `nan` rejected, `inf`/`infinity` and C99 hex floats accepted. Decimal input whose
+/// mantissa-adjusted exponent is outside [-342, 308] is rejected; within that window an
+/// overflow to infinity or underflow to zero is accepted, as the reference does.
+pub fn parse_double(d: [u8]) -> Option<f64> {
+    let n = d.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = d[0] == 45u8
+    if d[0] == 45u8 || d[0] == 43u8 { i = 1u64 }
+    if i == n { return .None }
+    // inf / infinity
+    if is_alpha(d[i]) {
+        return parse_inf(d, i, neg)
+    }
+    // hex float
+    if i + 1u64 < n && d[i] == 48u8 && (d[i + 1u64] == 120u8 || d[i + 1u64] == 88u8) {
+        if parse_hex_double(d, i + 2u64, neg) is .Some(v) { return .Some(v) }
+        return .None
+    }
+    // decimal: validate and find the exponent for the reference's range check.
+    let di: u64 = i
+    let digits: u64 = 0u64
+    let frac: u64 = 0u64
+    let seen_dot: bool = false
+    let mant_zero: bool = true
+    while di < n {
+        let c = d[di]
+        if is_digit(c) {
+            digits += 1u64
+            if c != 48u8 { mant_zero = false }
+            if seen_dot { frac += 1u64 }
+            di += 1u64
+        } else if c == 46u8 && !seen_dot {
+            seen_dot = true
+            di += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { return .None }
+    let exp_field: i64 = 0i64
+    let end = di
+    if di < n && (d[di] == 101u8 || d[di] == 69u8) {
+        let j = di + 1u64
+        let eneg = j < n && d[j] == 45u8
+        if eneg || (j < n && d[j] == 43u8) { j += 1u64 }
+        if j >= n || !is_digit(d[j]) { return .None }
+        let ev: i64 = 0i64
+        while j < n && is_digit(d[j]) {
+            if ev < 1_000_000i64 { ev = ev * 10i64 + (d[j] - 48u8).to_i64() }
+            j += 1u64
+        }
+        exp_field = if eneg { 0i64 - ev } else { ev }
+        if end != di { return .None }
+        if j != n { return .None }
+    } else if end != n {
+        return .None
+    }
+    if !mant_zero {
+        let e = exp_field - frac.to_i64()
+        if e < -342i64 || e > 308i64 { return .None }
+    }
+    // std's exact parser rounds every finite decimal correctly and returns inf/0 for the
+    // out-of-range values the reference lets through inside the exponent window.
+    let v: f64 = try { std.num.parse_f64_bytes(d)? } catch { std.Malformed { .. } => return .None }
+    if v != v { return .None }
+    if neg && v == 0.0 { return .Some(std.f64.from_bits(0x8000_0000_0000_0000u64)) }
+    .Some(v)
+}
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+/// Case-insensitive `inf` or `infinity`, starting at `i`, to the end of `d`.
+priv fn parse_inf(d: [u8], i: u64, neg: bool) -> Option<f64> {
+    let rem = d.len() - i
+    if rem != 3u64 && rem != 8u64 { return .None }
+    let b0 = d[i] | 32u8
+    let b1 = d[i + 1u64] | 32u8
+    let b2 = d[i + 2u64] | 32u8
+    if b0 != 105u8 || b1 != 110u8 || b2 != 102u8 { return .None }
+    if rem == 8u64 {
+        let b3 = d[i + 3u64] | 32u8
+        let b4 = d[i + 4u64] | 32u8
+        let b5 = d[i + 5u64] | 32u8
+        let b6 = d[i + 6u64] | 32u8
+        let b7 = d[i + 7u64] | 32u8
+        if b3 != 105u8 || b4 != 110u8 || b5 != 105u8 || b6 != 116u8 || b7 != 121u8 {
+            return .None
+        }
+    }
+    .Some(if neg { std.f64.from_bits(0xfff0_0000_0000_0000u64) } else { std.f64.from_bits(0x7ff0_0000_0000_0000u64) })
+}
+
+// ---------------------------------------------------------------------------
+// Doubles: formatting (the fpconv-style Grisu2 the reference's d2string uses)
+
+@derive(Copy)
+priv struct U128 {
+    hi: u64
+    lo: u64
+}
+
+priv fn u128_of(x: u64) -> U128 { U128 { hi: 0u64, lo: x } }
+
+@overflow(wrap)
+priv fn u128_add(a: U128, b: U128) -> U128 {
+    let lo = a.lo + b.lo
+    let carry: u64 = if lo < a.lo { 1u64 } else { 0u64 }
+    U128 { hi: a.hi + b.hi + carry, lo }
+}
+
+/// `a - b`; caller guarantees a >= b.
+@overflow(wrap)
+priv fn u128_sub(a: U128, b: U128) -> U128 {
+    let borrow: u64 = if a.lo < b.lo { 1u64 } else { 0u64 }
+    U128 { hi: a.hi - b.hi - borrow, lo: a.lo - b.lo }
+}
+
+@overflow(wrap)
+priv fn u128_mul10(a: U128) -> U128 {
+    let w0 = a.lo.mul_wide(10u64)
+    let hi = a.hi * 10u64 + w0.hi
+    U128 { hi, lo: w0.lo }
+}
+
+@overflow(wrap)
+priv fn u128_shl(a: U128, n: u64) -> U128 {
+    if n == 0u64 { return a }
+    if n >= 128u64 { return U128 { hi: 0u64, lo: 0u64 } }
+    if n >= 64u64 { return U128 { hi: a.lo << (n - 64u64), lo: 0u64 } }
+    U128 { hi: (a.hi << n) | (a.lo >> (64u64 - n)), lo: a.lo << n }
+}
+
+@overflow(wrap)
+priv fn u128_shr(a: U128, n: u64) -> U128 {
+    if n == 0u64 { return a }
+    if n >= 128u64 { return U128 { hi: 0u64, lo: 0u64 } }
+    if n >= 64u64 { return U128 { hi: 0u64, lo: a.hi >> (n - 64u64) } }
+    U128 { hi: a.hi >> n, lo: (a.lo >> n) | (a.hi << (64u64 - n)) }
+}
+
+priv fn u128_cmp(a: U128, b: U128) -> i32 {
+    if a.hi < b.hi { return -1i32 }
+    if a.hi > b.hi { return 1i32 }
+    if a.lo < b.lo { return -1i32 }
+    if a.lo > b.lo { return 1i32 }
+    0i32
+}
+
+priv fn u128_is_zero(a: U128) -> bool { a.hi == 0u64 && a.lo == 0u64 }
+
+@overflow(wrap)
+priv fn u128_bit_len(a: U128) -> u64 {
+    if a.hi != 0u64 { return 64u64 + (64u64 - a.hi.leading_zeros()) }
+    if a.lo != 0u64 { return 64u64 - a.lo.leading_zeros() }
+    0u64
+}
+
+@derive(Copy)
+priv struct Diy {
+    f: u64
+    e: i32
+}
+
+priv const POW10: [u64; 10] = [
+    1u64, 10u64, 100u64, 1000u64, 10000u64, 100000u64, 1000000u64, 10000000u64,
+    100000000u64, 1000000000u64,
+]
+
+/// Exact 10^-348, 10^-340, ..., 10^340 as normalized 64-bit DiyFp pairs.
+priv const CACHED_F: [u64; 87] = [
+    0xfa8fd5a0081c0288u64, 0xbaaee17fa23ebf76u64, 0x8b16fb203055ac76u64, 0xcf42894a5dce35eau64,
+    0x9a6bb0aa55653b2du64, 0xe61acf033d1a45dfu64, 0xab70fe17c79ac6cau64, 0xff77b1fcbebcdc4fu64,
+    0xbe5691ef416bd60cu64, 0x8dd01fad907ffc3cu64, 0xd3515c2831559a83u64, 0x9d71ac8fada6c9b5u64,
+    0xea9c227723ee8bcbu64, 0xaecc49914078536du64, 0x823c12795db6ce57u64, 0xc21094364dfb5637u64,
+    0x9096ea6f3848984fu64, 0xd77485cb25823ac7u64, 0xa086cfcd97bf97f4u64, 0xef340a98172aace5u64,
+    0xb23867fb2a35b28eu64, 0x84c8d4dfd2c63f3bu64, 0xc5dd44271ad3cdbau64, 0x936b9fcebb25c996u64,
+    0xdbac6c247d62a584u64, 0xa3ab66580d5fdaf6u64, 0xf3e2f893dec3f126u64, 0xb5b5ada8aaff80b8u64,
+    0x87625f056c7c4a8bu64, 0xc9bcff6034c13053u64, 0x964e858c91ba2655u64, 0xdff9772470297ebdu64,
+    0xa6dfbd9fb8e5b88fu64, 0xf8a95fcf88747d94u64, 0xb94470938fa89bcfu64, 0x8a08f0f8bf0f156bu64,
+    0xcdb02555653131b6u64, 0x993fe2c6d07b7facu64, 0xe45c10c42a2b3b06u64, 0xaa242499697392d3u64,
+    0xfd87b5f28300ca0eu64, 0xbce5086492111aebu64, 0x8cbccc096f5088ccu64, 0xd1b71758e219652cu64,
+    0x9c40000000000000u64, 0xe8d4a51000000000u64, 0xad78ebc5ac620000u64, 0x813f3978f8940984u64,
+    0xc097ce7bc90715b3u64, 0x8f7e32ce7bea5c70u64, 0xd5d238a4abe98068u64, 0x9f4f2726179a2245u64,
+    0xed63a231d4c4fb27u64, 0xb0de65388cc8ada8u64, 0x83c7088e1aab65dbu64, 0xc45d1df942711d9au64,
+    0x924d692ca61be758u64, 0xda01ee641a708deau64, 0xa26da3999aef774au64, 0xf209787bb47d6b85u64,
+    0xb454e4a179dd1877u64, 0x865b86925b9bc5c2u64, 0xc83553c5c8965d3du64, 0x952ab45cfa97a0b3u64,
+    0xde469fbd99a05fe3u64, 0xa59bc234db398c25u64, 0xf6c69a72a3989f5cu64, 0xb7dcbf5354e9beceu64,
+    0x88fcf317f22241e2u64, 0xcc20ce9bd35c78a5u64, 0x98165af37b2153dfu64, 0xe2a0b5dc971f303au64,
+    0xa8d9d1535ce3b396u64, 0xfb9b7cd9a4a7443cu64, 0xbb764c4ca7a44410u64, 0x8bab8eefb6409c1au64,
+    0xd01fef10a657842cu64, 0x9b10a4e5e9913129u64, 0xe7109bfba19c0c9du64, 0xac2820d9623bf429u64,
+    0x80444b5e7aa7cf85u64, 0xbf21e44003acdd2du64, 0x8e679c2f5e44ff8fu64, 0xd433179d9c8cb841u64,
+    0x9e19db92b4e31ba9u64, 0xeb96bf6ebadf77d9u64, 0xaf87023b9bf0ee6bu64,
+]
+
+/// Unbiased exponents of the cached powers: CACHED_F[idx] is 10^(-348 + 8*idx).
+priv const CACHED_E: [i32; 87] = [
+    -1220i32, -1193i32, -1166i32, -1140i32, -1113i32, -1087i32, -1060i32, -1034i32,
+    -1007i32, -980i32, -954i32, -927i32, -901i32, -874i32, -847i32, -821i32,
+    -794i32, -768i32, -741i32, -715i32, -688i32, -661i32, -635i32, -608i32,
+    -582i32, -555i32, -529i32, -502i32, -475i32, -449i32, -422i32, -396i32,
+    -369i32, -343i32, -316i32, -289i32, -263i32, -236i32, -210i32, -183i32,
+    -157i32, -130i32, -103i32, -77i32, -50i32, -24i32, 3i32, 30i32,
+    56i32, 83i32, 109i32, 136i32, 162i32, 189i32, 216i32, 242i32,
+    269i32, 295i32, 322i32, 348i32, 375i32, 402i32, 428i32, 455i32,
+    481i32, 508i32, 534i32, 561i32, 588i32, 614i32, 641i32, 667i32,
+    694i32, 720i32, 747i32, 774i32, 800i32, 827i32, 853i32, 880i32,
+    907i32, 933i32, 960i32, 986i32, 1013i32, 1039i32, 1066i32,
+]
+
+priv fn cached_e(idx: u64) -> i32 { CACHED_E[idx] }
+
+@overflow(wrap)
+priv fn diy_normalize(f: u64, e: i32) -> Diy {
+    let ff = f
+    let ee = e
+    while (ff & 0x8000_0000_0000_0000u64) == 0u64 {
+        ff = ff << 1u64
+        ee -= 1i32
+    }
+    Diy { f: ff, e: ee }
+}
+
+@overflow(wrap)
+priv fn diy_normalize_boundary(f: u64, e: i32) -> Diy {
+    let ff = f
+    let ee = e
+    while (ff & 0x0020_0000_0000_0000u64) == 0u64 {
+        ff = ff << 1u64
+        ee -= 1i32
+    }
+    ff = ff << 10u64
+    ee -= 10i32
+    Diy { f: ff, e: ee }
+}
+
+/// DiyFp multiply, rounded to the nearest 64-bit product.
+@overflow(wrap)
+priv fn diy_mul(a: Diy, b: Diy) -> Diy {
+    let w = a.f.mul_wide(b.f)
+    let f = w.hi + (w.lo >> 63u64)
+    Diy { f, e: a.e.wrapping_add(b.e) + 64i32 }
+}
+
+@derive(Copy)
+priv struct Digits {
+    b: [u8; 24]
+    n: u64
+}
+
+priv fn digits_push(mut d: Digits, v: u8) {
+    if d.n < 24u64 {
+        d.b[d.n] = 48u8 + v
+        d.n += 1u64
+    }
+}
+
+priv fn digits_dec(mut d: Digits, i: u64) {
+    if i < d.n && d.b[i] > 48u8 { d.b[i] -= 1u8 }
+}
+
+/// Rounds the decimal digits in `d` toward the nearest decimal to W inside [Mm, Mp].
+@overflow(wrap)
+priv fn grisu_round(mut d: Digits, delta: U128, rest0: U128, ten_k: U128, wp_w: U128) {
+    let rest = rest0
+    let dk = delta
+    while true {
+        if !(u128_cmp(rest, wp_w) < 0i32) { return }
+        let delta_rest = u128_sub(dk, rest)
+        if !(u128_cmp(delta_rest, ten_k) >= 0i32) { return }
+        let rest_plus = u128_add(rest, ten_k)
+        let cond1 = u128_cmp(rest_plus, wp_w) < 0i32
+        let cond2 = false
+        if !cond1 {
+            let lhs = u128_sub(wp_w, rest)
+            let rhs = u128_sub(rest_plus, wp_w)
+            cond2 = u128_cmp(lhs, rhs) > 0i32
+        }
+        if !(cond1 || cond2) { return }
+        if d.n == 0u64 { return }
+        digits_dec(mut d, d.n - 1u64)
+        rest = rest_plus
+    }
+}
+
+priv fn push_ascii(mut out: str, b: u8) {
+    out.push_byte(b & 127u8)
+}
+
+priv fn push_double_int(mut out: str, x: f64) {
+    let n = x.to_i64()
+    out.push_i64(n)
+}
+
+/// Appends the reference's `d2string` spelling of `x`: a `long long` in [-2^62, 2^62],
+/// otherwise fpconv-style Grisu2 digits with its fixed/scientific cutoffs. `-0.0` prints `0`.
+pub fn push_double(mut out: str, x: f64) {
+    let bits = x.to_bits()
+    let neg = (bits >> 63u64) != 0u64
+    let be = ((bits >> 52u64) & 0x7ffu64).to_u32()
+    let frac = bits & 0x000f_ffff_ffff_ffffu64
+    if be == 0x7ffu32 {
+        if frac != 0u64 {
+            out.push("nan")
+        } else if neg {
+            out.push("-inf")
+        } else {
+            out.push("inf")
+        }
+        return
+    }
+    if be == 0u32 && frac == 0u64 {
+        out.push("0")
+        return
+    }
+    // Integer fast path: d2string prints exact integers in [-2^62, 2^62].
+    if x == -4611686018427387904.0 || x == 4611686018427387904.0 || (x > -4611686018427387904.0 && x < 4611686018427387904.0) {
+        let iv = x.to_i64()
+        if iv.to_f64() == x {
+            out.push_i64(iv)
+            return
+        }
+    }
+    // DiyFp of the double.
+    let f: u64 = if be != 0u32 { frac + 0x0010_0000_0000_0000u64 } else { frac }
+    let e: i32 = if be != 0u32 { be.to_i32() - 1075i32 } else { -1074i32 }
+    let pl = diy_normalize_boundary((f << 1u64) + 1u64, e - 1i32)
+    let mi0: Diy = if f == 0x0010_0000_0000_0000u64 {
+        Diy { f: (f << 2u64) - 1u64, e: e - 2i32 }
+    } else {
+        Diy { f: (f << 1u64) - 1u64, e: e - 1i32 }
+    }
+    let mi = Diy { f: mi0.f << (mi0.e - pl.e).to_u64(), e: pl.e }
+    let w = diy_normalize(f, e)
+
+    // Pick the cached power so the scaled value has its binary point near the right place.
+    let dk: f64 = (-61i32 - w.e).to_f64() * 0.30102999566398114f64 + 347.0f64
+    let kk: i64 = dk.to_i64()
+    let kc: i64 = if dk > kk.to_f64() { kk + 1i64 } else { kk }
+    let idx: i64 = (kc >> 3i64) + 1i64
+    if idx < 0i64 { idx = 0i64 }
+    if idx > 86i64 { idx = 86i64 }
+    let uidx = idx.to_u64()
+    let cmk = Diy { f: CACHED_F[uidx], e: cached_e(uidx) }
+    let K0: i64 = -(-348i64 + (uidx << 3u64).to_i64())
+
+    let W = diy_mul(w, cmk)
+    let Wp0 = diy_mul(pl, cmk)
+    let Wm0 = diy_mul(mi, cmk)
+    let wp: u64 = Wp0.f - 1u64
+    let wm: u64 = Wm0.f + 1u64
+    let delta0: u64 = wp - wm
+    let shift: u64 = (0i32 - Wp0.e).to_u64()
+    let one_f: u64 = 1u64 << shift
+    let p1: u64 = wp >> shift
+    let p2: u64 = wp & (one_f - 1u64)
+    let wp_w0: u64 = wp - W.f
+    let kappa0: u64 = decimal_digits(p1)
+    let kappa: i64 = kappa0.to_i64()
+    let K: i64 = K0
+    let d = Digits { b: [48u8; 24], n: 0u64 }
+    let broke: bool = false
+
+    while kappa > 0i64 {
+        let ku = kappa.to_u64()
+        let div: u64 = if ku <= 10u64 { POW10[ku - 1u64] } else { 0u64 }
+        let dg: u64 = if ku <= 10u64 { p1 / div } else { 0u64 }
+        if ku <= 10u64 { p1 = p1 - dg * div }
+        if dg != 0u64 || d.n != 0u64 { digits_push(mut d, dg.to_u8()) }
+        kappa -= 1i64
+        let tmp = (p1 << shift) + p2
+        if tmp <= delta0 {
+            K += kappa
+            let k2 = kappa.to_u64()
+            let ten: U128 = if k2 <= 9u64 {
+                u128_shl(u128_of(POW10[k2]), shift)
+            } else {
+                U128 { hi: 0xffff_ffff_ffff_ffffu64, lo: 0xffff_ffff_ffff_ffffu64 }
+            }
+            grisu_round(mut d, u128_of(delta0), u128_of(tmp), ten, u128_of(wp_w0))
+            broke = true
+            break
+        }
+    }
+    if !broke {
+        let delta: U128 = u128_of(delta0)
+        let wp_w: U128 = u128_of(wp_w0)
+        let rest: U128 = u128_of(0u64)
+        let mask = one_f - 1u64
+        loop {
+            let t = u128_mul10(u128_of(p2))
+            let dg: u64 = u128_shr(t, shift).lo
+            if dg != 0u64 || d.n != 0u64 { digits_push(mut d, dg.to_u8()) }
+            p2 = t.lo & mask
+            delta = u128_mul10(delta)
+            wp_w = u128_mul10(wp_w)
+            kappa -= 1i64
+            if p2 < delta.lo && delta.hi == 0u64 {
+                K += kappa
+                rest = u128_of(p2)
+                grisu_round(mut d, delta, rest, u128_of(one_f), wp_w)
+                break
+            }
+        }
+    }
+
+    // Emit using fpconv's cutoffs.
+    let n = d.n
+    let K64 = K
+    if K64 >= 0i64 && K64 <= 7i64 {
+        if neg { out.push_byte(45u8) }
+        let i: u64 = 0u64
+        while i < n { push_ascii(mut out, d.b[i]); i += 1u64 }
+        let z: i64 = 0i64
+        while z < K64 { out.push_byte(48u8); z += 1i64 }
+        return
+    }
+    let E: i64 = K64 + n.to_i64() - 1i64
+    let plain_small = K64 < 0i64 && (K64 >= -6i64 || (E >= -3i64 && E <= 3i64))
+    if plain_small {
+        if neg { out.push_byte(45u8) }
+        if E >= 0i64 {
+            let ip = (E + 1i64).to_u64()
+            let i: u64 = 0u64
+            while i < ip && i < n { push_ascii(mut out, d.b[i]); i += 1u64 }
+            out.push_byte(46u8)
+            while i < n { push_ascii(mut out, d.b[i]); i += 1u64 }
+        } else {
+            out.push("0.")
+            let z: i64 = -E - 1i64
+            let i: i64 = 0i64
+            while i < z { out.push_byte(48u8); i += 1i64 }
+            let j: u64 = 0u64
+            while j < n { push_ascii(mut out, d.b[j]); j += 1u64 }
+        }
+        return
+    }
+    // scientific
+    if neg { out.push_byte(45u8) }
+    push_ascii(mut out, d.b[0])
+    if n > 1u64 {
+        out.push_byte(46u8)
+        let i: u64 = 1u64
+        while i < n { push_ascii(mut out, d.b[i]); i += 1u64 }
+    }
+    out.push_byte(101u8)
+    if E >= 0i64 {
+        out.push_byte(43u8)
+        out.push_u64(E.to_u64())
+    } else {
+        out.push_byte(45u8)
+        out.push_u64((0i64 - E).to_u64())
+    }
+}
+
+priv fn decimal_digits(x: u64) -> u64 {
+    let n: u64 = 1u64
+    let v: u64 = x
+    while v >= 10u64 {
+        n += 1u64
+        v = v / 10u64
+    }
+    n
+}
+
+pub fn format_double(x: f64) -> str {
+    let out: str = ""
+    push_double(mut out, x)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Big nonnegative integers (base 2^32) for exact decimal/hex conversion
+
+priv struct Big {
+    l: Vec<u32>
+}
+
+priv fn big_zero() -> Big {
+    let l: Vec<u32> = []
+    Big { l }
+}
+
+priv fn big_from_u64(x: u64) -> Big {
+    let b = Big { l: Vec.with_capacity(2) }
+    if x == 0u64 { return b }
+    b.l.push((x & 0xffff_ffffu64).to_u32())
+    let hi = x >> 32u64
+    if hi != 0u64 { b.l.push(hi.to_u32()) }
+    b
+}
+
+priv fn big_clone(a: Big) -> Big {
+    let out = Big { l: Vec.with_capacity(a.l.len()) }
+    let i: u64 = 0u64
+    while i < a.l.len() {
+        out.l.push(a.l[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn Big.trim(mut a: Big) {
+    while a.l.len() > 0u64 && a.l[a.l.len() - 1u64] == 0u32 {
+        let _ = a.l.pop() ?? 0u32
+    }
+}
+
+priv fn big_is_zero(a: Big) -> bool { a.l.len() == 0u64 }
+
+priv fn big_bit_len(a: Big) -> u64 {
+    let n = a.l.len()
+    if n == 0u64 { return 0u64 }
+    let top = a.l[n - 1u64]
+    (n - 1u64) * 32u64 + (32u64 - top.leading_zeros().to_u64())
+}
+
+@overflow(wrap)
+priv fn Big.mul_small(mut a: Big, m: u32) {
+    if a.l.len() == 0u64 || m == 1u32 { return }
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    while i < a.l.len() {
+        let t = a.l[i].to_u64() * m.to_u64() + carry
+        a.l[i] = (t & 0xffff_ffffu64).to_u32()
+        carry = t >> 32u64
+        i += 1u64
+    }
+    if carry != 0u64 { a.l.push(carry.to_u32()) }
+}
+
+@overflow(wrap)
+priv fn Big.add_small(mut a: Big, v: u32) {
+    let carry: u64 = v.to_u64()
+    let i: u64 = 0u64
+    while carry != 0u64 && i < a.l.len() {
+        let t = a.l[i].to_u64() + carry
+        a.l[i] = (t & 0xffff_ffffu64).to_u32()
+        carry = t >> 32u64
+        i += 1u64
+    }
+    if carry != 0u64 { a.l.push(carry.to_u32()) }
+}
+
+@overflow(wrap)
+priv fn Big.mul5(mut a: Big, k: u64) {
+    let n = k
+    while n >= 13u64 {
+        a.mul_small(1_220_703_125u32)
+        n -= 13u64
+    }
+    while n > 0u64 {
+        a.mul_small(5u32)
+        n -= 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn Big.shl_bits(mut a: Big, n: u64) {
+    if a.l.len() == 0u64 || n == 0u64 { return }
+    let words = n / 32u64
+    let bits = n % 32u64
+    let out: Vec<u32> = Vec.with_capacity(a.l.len() + words + 1u64)
+    let z: u64 = 0u64
+    while z < words {
+        out.push(0u32)
+        z += 1u64
+    }
+    if bits == 0u64 {
+        let i: u64 = 0u64
+        while i < a.l.len() {
+            out.push(a.l[i])
+            i += 1u64
+        }
+    } else {
+        let carry: u32 = 0u32
+        let i: u64 = 0u64
+        while i < a.l.len() {
+            let cur = a.l[i]
+            out.push((cur << bits.to_u32()) | carry)
+            carry = cur >> (32u32 - bits.to_u32())
+            i += 1u64
+        }
+        if carry != 0u32 { out.push(carry) }
+    }
+    a.l = out
+}
+
+@overflow(wrap)
+priv fn Big.shr1(mut a: Big) {
+    let i: u64 = a.l.len()
+    let carry: u32 = 0u32
+    while i > 0u64 {
+        i -= 1u64
+        let cur = a.l[i]
+        a.l[i] = (cur >> 1u32) | (carry << 31u32)
+        carry = cur & 1u32
+    }
+    a.trim()
+}
+
+@overflow(wrap)
+priv fn big_shr_bits(a: Big, n: u64) -> Big {
+    let out = Big { l: [] }
+    if n == 0u64 { return big_clone(a) }
+    let bl = big_bit_len(a)
+    if n >= bl { return out }
+    let words = n / 32u64
+    let bits = n % 32u64
+    let outlen = a.l.len() - words
+    let i: u64 = 0u64
+    let tmp: Vec<u32> = Vec.with_capacity(outlen)
+    while i < outlen {
+        let lo = a.l[words + i]
+        let v = lo >> bits.to_u32()
+        if bits != 0u64 && words + i + 1u64 < a.l.len() {
+            v = v | (a.l[words + i + 1u64] << (32u32 - bits.to_u32()))
+        }
+        tmp.push(v)
+        i += 1u64
+    }
+    let res = Big { l: tmp }
+    res.trim()
+    res
+}
+
+@overflow(wrap)
+priv fn big_cmp(a: Big, b: Big) -> i32 {
+    let la = a.l.len()
+    let lb = b.l.len()
+    if la < lb { return -1i32 }
+    if la > lb { return 1i32 }
+    let i: u64 = la
+    while i > 0u64 {
+        i -= 1u64
+        let x = a.l[i]
+        let y = b.l[i]
+        if x < y { return -1i32 }
+        if x > y { return 1i32 }
+    }
+    0i32
+}
+
+/// a -= b; caller guarantees a >= b.
+@overflow(wrap)
+priv fn Big.sub_assign(mut a: Big, b: Big) {
+    let borrow: u64 = 0u64
+    let i: u64 = 0u64
+    while i < a.l.len() {
+        let av = a.l[i].to_u64()
+        let bv = if i < b.l.len() { b.l[i].to_u64() } else { 0u64 }
+        let sub = bv + borrow
+        if av >= sub {
+            a.l[i] = (av - sub).to_u32()
+            borrow = 0u64
+        } else {
+            a.l[i] = (av + 4_294_967_296u64 - sub).to_u32()
+            borrow = 1u64
+        }
+        i += 1u64
+    }
+    a.trim()
+}
+
+priv fn big_bit(a: Big, p: u64) -> bool {
+    let limb = p / 32u64
+    if limb >= a.l.len() { return false }
+    ((a.l[limb] >> (p % 32u64).to_u32()) & 1u32) != 0u32
+}
+
+/// Any set bit at position < n.
+priv fn big_any_below(a: Big, n: u64) -> bool {
+    if n == 0u64 || a.l.len() == 0u64 { return false }
+    let words = n / 32u64
+    let bits = n % 32u64
+    let i: u64 = 0u64
+    while i < words && i < a.l.len() {
+        if a.l[i] != 0u32 { return true }
+        i += 1u64
+    }
+    if bits != 0u64 && words < a.l.len() {
+        let mask = (1u64 << bits) - 1u64
+        if (a.l[words].to_u64() & mask) != 0u64 { return true }
+    }
+    false
+}
+
+/// Shift right by n bits, rounding to nearest even.
+@overflow(wrap)
+priv fn big_round_shr(a: Big, n: u64) -> Big {
+    if n == 0u64 { return big_clone(a) }
+    if a.l.len() == 0u64 { return big_zero() }
+    let q = big_shr_bits(a, n)
+    let round_bit = big_bit(a, n - 1u64)
+    let sticky = big_any_below(a, n - 1u64)
+    if round_bit && (sticky || big_bit(q, 0u64)) {
+        q.add_small(1u32)
+    }
+    q
+}
+
+/// Compares a and b * 2^k.
+@overflow(wrap)
+priv fn big_cmp_shift(a: Big, b: Big, k: i64) -> i32 {
+    if k >= 0i64 {
+        let t = big_clone(b)
+        t.shl_bits(k.to_u64())
+        big_cmp(a, t)
+    } else {
+        let t = big_clone(a)
+        t.shl_bits((-k).to_u64())
+        big_cmp(t, b)
+    }
+}
+
+/// Quotient (fits 64 bits) and remainder of num / den; num >= den.
+@overflow(wrap)
+priv fn big_divmod(num: Big, den: Big) -> (u64, Big) {
+    let rem = big_clone(num)
+    let d = big_clone(den)
+    let shift0: u64 = big_bit_len(num) - big_bit_len(den)
+    d.shl_bits(shift0)
+    let shift: i64 = shift0.to_i64()
+    let q: u64 = 0u64
+    while shift >= 0i64 {
+        if big_cmp(rem, d) >= 0i32 {
+            rem.sub_assign(d)
+            q = q | (1u64 << shift.to_u64())
+        }
+        if shift == 0i64 { break }
+        d.shr1()
+        shift -= 1i64
+    }
+    (q, rem)
+}
+
+/// Rounds the exact nonnegative ratio num/den (plus a tiny positive tail when `sticky`) to
+/// a binary float with `prec` significand bits (hidden bit included), normal exponent range
+/// [emin, emax], and returns kind 0=zero, 1=finite (sig normalized with MSB at bit prec-1 for
+/// normal; smaller for subnormal with exp=emin), 2=infinite.
+@derive(Copy)
+priv struct RVal {
+    kind: u8
+    sig: u64
+    exp: i32
+}
+
+@overflow(wrap)
+priv fn round_ratio(num: Big, den: Big, sticky: bool, prec: u64, emin: i32, emax: i32) -> RVal {
+    if big_is_zero(num) { return RVal { kind: 0u8, sig: 0u64, exp: 0i32 } }
+    let ln: i64 = big_bit_len(num).to_i64()
+    let ld: i64 = big_bit_len(den).to_i64()
+    let k: i64 = ln - ld
+    let ge = big_cmp_shift(num, den, k) >= 0i32
+    if !ge { k -= 1i64 }
+    if k > emax.to_i64() { return RVal { kind: 2u8, sig: 0u64, exp: 0i32 } }
+    let minsub: i64 = emin.to_i64() - (prec.to_i64() - 1i64)
+    if k < minsub - 1i64 { return RVal { kind: 0u8, sig: 0u64, exp: 0i32 } }
+    let slot: i64 = if k < emin.to_i64() { emin.to_i64() } else { k }
+    let sh: i64 = (prec.to_i64() - 1i64) - slot
+    let n = big_clone(num)
+    let d = big_clone(den)
+    if sh >= 0i64 {
+        n.shl_bits(sh.to_u64())
+    } else {
+        d.shl_bits((-sh).to_u64())
+    }
+    let q: u64 = 0u64
+    let rem: Big = big_zero()
+    if big_cmp(n, d) < 0i32 {
+        rem = big_clone(n)
+    } else {
+        let (qq, rr) = big_divmod(n, d)
+        q = qq
+        rem = rr
+    }
+    let r2 = big_clone(rem)
+    r2.shl_bits(1u64)
+    let c = big_cmp(r2, d)
+    let up: bool = false
+    if c > 0i32 {
+        up = true
+    } else if c == 0i32 {
+        if sticky { up = true } else { up = (q & 1u64) != 0u64 }
+    }
+    let qq: u64 = q
+    let slot2: i64 = slot
+    if up {
+        if qq == 0xffff_ffff_ffff_ffffu64 {
+            slot2 += 1i64
+            if slot2 > emax.to_i64() { return RVal { kind: 2u8, sig: 0u64, exp: 0i32 } }
+            return RVal { kind: 1u8, sig: 0x8000_0000_0000_0000u64, exp: slot2.to_i32() }
+        }
+        qq += 1u64
+        if prec < 64u64 && qq == (1u64 << prec) {
+            qq = qq >> 1u64
+            slot2 += 1i64
+            if slot2 > emax.to_i64() { return RVal { kind: 2u8, sig: 0u64, exp: 0i32 } }
+        }
+    }
+    if qq == 0u64 { return RVal { kind: 0u8, sig: 0u64, exp: 0i32 } }
+    RVal { kind: 1u8, sig: qq, exp: slot2.to_i32() }
+}
+
+priv fn double_from_rval(rv: RVal, neg: bool) -> f64 {
+    let sign: u64 = if neg { 0x8000_0000_0000_0000u64 } else { 0u64 }
+    if rv.kind == 0u8 { return std.f64.from_bits(sign) }
+    if rv.kind == 2u8 { return std.f64.from_bits(sign | 0x7ff0_0000_0000_0000u64) }
+    let bits: u64 = if rv.sig >= 0x0010_0000_0000_0000u64 {
+        let expf: u64 = (rv.exp + 1023i32).to_u64()
+        (expf << 52u64) | (rv.sig & 0x000f_ffff_ffff_ffffu64)
+    } else {
+        rv.sig
+    }
+    std.f64.from_bits(sign | bits)
+}
+
+// ---------------------------------------------------------------------------
+// Hex floats (both double and x87 extended)
+
+priv fn hex_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    let l = c | 32u8
+    if l >= 97u8 && l <= 102u8 { return (l - 97u8).to_i32() + 10i32 }
+    -1i32
+}
+
+@derive(Copy)
+priv struct HexParsed {
+    ok: bool
+    neg: bool
+    zero: bool
+    rv: RVal
+    sticky: bool
+}
+
+/// Parses hex mantissa/exponent starting after `0x` for a float of `prec`, `emin`, `emax`.
+@overflow(wrap)
+priv fn parse_hex_rval(d: [u8], start: u64, neg: bool, prec: u64, emin: i32, emax: i32) -> Option<RVal> {
+    let n = d.len()
+    let i: u64 = start
+    let mant = big_zero()
+    let seen_dot: bool = false
+    let started: bool = false
+    let kept: u64 = 0u64
+    let dig_count: u64 = 0u64
+    let dropped: u64 = 0u64
+    let dropped_nz: bool = false
+    let frac: u64 = 0u64
+    let first_nz_idx: u64 = 0u64
+    let total_nibbles: u64 = 0u64
+    let hex_digits: u64 = 0u64
+    while i < n {
+        let c = d[i]
+        if c == 46u8 && !seen_dot {
+            seen_dot = true
+            i += 1u64
+            continue
+        }
+        let h = hex_val(c)
+        if h < 0i32 { break }
+        hex_digits += 1u64
+        if seen_dot { frac += 1u64 }
+        if !started {
+            if h == 0i32 {
+                i += 1u64
+                continue
+            }
+            started = true
+        }
+        if kept < 2048u64 {
+            mant.mul_small(16u32)
+            mant.add_small(h.to_u32())
+            kept += 1u64
+        } else {
+            dropped += 1u64
+            if h != 0i32 { dropped_nz = true }
+        }
+        let _ = dig_count
+        let _ = first_nz_idx
+        let _ = total_nibbles
+        i += 1u64
+    }
+    if hex_digits == 0u64 { return .None }
+    // exponent
+    let pexp: i64 = 0i64
+    if i < n && (d[i] == 112u8 || d[i] == 80u8) {
+        let j = i + 1u64
+        let eneg = j < n && d[j] == 45u8
+        if eneg || (j < n && d[j] == 43u8) { j += 1u64 }
+        if j >= n || hex_val(d[j]) < 0i32 { return .None }
+        // hex exponent digits are decimal digits
+        let pv: i64 = 0i64
+        while j < n {
+            let c = d[j]
+            if !is_digit(c) { return .None }
+            if pv < 1_000_000i64 { pv = pv * 10i64 + (c - 48u8).to_i64() }
+            j += 1u64
+        }
+        pexp = if eneg { 0i64 - pv } else { pv }
+        i = j
+    }
+    if i != n { return .None }
+    if !started {
+        return .Some(RVal { kind: 0u8, sig: 0u64, exp: 0i32 })
+    }
+    let e2: i64 = pexp - 4i64 * frac.to_i64() + 4i64 * dropped.to_i64()
+    let kest: i64 = (big_bit_len(mant).to_i64() - 1i64) + e2
+    let minsub_half: i64 = emin.to_i64() - prec.to_i64() - 1i64
+    if kest > emax.to_i64() + 1i64 {
+        return .Some(RVal { kind: 2u8, sig: 0u64, exp: 0i32 })
+    }
+    if kest < minsub_half {
+        return .Some(RVal { kind: 0u8, sig: 0u64, exp: 0i32 })
+    }
+    let num = big_clone(mant)
+    let den = big_from_u64(1u64)
+    if e2 >= 0i64 {
+        num.shl_bits(e2.to_u64())
+    } else {
+        den.shl_bits((-e2).to_u64())
+    }
+    let rv = round_ratio(num, den, dropped_nz, prec, emin, emax)
+    let _ = neg
+    .Some(rv)
+}
+
+priv fn parse_hex_double(d: [u8], i: u64, neg: bool) -> Option<f64> {
+    let .Some(rv) = parse_hex_rval(d, i, neg, 53u64, -1022i32, 1023i32) else { return .None }
+    if rv.kind == 2u8 { return .None }
+    if rv.kind == 0u8 {
+        // Hex input that underflows to zero (nonzero mantissa) is rejected; 0x0 is zero.
+        if !parse_hex_is_zero_mant(d, i) { return .None }
+        return .Some(double_from_rval(rv, neg))
+    }
+    .Some(double_from_rval(rv, neg))
+}
+
+// ---------------------------------------------------------------------------
+// x87 extended precision (80-bit) for INCRBYFLOAT / HINCRBYFLOAT
+
+/// An IEEE x87 80-bit extended float: finite values are (-1)^neg * sig * 2^(exp - 63), with
+/// `sig` normalized (bit 63 set) for normals and `exp = -16382` for subnormals. `kind` is
+/// 0 zero, 1 finite, 2 infinity, 3 NaN.
+@derive(Copy)
+pub struct Ext {
+    neg: bool
+    exp: i32
+    sig: u64
+    kind: u8
+}
+
+const EXT_EMIN: i32 = -16382
+const EXT_EMAX: i32 = 16383
+const EXT_PREC: u64 = 64u64
+const MAX_DEC_DIGITS: u64 = 12000u64
+
+pub fn Ext.zero(neg: bool) -> Ext { Ext { neg, exp: 0i32, sig: 0u64, kind: 0u8 } }
+
+pub fn Ext.is_zero(x: Ext) -> bool { x.kind == 0u8 }
+
+pub fn Ext.is_finite(x: Ext) -> bool { x.kind <= 1u8 }
+
+pub fn Ext.is_nan(x: Ext) -> bool { x.kind == 3u8 }
+
+/// Parses a long double exactly as INCRBYFLOAT accepts one: no spaces, nan rejected, inf
+/// accepted, hex floats accepted, decimal literals that overflow to infinity or underflow to
+/// zero rejected (zero mantissa accepted). `None` is the "value is not a valid float" case.
+@overflow(wrap)
+pub fn parse_ext(d: [u8]) -> Option<Ext> {
+    let n = d.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg = d[0] == 45u8
+    if d[0] == 45u8 || d[0] == 43u8 { i = 1u64 }
+    if i == n { return .None }
+    if is_alpha(d[i]) {
+        let .Some(v) = parse_inf(d, i, neg) else { return .None }
+        let _ = v
+        return .Some(Ext { neg, exp: 0i32, sig: 0u64, kind: 2u8 })
+    }
+    if i + 1u64 < n && d[i] == 48u8 && (d[i + 1u64] == 120u8 || d[i + 1u64] == 88u8) {
+        let .Some(rv) = parse_hex_rval(d, i + 2u64, neg, EXT_PREC, EXT_EMIN, EXT_EMAX) else { return .None }
+        if rv.kind == 0u8 {
+            // zero mantissa is accepted; underflowed nonzero is rejected
+            let z = parse_hex_is_zero_mant(d, i + 2u64)
+            if !z { return .None }
+            return .Some(Ext.zero(neg))
+        }
+        if rv.kind != 1u8 { return .None }
+        return .Some(Ext { neg, exp: rv.exp, sig: rv.sig, kind: 1u8 })
+    }
+    // Decimal
+    let di: u64 = i
+    let digits: u64 = 0u64
+    let frac: u64 = 0u64
+    let seen_dot: bool = false
+    let mant_zero: bool = true
+    let mant = big_zero()
+    let started: bool = false
+    let kept: u64 = 0u64
+    let dropped: u64 = 0u64
+    let dropped_nz: bool = false
+    while di < n {
+        let c = d[di]
+        if is_digit(c) {
+            digits += 1u64
+            let dv = (c - 48u8).to_u32()
+            if dv != 0u32 { mant_zero = false }
+            if seen_dot { frac += 1u64 }
+            if !started {
+                if dv != 0u32 {
+                    started = true
+                    if kept < MAX_DEC_DIGITS {
+                        mant.mul_small(10u32)
+                        mant.add_small(dv)
+                        kept += 1u64
+                    }
+                }
+            } else if kept < MAX_DEC_DIGITS {
+                mant.mul_small(10u32)
+                mant.add_small(dv)
+                kept += 1u64
+            } else {
+                dropped += 1u64
+                if dv != 0u32 { dropped_nz = true }
+            }
+            di += 1u64
+        } else if c == 46u8 && !seen_dot {
+            seen_dot = true
+            di += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { return .None }
+    let exp_field: i64 = 0i64
+    if di < n && (d[di] == 101u8 || d[di] == 69u8) {
+        let j = di + 1u64
+        let eneg = j < n && d[j] == 45u8
+        if eneg || (j < n && d[j] == 43u8) { j += 1u64 }
+        if j >= n || !is_digit(d[j]) { return .None }
+        let ev: i64 = 0i64
+        while j < n && is_digit(d[j]) {
+            if ev < 1_000_000i64 { ev = ev * 10i64 + (d[j] - 48u8).to_i64() }
+            j += 1u64
+        }
+        exp_field = if eneg { 0i64 - ev } else { ev }
+        if j != n { return .None }
+    } else if di != n {
+        return .None
+    }
+    if mant_zero { return .Some(Ext.zero(neg)) }
+    let e10: i64 = exp_field - frac.to_i64() + dropped.to_i64()
+    let dexp: i64 = (kept.to_i64() - 1i64) + e10
+    if dexp > 5000i64 || dexp < -5000i64 { return .None }
+    let num = big_clone(mant)
+    let den = big_from_u64(1u64)
+    if e10 >= 0i64 {
+        num.mul5(e10.to_u64())
+        num.shl_bits(e10.to_u64())
+    } else {
+        let k = (0i64 - e10).to_u64()
+        den.mul5(k)
+        den.shl_bits(k)
+    }
+    let rv = round_ratio(num, den, dropped_nz, EXT_PREC, EXT_EMIN, EXT_EMAX)
+    if rv.kind != 1u8 { return .None }
+    .Some(Ext { neg, exp: rv.exp, sig: rv.sig, kind: 1u8 })
+}
+
+/// True when the hex mantissa after `0x` has no nonzero digit and the exponent is valid.
+priv fn parse_hex_is_zero_mant(d: [u8], start: u64) -> bool {
+    let n = d.len()
+    let i: u64 = start
+    let any: bool = false
+    let nz: bool = false
+    let dot: bool = false
+    while i < n {
+        let c = d[i]
+        if c == 46u8 && !dot {
+            dot = true
+            i += 1u64
+        } else {
+            let h = hex_val(c)
+            if h < 0i32 { break }
+            any = true
+            if h != 0i32 { nz = true }
+            i += 1u64
+        }
+    }
+    let _ = any
+    !nz
+}
+
+/// Adds two extended floats with round-to-nearest-even.
+@overflow(wrap)
+pub fn add_ext(a: Ext, b: Ext) -> Ext {
+    if a.kind == 3u8 || b.kind == 3u8 { return Ext { neg: false, exp: 0i32, sig: 0u64, kind: 3u8 } }
+    if a.kind == 2u8 || b.kind == 2u8 {
+        if a.kind == 2u8 && b.kind == 2u8 && a.neg != b.neg {
+            return Ext { neg: false, exp: 0i32, sig: 0u64, kind: 3u8 }
+        }
+        let neg = if a.kind == 2u8 { a.neg } else { b.neg }
+        return Ext { neg, exp: 0i32, sig: 0u64, kind: 2u8 }
+    }
+    if a.kind == 0u8 { return b }
+    if b.kind == 0u8 { return a }
+    // Order by magnitude.
+    let big = a
+    let small = b
+    let swapped: bool = false
+    if big.exp < small.exp || (big.exp == small.exp && big.sig < small.sig) {
+        big = b
+        small = a
+        swapped = true
+    }
+    let _ = swapped
+    let neg = big.neg
+    let diff: i32 = big.exp - small.exp
+    let a128: U128 = u128_shl(u128_of(big.sig), 62u64)
+    let bbase: U128 = u128_shl(u128_of(small.sig), 62u64)
+    let bscaled: U128 = U128 { hi: 0u64, lo: 0u64 }
+    let dropped: bool = false
+    if diff <= 0i32 {
+        bscaled = bbase
+    } else if diff < 128i32 {
+        let du = diff.to_u64()
+        bscaled = u128_shr(bbase, du)
+        // bits shifted out?
+        let reconstructed = u128_shl(bscaled, du)
+        dropped = u128_cmp(reconstructed, bbase) != 0i32
+    } else {
+        dropped = small.sig != 0u64
+    }
+    let res: U128 = U128 { hi: 0u64, lo: 0u64 }
+    let sticky: bool = false
+    if big.neg == small.neg {
+        res = u128_add(a128, bscaled)
+        sticky = dropped
+    } else {
+        if dropped {
+            // exact = a - bscaled - eps = (a - bscaled - 1) + (1 - eps)
+            let one = U128 { hi: 0u64, lo: 1u64 }
+            let diff0 = u128_sub(a128, bscaled)
+            res = u128_sub(diff0, one)
+            sticky = true
+        } else {
+            res = u128_sub(a128, bscaled)
+        }
+    }
+    if u128_is_zero(res) && !sticky {
+        return Ext.zero(false)
+    }
+    // Highest set bit p in res.
+    let p: i64 = (u128_bit_len(res).to_i64() - 1i64)
+    // Actual exponent of bit p: big.exp - 125 + p.
+    let msb_exp: i64 = big.exp.to_i64() - 125i64 + p
+    let slot: i64 = if msb_exp < EXT_EMIN.to_i64() { EXT_EMIN.to_i64() } else { msb_exp }
+    let shift: i64 = slot - big.exp.to_i64() + 62i64
+    // Need q = round(res * 2^unit / 2^(slot-63)) = round(res / 2^(slot-63 - (big.exp-125)))
+    // unit exponent = big.exp - 125; quantum = slot - 63; drop = quantum - unit = slot - big.exp + 62 = shift
+    let q: u64 = 0u64
+    let slot2: i64 = slot
+    if shift <= 0i64 {
+        let t = u128_shl(res, (-shift).to_u64())
+        q = t.lo
+        // sticky below bit0: if sticky and t.hi==0? value slightly above; ignored except exact tie
+        // (can only matter if shift==0 and lower rounding bits zero)
+        if sticky {
+            // treat as tie-up only if q's discarded? here no discarded bits, sticky below LSB,
+            // which does not change rounding of an exact integer.
+        }
+    } else {
+        let sh = shift.to_u64()
+        let q128 = u128_shr(res, sh)
+        q = q128.lo
+        let round_bit = u128_bit(res, sh - 1u64)
+        let below = u128_any_below(res, sh - 1u64)
+        let up = round_bit && (below || sticky || ((q & 1u64) != 0u64))
+        if up {
+            if q == 0xffff_ffff_ffff_ffffu64 {
+                if slot2 + 1i64 > EXT_EMAX.to_i64() { return Ext { neg, exp: 0i32, sig: 0u64, kind: 2u8 } }
+                return Ext { neg, exp: (slot2 + 1i64).to_i32(), sig: 0x8000_0000_0000_0000u64, kind: 1u8 }
+            }
+            q += 1u64
+        }
+    }
+    if q == 0u64 { return Ext.zero(false) }
+    if q >= 0x8000_0000_0000_0000u64 {
+        // normal already at slot; if q overflowed from subnormal it is fine
+        if slot2 > EXT_EMAX.to_i64() { return Ext { neg, exp: 0i32, sig: 0u64, kind: 2u8 } }
+        return Ext { neg, exp: slot2.to_i32(), sig: q, kind: 1u8 }
+    }
+    // Subnormal q (slot must be emin).
+    Ext { neg, exp: EXT_EMIN, sig: q, kind: 1u8 }
+}
+
+@overflow(wrap)
+priv fn u128_bit(a: U128, p: u64) -> bool {
+    if p < 64u64 { ((a.lo >> p) & 1u64) != 0u64 } else { ((a.hi >> (p - 64u64)) & 1u64) != 0u64 }
+}
+
+@overflow(wrap)
+priv fn u128_any_below(a: U128, n: u64) -> bool {
+    if n == 0u64 { return false }
+    if n >= 64u64 {
+        if a.lo != 0u64 { return true }
+        if n == 64u64 { return false }
+        let k = n - 64u64
+        let mask = if k >= 64u64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << k) - 1u64 }
+        return (a.hi & mask) != 0u64
+    }
+    ((a.lo & ((1u64 << n) - 1u64)) != 0u64)
+}
+
+pub fn neg_ext(a: Ext) -> Ext {
+    Ext { neg: !a.neg, exp: a.exp, sig: a.sig, kind: a.kind }
+}
+
+/// Appends the reference's `ld2string(..., LD_STR_HUMAN)` spelling: `%.17Lf` with trailing
+/// zeros and the decimal point trimmed, and zero never signed.
+@overflow(wrap)
+pub fn push_ext_decimal(mut out: str, x: Ext) {
+    if x.kind == 3u8 { out.push("nan"); return }
+    if x.kind == 2u8 {
+        if x.neg { out.push("-inf") } else { out.push("inf") }
+        return
+    }
+    if x.kind == 0u8 || x.sig == 0u64 { out.push("0"); return }
+    // value * 10^17 = sig * 2^(exp-63) * 2^17 * 5^17 = (sig * 5^17) * 2^(exp - 46)
+    let a = big_from_u64(x.sig)
+    a.mul5(17u64)
+    let e2: i64 = x.exp.to_i64() - 46i64
+    let r: Big = big_zero()
+    if e2 >= 0i64 {
+        a.shl_bits(e2.to_u64())
+        r = a
+    } else {
+        r = big_round_shr(a, (0i64 - e2).to_u64())
+    }
+    if big_is_zero(r) {
+        out.push("0")
+        return
+    }
+    // Convert r to decimal digits (most significant first).
+    let chunks: Vec<u32> = Vec.with_capacity(560)
+    let tmp = big_clone(r)
+    while !big_is_zero(tmp) {
+        let rem = big_div_small(mut tmp, 1_000_000_000u32)
+        chunks.push(rem)
+    }
+    let digits: Vec<u8> = Vec.with_capacity(chunks.len() * 9u64)
+    // digits little-endian decimal digits
+    let ci: u64 = 0u64
+    while ci < chunks.len() {
+        let v = chunks[ci]
+        let k: u64 = 0u64
+        let limit: u64 = if ci + 1u64 == chunks.len() { 0u64 } else { 9u64 }
+        while k < 9u64 {
+            digits.push((v % 10u32).to_u8())
+            v = v / 10u32
+            k += 1u64
+        }
+        let _ = limit
+        ci += 1u64
+    }
+    // Trim leading zeros from the top chunk's padded digits.
+    let dlen: u64 = digits.len()
+    while dlen > 1u64 && digits[dlen - 1u64] == 0u8 {
+        dlen -= 1u64
+    }
+    // At least 18 digits? Point is 17 places from the right.
+    let frac_digits: u64 = 17u64
+    // Significant decimal digits are digits[low..dlen], least significant first.
+    let low: u64 = 0u64
+    while low < dlen && digits[low] == 0u8 {
+        low += 1u64
+    }
+    if x.neg { out.push_byte(45u8) }
+    let total = dlen
+    if total <= frac_digits {
+        out.push("0.")
+        let zeros = frac_digits - total
+        let z: u64 = 0u64
+        while z < zeros {
+            out.push_byte(48u8)
+            z += 1u64
+        }
+        let i: u64 = total
+        while i > low {
+            i -= 1u64
+            push_ascii(mut out, 48u8 + digits[i])
+        }
+    } else {
+        let k: u64 = total
+        while k > frac_digits {
+            k -= 1u64
+            push_ascii(mut out, 48u8 + digits[k])
+        }
+        if low < frac_digits {
+            out.push_byte(46u8)
+            let j: u64 = frac_digits
+            while j > low {
+                j -= 1u64
+                push_ascii(mut out, 48u8 + digits[j])
+            }
+        }
+    }
+}
+
+/// Divides a Big by a small divisor, returning the remainder and mutating in place.
+@overflow(wrap)
+priv fn big_div_small(mut a: Big, d: u32) -> u32 {
+    let rem: u64 = 0u64
+    let i: u64 = a.l.len()
+    while i > 0u64 {
+        i -= 1u64
+        let cur = (rem << 32u64) | a.l[i].to_u64()
+        a.l[i] = (cur / d.to_u64()).to_u32()
+        rem = cur % d.to_u64()
+    }
+    a.trim()
+    rem.to_u32()
+}
+
+/// INCRBYFLOAT's whole operation.
+@derive(Copy)
+pub enum IncrError {
+    Ok
+    BadFloat
+    NotFinite
+}
+
+pub fn incr_float(current: [u8], incr: [u8], mut out: str) -> IncrError {
+    let .Some(a) = parse_ext(current) else { return .BadFloat }
+    let .Some(b) = parse_ext(incr) else { return .BadFloat }
+    let r = add_ext(a, b)
+    if !r.is_finite() { return .NotFinite }
+    push_ext_decimal(mut out, r)
+    .Ok
+}
