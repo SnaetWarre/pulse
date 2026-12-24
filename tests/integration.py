@@ -1567,6 +1567,91 @@ def wait_until(cond, timeout=5.0):
         time.sleep(0.01)
 
 
+def plain(value):
+    """A reply without its types, and with None for an entry's id, time and address in SLOWLOG GET."""
+    kind, body = value
+    if kind == b"*" and body is not None:
+        body = [plain(v) for v in body]
+        return [None, None, None, body[3], None, *body[5:7]] if len(body) == 8 and isinstance(body[0], str) and isinstance(body[3], list) else body
+    return body.decode() if isinstance(body, bytes) else body
+
+
+@test("command_stats", checks=("slowlog", "secrets", "counts", "errors", "percentiles", "histogram", "together", "blocked"), timeout=60)
+def command_stats(ctx):
+    """SLOWLOG, LATENCY HISTOGRAM and what INFO says of commands, compared with Redis but for the times."""
+    servers = [ctx.start_target(), ctx.start_redis()]
+    conns = [ctx.conn(srv) for srv in servers]
+    others = [ctx.conn(srv) for srv in servers]
+
+    def both(check, *args, sort=False):
+        ours, theirs = (plain(c.command(*args)[1]) for c in conns)
+        if args[0] == "INFO":
+            ours, theirs = (re.sub(r"=[\d.]+(?=,p|\r)", "=N", re.sub(r"(usec|per_call|_sum|_max)=[\d.]+", r"\1=N", v)).split("\r\n") for v in (ours, theirs))
+        if sort:
+            ours, theirs = sorted(ours), sorted(theirs)
+        ctx.check(check, ours == theirs, f"{args}: pulse {ours} redis {theirs}")
+        return ours
+
+    def run(*commands):
+        """Sends them in one write."""
+        for c in conns:
+            c.send(b"".join(resp(*cmd.split(" ")) for cmd in commands))
+            for _ in commands:
+                c.read_reply_raw()
+
+    try:
+        run("CONFIG SET slowlog-log-slower-than 0", "CONFIG RESETSTAT", "SLOWLOG RESET")
+        run("SET a 1", "LPUSH a 1", "GET", "NOPE", "MULTI", "INCR a", "GET a", "EXEC", "OBJECT ENCODING a", "CLIENT SETNAME me")
+        both("slowlog", "SLOWLOG", "GET", "-1")
+        both("slowlog", "SLOWLOG", "GET", "2")
+        both("slowlog", "SLOWLOG", "GET", "-2")
+        both("counts", "INFO", "commandstats", sort=True)
+        both("errors", "INFO", "errorstats")
+        both("percentiles", "INFO", "latencystats", sort=True)
+        run("CONFIG SET slowlog-entry-max-argc 4 slowlog-entry-max-string-len 5", "SET long-key long-value EX 100", "MGET a b c d e")
+        both("slowlog", "SLOWLOG", "GET", "2")
+        run("CONFIG SET slowlog-max-len 3", "PING", "PING")
+        both("slowlog", "SLOWLOG", "LEN")
+        run("CONFIG SET slowlog-max-len 128 slowlog-entry-max-argc 32 slowlog-entry-max-string-len 128", "SLOWLOG RESET")
+        run("CONFIG SET masterauth one maxmemory 0", "HELLO 2 AUTH default two SETNAME me", "CONFIG SET requirepass three", "AUTH three",
+            "AUTH default three", "CONFIG SET requirepass %s" % "x", "AUTH x")
+        log = both("secrets", "SLOWLOG", "GET")
+        ctx.check("secrets", not {"one", "two", "three", "x"} & {word for entry in log for word in entry[3]}, f"{log}")
+        for c in conns:
+            c.command("CONFIG", "SET", "requirepass", "")
+
+        # A wait counts once, when it ends.
+        run("CONFIG RESETSTAT", "SLOWLOG RESET", "DEL q")
+        for c, other in zip(conns, others):
+            other.send(resp("BLPOP", "q", "0"))
+            wait_until(lambda: b"blocked_clients:1" in c.command("INFO", "clients")[1][1])
+            c.command("RPUSH", "q", "1")
+            other.read_reply_raw()
+            other.command("BLPOP", "q", "0.01")
+        for c in conns:
+            info = c.command("INFO", "commandstats")[1][1].decode()
+            ctx.check("blocked", "cmdstat_blpop:calls=2," in info, info)
+            log = [e[3] for e in plain(c.command("SLOWLOG", "GET")[1]) if e[3][0] == "BLPOP"]
+            ctx.check("blocked", log == [["BLPOP", "q", "0.01"], ["BLPOP", "q", "0"]], f"{log}")
+
+        # Without a low threshold, equal commands in a row are timed together. The counts are exact all the same.
+        run("CONFIG SET slowlog-log-slower-than 10000", "SET a 1", "CONFIG RESETSTAT")
+        run(*["SET a 1"] * 100, *["GET a"] * 50, "LPUSH a 1", *["GET a"] * 50, "SET a", *["SET a 1", "GET a"] * 20)
+        info = both("together", "INFO", "commandstats", sort=True)
+        ctx.check("together", {line.split(",")[0] for line in info if "cmdstat_get" in line or "cmdstat_set" in line}
+                  == {"cmdstat_get:calls=120", "cmdstat_set:calls=120"}, f"{info}")
+        both("together", "INFO", "errorstats")
+        for c in conns:
+            _, (_, both_commands) = c.command("LATENCY", "HISTOGRAM", "get", "nope", "config|resetstat")
+            _, get = both_commands[1]
+            steps = [v for _, v in get[3][1]]
+            ctx.check("histogram", both_commands[0][1] == b"get" and get[1][1] == b"120" and steps[-1] == b"120"
+                      and {int(us) for us in steps[::2]} <= {((1032 << i) - 1) // 1000 for i in range(20)}, f"{both_commands}")
+    finally:
+        for c in conns + others:
+            c.close()
+
+
 def client_id(conn):
     raw, _ = conn.command("CLIENT", "ID")
     return int(raw[1:])

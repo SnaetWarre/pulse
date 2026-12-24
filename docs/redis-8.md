@@ -121,7 +121,7 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub and `CLIENT` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG` and `LATENCY` commands.
 
 - `MIGRATE` is missing.
 - When `CLIENT TRACKING` remembers more than `tracking-table-max-keys` keys, Pulse forgets some at the start of a turn of its event loop, and Redis before the next command. A client with `NOLOOP` always hears of that in Pulse. In Redis it doesn't when its own command came next.
@@ -133,6 +133,11 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - A pause ends on time in Pulse, and up to 0.1 seconds late in Redis. A key or hash field that expires during a pause is still counted by `DBSIZE` and `HLEN` in Redis, and no longer in Pulse once a command touched it. Its event comes after the pause in both.
 - A client that sent `CLIENT REPLY OFF` or `SKIP` and then `QUIT` is disconnected. Redis keeps that connection open.
 - `CLIENT LIST` doesn't show the short-lived flags `u` and `c`.
+- Small commands that a client sends in a row are timed together when they are the same, and each counts as the average. So `INFO latencystats`, `LATENCY HISTOGRAM` and `slowlog-log-slower-than` don't see which one of them was slow. The number of calls is exact. Pulse times every command by itself while `slowlog-log-slower-than` is from 0 to 999 microseconds.
+- `SLOWLOG GET` always gives 0 as the CPU time. `LATENCY` knows the events `command` and `fast-command` only.
+- `SLOWLOG` hides the password of a `HELLO` that failed because of its version. Redis shows it.
+- When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
+- `AUTH` with a wrong password and a user name always gets a reply. Redis 8.12.2 sends none when the client sent more commands in the same write, and doesn't count the call.
 - `PUBSUB CHANNELS` lists the channels in another order, which Redis leaves open. So do `UNSUBSCRIBE` and its relatives without arguments.
 - `DUMP` gives the same value, but not always the same bytes. Compression can pick other matches, and large hashes, sets and streams can be cut or ordered differently. Redis can `RESTORE` what Pulse dumps, and the other way round, including streams from older Redis versions.
 - `RESTORE` refuses more damaged payloads than Redis, such as one with bytes left over, or a stream whose IDs fall. Redis 8.12.2 can crash on some of those.

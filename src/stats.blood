@@ -1,0 +1,344 @@
+/// How often commands ran and how long they took: INFO commandstats, errorstats and latencystats,
+/// SLOWLOG and LATENCY.
+///
+/// Reading the clock costs as much as a tenth of a GET. So small commands that a client sends in a row
+/// are timed together when they are the same, and each counts as the average. Everything else, and
+/// everything while SLOWLOG has a threshold under a millisecond, is timed one by one.
+namespace pulse.stats
+
+/// No command.
+const NONE: u64 = 0xffff_ffff
+
+/// The most that a small command reads or writes.
+const SMALL: u64 = 4096
+
+/// Redis stops counting kinds of errors here.
+const MAX_ERRORS: u64 = 128
+
+/// How many samples LATENCY keeps of each event.
+const MAX_SAMPLES: u64 = 160
+
+/// Commands that SLOWLOG got.
+@derive(Copy)
+pub struct Logged {
+    pub n: u64 = 0
+    /// In microseconds.
+    pub sum: u64 = 0
+    pub max: u64 = 0
+}
+
+fn Logged.add(mut l: Logged, us: u64) {
+    l.n += 1
+    l.sum += us
+    if us > l.max { l.max = us }
+}
+
+/// What INFO commandstats says of a command.
+@derive(Copy)
+pub struct Count {
+    pub calls: u64 = 0
+    pub ns: u64 = 0
+    /// It didn't run: wrong arguments, no permission.
+    pub rejected: u64 = 0
+    /// It ran and replied with an error.
+    pub failed: u64 = 0
+    pub logged: Logged = Logged {}
+}
+
+/// One entry of SLOWLOG.
+pub struct Slow {
+    pub id: u64
+    pub at: i64
+    pub us: u64
+    pub args: Vec<Vec<u8>>
+    pub argc: u64
+    pub addr: str
+    pub name: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Sample {
+    /// In seconds.
+    pub at: i64
+    pub ms: u64
+}
+
+/// An event that LATENCY watches.
+pub struct Event {
+    pub name: str
+    pub samples: Vec<Sample> = []
+    pub max: u64 = 0
+}
+
+fn no_counts() -> Vec<Count> { std.Vec.filled(pulse.table.COMMANDS.len, Count {}) }
+
+/// Commands that are timed together.
+pub struct Run {
+    /// Their id. NONE when the one that runs now is timed alone.
+    pub id: u64 = NONE
+    pub ran: u64 = 0
+    /// When they began, or the last command before them ended.
+    pub since: u64
+}
+
+pub struct Stats {
+    /// All commands are timed one by one.
+    each: bool = false
+    pub counts: Vec<Count> = no_counts()
+    /// For each command how many calls took how long. Empty until it ran.
+    pub times: Vec<Vec<u32>> = []
+    pub errors: Vec<(Vec<u8>, u64)> = []
+    pub error_replies: u64 = 0
+    // The configuration.
+    pub tracking: bool = true
+    pub percentiles: Vec<str> = ["50", "99", "99.9"]
+    slow_us: i64 = 10_000
+    slow_len: u64 = 128
+    slow_argc: u64 = 32
+    slow_text: u64 = 128
+    pub latency_ms: u64 = 0
+    /// SLOWLOG, the newest first.
+    pub slow: std.VecDeque<Slow> = std.VecDeque.new()
+    slow_id: u64 = 0
+    pub logged: Logged = Logged {}
+    pub events: Vec<Event> = []
+}
+
+// ---------------------------------------------------------------------------
+// How many calls took how long. Values up to 255 ns have a place each, and above that every power of
+// two has 128. So a value is off by less than 1%.
+
+const PLACES: u64 = 3072
+const LONGEST: u64 = 1_000_000_000
+
+pub fn place(ns: u64) -> u64 {
+    let v = if ns > LONGEST { LONGEST } else if ns == 0 { 1 } else { ns }
+    if v < 256 { return v }
+    let s = 56 - v.leading_zeros()
+    s * 128 + (v >> s)
+}
+
+/// The longest time in a place.
+pub fn longest(at: u64) -> u64 {
+    if at < 256 { return at }
+    let s = at / 128 - 1
+    ((at - s * 128 + 1) << s) - 1
+}
+
+/// The time that `percent` of the calls took at most.
+pub fn percentile(times: Vec<u32>, percent: f64) -> u64 {
+    let total: u64 = 0
+    for n in times { total += n.to_u64() }
+    let want = (percent / 100.0 * total.to_f64() + 0.5).to_u64()
+    if want == 0 { want = 1 }
+    let seen: u64 = 0
+    for i in 0..times.len() {
+        seen += times[i].to_u64()
+        // The 0th percentile is the shortest time in its place, as in Redis.
+        if seen >= want { return if percent == 0.0 && i > 0 { longest(i - 1) + 1 } else { longest(i) } }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Timing.
+
+/// Small commands that take about the same time every time.
+fn is_steady(id: u64) -> bool {
+    let f = pulse.table.FLAGS[id]
+    id == pulse.table.C_SET || f & pulse.table.FLAG_FAST != 0 && f & pulse.table.FLAG_BLOCKING == 0
+}
+
+@inline(always)
+pub fn begin() -> Run { Run { since: std.perf.now_ns() } }
+
+/// Counts what ran since the last time.
+@inline(always)
+pub fn end(mut ctx: pulse.ctx.Ctx, mut run: Run) {
+    if run.ran > 0 { lap(mut ctx, mut run) }
+    run.id = NONE
+}
+
+@inline(never)
+priv fn lap(mut ctx: pulse.ctx.Ctx, mut run: Run) {
+    let t = std.perf.now_ns()
+    count(mut ctx, run.id, run.ran, t.saturating_sub(run.since))
+    run.ran = 0
+    run.since = t
+}
+
+/// The next command is another one than the last, and `size` is what it reads.
+@inline(never)
+pub fn turn(mut ctx: pulse.ctx.Ctx, mut run: Run, id: u64, size: u64) {
+    end(mut ctx, mut run)
+    if !ctx.stats.each && size <= SMALL && is_steady(id) { run.id = id }
+}
+
+/// Command `id` is done. Its reply begins at `from`.
+@inline(always)
+pub fn done(mut ctx: pulse.ctx.Ctx, mut run: Run, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, out: std.bytes.Bytes, from: u64) {
+    run.ran = run.ran.wrapping_add(1)
+    // Also true for no reply at all.
+    let large = out.len().wrapping_sub(from).wrapping_sub(1) >= SMALL
+    if run.id != id || large || out.view_of()[from] == '-' { finish(mut ctx, mut run, ses, p, buf, id, out.view_of()[from..out.len()]) }
+}
+
+@inline(never)
+priv fn finish(mut ctx: pulse.ctx.Ctx, mut run: Run, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, reply: [u8]) {
+    let t = std.perf.now_ns()
+    let ns = t.saturating_sub(run.since)
+    let n = run.ran
+    run.ran = 0
+    run.since = t
+    if n == 1 { return ran_alone(mut ctx, ses, p, buf, id, ns, reply) }
+    count(mut ctx, id, n, ns)
+    if reply.len() > 0 && reply[0] == '-' { count_failure(mut ctx, id, reply) }
+}
+
+/// Counts command `id`, which took `ns`. If it blocks it counts when its wait ends.
+pub fn ran_alone(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, ns: u64, reply: [u8]) {
+    let all = ns + ctx.clients[ses.slot].spent
+    ctx.clients[ses.slot].spent = if ses.blocked { all } else { 0 }
+    if ses.blocked { return }
+    count(mut ctx, id, 1, all)
+    if reply.len() > 0 && reply[0] == '-' { count_failure(mut ctx, id, reply) }
+    let us = all / 1000
+    if ctx.stats.slow_us >= 0 && us >= ctx.stats.slow_us.to_u64() && pulse.table.FLAGS[id] & pulse.table.FLAG_SKIP_SLOWLOG == 0 {
+        log_slow(mut ctx, ses, p, buf, id, us)
+    }
+    let ms = us / 1000
+    if ctx.stats.latency_ms > 0 && ms >= ctx.stats.latency_ms {
+        sample(mut ctx, if pulse.table.FLAGS[id] & pulse.table.FLAG_FAST != 0 { "fast-command" } else { "command" }, ms)
+    }
+}
+
+priv fn count(mut ctx: pulse.ctx.Ctx, id: u64, n: u64, ns: u64) {
+    ctx.stats.counts[id].calls += n
+    ctx.stats.counts[id].ns += ns
+    if !ctx.stats.tracking { return }
+    if ctx.stats.times.len() == 0 { ctx.stats.times = std.Vec.from_fn(pulse.table.COMMANDS.len, |_i: u64| -> Vec<u32> { [] }) }
+    if ctx.stats.times[id].len() == 0 { ctx.stats.times[id] = std.Vec.filled(PLACES, 0u32) }
+    // Redis knows only whole microseconds.
+    let at = place(ns / n / 1000 * 1000)
+    ctx.stats.times[id][at] = ctx.stats.times[id][at].saturating_add(n.to_u32())
+}
+
+/// Command `id` ran and replied with an error.
+pub fn count_failure(mut ctx: pulse.ctx.Ctx, id: u64, reply: [u8]) {
+    ctx.stats.counts[id].failed += 1
+    note_error(mut ctx, reply)
+}
+
+/// Counts an error reply by its first word.
+pub fn note_error(mut ctx: pulse.ctx.Ctx, reply: [u8]) {
+    ctx.stats.error_replies += 1
+    let end: u64 = 1
+    while end < reply.len() && reply[end] != ' ' && reply[end] != '\r' { end += 1 }
+    let word = reply[1..end]
+    for i in 0..ctx.stats.errors.len() {
+        if ctx.stats.errors[i].0.view_of() == word { ctx.stats.errors[i].1 += 1; return }
+    }
+    if ctx.stats.errors.len() < MAX_ERRORS { ctx.stats.errors.push((word.to_vec(), 1)) }
+}
+
+/// CONFIG RESETSTAT.
+pub fn reset(mut ctx: pulse.ctx.Ctx) {
+    ctx.stats.counts = no_counts()
+    ctx.stats.times = []
+    ctx.stats.errors = []
+    ctx.stats.error_replies = 0
+    ctx.stats.logged = Logged {}
+}
+
+/// Takes over the configuration.
+pub fn configure(mut ctx: pulse.ctx.Ctx) {
+    ctx.stats.slow_us = ctx.config_i64(b"slowlog-log-slower-than")
+    ctx.stats.slow_len = ctx.config_u64(b"slowlog-max-len")
+    ctx.stats.slow_argc = ctx.config_u64(b"slowlog-entry-max-argc")
+    ctx.stats.slow_text = ctx.config_u64(b"slowlog-entry-max-string-len")
+    ctx.stats.latency_ms = ctx.config_u64(b"latency-monitor-threshold")
+    ctx.stats.tracking = (ctx.config_get(b"latency-tracking") ?? "yes") == "yes"
+    if pulse.cmd_stats.percentiles(std.bytes.of_str(ctx.config_get(b"latency-tracking-info-percentiles") ?? "")) is .Ok(list) { ctx.stats.percentiles = list }
+    ctx.stats.each = ctx.stats.slow_us >= 0 && ctx.stats.slow_us < 1000
+}
+
+// ---------------------------------------------------------------------------
+// SLOWLOG
+
+/// From where to where the arguments of a command are secret. The first is not less than the second
+/// when none are.
+priv fn secrets(id: u64, p: pulse.resp.Parser, buf: [u8]) -> (u64, u64) {
+    let argc = p.argc()
+    match id {
+        pulse.table.C_AUTH => (1, argc),
+        pulse.table.C_ACL_SETUSER => (2, argc),
+        pulse.table.C_HELLO | pulse.table.C_MIGRATE => {
+            for i in 2..argc {
+                let a = p.arg(buf, i)
+                if pulse.cmd.name_is(a, "AUTH2") { return (i + 1, pulse.cmd.least(i + 3, argc)) }
+                if pulse.cmd.name_is(a, "AUTH") { return (i + 1, pulse.cmd.least(if id == pulse.table.C_HELLO { i + 3 } else { i + 2 }, argc)) }
+            }
+            (argc, argc)
+        },
+        _ => (argc, argc),
+    }
+}
+
+priv fn is_secret(id: u64, p: pulse.resp.Parser, buf: [u8], i: u64) -> bool {
+    if id != pulse.table.C_CONFIG_SET || i < 3 || i % 2 == 0 { return false }
+    let name = p.arg(buf, i - 1)
+    pulse.cmd.name_is(name, "requirepass") || pulse.cmd.name_is(name, "masterauth") || pulse.cmd.name_is(name, "masteruser")
+        || pulse.cmd.name_is(name, "tls-key-file-pass") || pulse.cmd.name_is(name, "tls-client-key-file-pass")
+}
+
+/// The arguments of a command as SLOWLOG shows them: not all of a long list or a long text, and no secrets.
+priv fn log_slow(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64, us: u64) {
+    if ctx.stats.slow_len == 0 { return }
+    let argc = p.argc()
+    let shown = if argc > ctx.stats.slow_argc { ctx.stats.slow_argc - 1 } else { argc }
+    let (from, to) = secrets(id, p, buf)
+    let args: Vec<Vec<u8>> = Vec.with_capacity(shown + 1)
+    for i in 0..shown {
+        let a = p.arg(buf, i)
+        if i >= from && i < to || is_secret(id, p, buf, i) { args.push(b"(redacted)".to_vec()); continue }
+        if a.len() <= ctx.stats.slow_text { args.push(a.to_vec()); continue }
+        let b = std.bytes.Bytes.with_capacity(ctx.stats.slow_text + 32)
+        b.push_bytes(a[0..ctx.stats.slow_text])
+        b.push_str("... (")
+        b.push_u64(a.len() - ctx.stats.slow_text)
+        b.push_str(" more bytes)")
+        args.push(b.into_vec())
+    }
+    if shown < argc {
+        let b = std.bytes.Bytes.new()
+        b.push_str("... (")
+        b.push_u64(argc - shown)
+        b.push_str(" more arguments)")
+        args.push(b.into_vec())
+    }
+    let c = ctx.clients[ses.slot]
+    ctx.stats.slow.push_front(Slow { id: ctx.stats.slow_id, at: ctx.now_ms / 1000, us, args: move args, argc, addr: c.addr.clone(), name: c.name.clone() })
+    ctx.stats.slow_id += 1
+    ctx.stats.logged.add(us)
+    ctx.stats.counts[id].logged.add(us)
+    while ctx.stats.slow.len() > ctx.stats.slow_len { let _ = ctx.stats.slow.pop_back() }
+}
+
+// ---------------------------------------------------------------------------
+// LATENCY
+
+/// Remembers that an event took `ms`. Of those in the same second only the longest counts.
+priv fn sample(mut ctx: pulse.ctx.Ctx, name: str, ms: u64) {
+    let i: u64 = 0
+    while i < ctx.stats.events.len() && ctx.stats.events[i].name != name { i += 1 }
+    if i == ctx.stats.events.len() { ctx.stats.events.push(Event { name: name.clone() }) }
+    if ms > ctx.stats.events[i].max { ctx.stats.events[i].max = ms }
+    let at = ctx.now_ms / 1000
+    let n = ctx.stats.events[i].samples.len()
+    if n > 0 && ctx.stats.events[i].samples[n - 1].at == at {
+        if ms > ctx.stats.events[i].samples[n - 1].ms { ctx.stats.events[i].samples[n - 1].ms = ms }
+        return
+    }
+    if n == MAX_SAMPLES { let _ = ctx.stats.events[i].samples.try_remove(0) }
+    ctx.stats.events[i].samples.push(Sample { at, ms })
+}

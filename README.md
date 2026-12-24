@@ -36,7 +36,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 Build Pulse from a checkout with one command:
 
 ```sh
-blood pkg fetch && blood build pulse.main -o pulse
+blood pkg fetch && blood build pulse.main --lto thin -o pulse
 ```
 
 Start it, then talk to it from another terminal:
@@ -92,7 +92,7 @@ A case is one request or a short series, in RESP2 and RESP3. The 2 that differ n
 These work, but we have not compared them with Redis in the same depth yet:
 
 - Keyspace events
-- Server: `COMMAND`, `CONFIG`, `DBSIZE`, `INFO`, `TIME`, `SHUTDOWN`
+- Server: `COMMAND`, `CONFIG`, `DBSIZE`, `INFO`, `LATENCY`, `SLOWLOG`, `TIME`, `SHUTDOWN`
 
 Pulse answers any other Redis command with `ERR Pulse does not support '<name>' yet`.
 

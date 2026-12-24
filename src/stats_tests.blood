@@ -1,0 +1,40 @@
+namespace pulse.stats
+
+test "every time has a place, less than 1% off" {
+    let last: u64 = 0
+    let ns: u64 = 1
+    while ns < LONGEST - LONGEST / 100 {
+        let at = place(ns)
+        assert at >= last && at < PLACES
+        assert longest(at) >= ns && longest(at) - ns <= ns / 100
+        // The places are next to each other.
+        assert place(longest(at) + 1) == at + 1
+        last = at
+        ns += 1 + ns / 200
+    }
+    assert place(0) == 1
+    assert place(LONGEST) < PLACES
+    assert place(std.u64.MAX) == place(LONGEST)
+}
+
+test "percentiles" {
+    let times: Vec<u32> = std.Vec.filled(PLACES, 0u32)
+    assert percentile(times, 50.0) == 0
+    for i in 1u64..=100 { times[place(i * 1000)] += 1 }
+    assert percentile(times, 50.0) == longest(place(50_000))
+    assert percentile(times, 99.0) == longest(place(99_000))
+    assert percentile(times, 100.0) == longest(place(100_000))
+    assert percentile(times, 0.0) == longest(place(1000) - 1) + 1
+}
+
+test "steps of LATENCY HISTOGRAM add up" {
+    let times: Vec<u32> = std.Vec.filled(PLACES, 0u32)
+    times[place(1)] = 2
+    times[place(3000)] = 3
+    times[place(LONGEST)] = 4
+    let s = pulse.cmd_stats.steps(times)
+    assert s.len() == 3
+    assert s[0].0 == 1 && s[0].1 == 2
+    assert s[1].0 == 4 && s[1].1 == 5
+    assert s[2].1 == 9
+}
