@@ -105,6 +105,8 @@ pub struct Client {
     /// The command it ran last, `NO_COMMAND` when there was none or it doesn't exist.
     pub last_cmd: u64 = NO_COMMAND
     pub traffic: Traffic = Traffic {}
+    /// How long its command ran before it blocked, in nanoseconds.
+    pub spent: u64 = 0
     pub tracking: pulse.track.Tracking = pulse.track.Tracking {}
 }
 
@@ -219,6 +221,8 @@ pub struct Session {
     /// How many commands EXEC is running.
     pub exec_len: u64 = 0
     pub block_args: Vec<Vec<u8>> = []
+    /// Which of them were `$$` when the client sent them.
+    pub dollars: Vec<u64> = []
     /// HIMPORT fieldsets prepared on this connection.
     pub fieldsets: Vec<Fieldset> = []
     /// Flags.
@@ -306,7 +310,7 @@ pub struct Ctx {
     released: std.VecDeque<Held> = std.VecDeque.new()
     pub next_client_id: u64 = 1
     pub connections_received: u64 = 0
-    pub total_errors: u64 = 0
+    pub stats: pulse.stats.Stats = pulse.stats.Stats {}
     pub start_ms: i64 = 0
     pub now_ms: i64 = 0
     pub now_us: i64 = 0
@@ -437,10 +441,14 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "maxmemory-policy") { ctx.db.lfu = str_eq_ci(value, "allkeys-lfu") || str_eq_ci(value, "volatile-lfu"); ctx.db.set_quiet(false) }
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
+    if name.len() > 7 && (eq_ci(name[0..7], "slowlog") || eq_ci(name[0..7], "latency")) { pulse.stats.configure(mut ctx) }
     if eq_ci(name, "tracking-table-max-keys") { ctx.track.max_keys = ctx.config_u64(name) }
     if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
     if ctx.notify_flags != 0u32 { ctx.db.hooked = true }
 }
+
+/// `config_u64` for a parameter that can be negative.
+pub fn Ctx.config_i64(ctx: Ctx, name: [u8]) -> i64 { pulse.num.parse_i64(std.bytes.of_str(ctx.config_get(name) ?? "")) ?? 0 }
 
 /// Numeric value of a CONFIG parameter, 0 when missing or not a number.
 pub fn Ctx.config_u64(ctx: Ctx, name: [u8]) -> u64 {
@@ -1002,6 +1010,7 @@ pub fn Ctx.unblock(mut ctx: Ctx, mut ses: Session) {
     ses.silent_wait = false
     ses.block_deadline_ms = 0
     ses.block_args.clear()
+    ses.dollars.clear()
     if ctx.clients[ses.slot].id != ses.id { return }
     ctx.clients[ses.slot].blocked = false
     ctx.clients[ses.slot].postponed = false

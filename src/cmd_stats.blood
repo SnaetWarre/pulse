@@ -1,0 +1,389 @@
+/// SLOWLOG, LATENCY and the sections of INFO about commands. `pulse.stats` collects what they show.
+namespace pulse.cmd_stats
+
+const SLOWLOG_HELP: [str; 15] = [
+    "SLOWLOG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "GET [<count>]",
+    "    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
+    "    Entries are made of:",
+    "    id, timestamp, time in microseconds, arguments array, client IP and port,",
+    "    client name, total argument count, upper-bound estimate of CPU time in",
+    "    microseconds",
+    "    (0 when not measured: blocked, shorter than 10 milliseconds, or",
+    "    off-cpu-tracking is off)",
+    "LEN",
+    "    Return the length of the slowlog.",
+    "RESET",
+    "    Reset the slowlog.",
+    "HELP",
+    "    Print this help.",
+]
+
+const LATENCY_HELP: [str; 17] = [
+    "LATENCY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "DOCTOR",
+    "    Return a human readable latency analysis report.",
+    "GRAPH <event>",
+    "    Return an ASCII latency graph for the <event> class.",
+    "HISTORY <event>",
+    "    Return time-latency samples for the <event> class.",
+    "LATEST",
+    "    Return the latest latency samples for all events.",
+    "RESET [<event> ...]",
+    "    Reset latency data of one or more <event> classes.",
+    "    (default: reset all data for all event classes)",
+    "HISTOGRAM [COMMAND ...]",
+    "    Return a cumulative distribution of latencies in the format of a histogram for the specified command names.",
+    "    If no commands are specified then all histograms are replied.",
+    "HELP",
+    "    Print this help.",
+]
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> {
+    .Some(match id {
+        pulse.table.C_SLOWLOG_GET => slowlog_get(ctx, p, buf, mut out),
+        pulse.table.C_SLOWLOG_LEN => { pulse.resp.integer(mut out, ctx.stats.slow.len().to_i64()); .Continue },
+        pulse.table.C_SLOWLOG_RESET => { ctx.stats.slow.clear(); pulse.resp.simple(mut out, "OK"); .Continue },
+        pulse.table.C_SLOWLOG_HELP => pulse.cmd.reply_lines(mut out, SLOWLOG_HELP[..]),
+        pulse.table.C_LATENCY_HELP => pulse.cmd.reply_lines(mut out, LATENCY_HELP[..]),
+        pulse.table.C_LATENCY_LATEST => latest(ctx, mut out),
+        pulse.table.C_LATENCY_HISTORY => history(ctx, p.arg(buf, 2), mut out),
+        pulse.table.C_LATENCY_RESET => latency_reset(mut ctx, p, buf, mut out),
+        pulse.table.C_LATENCY_GRAPH => graph(ctx, ses, p.arg(buf, 2), mut out),
+        pulse.table.C_LATENCY_DOCTOR => doctor(ctx, ses, mut out),
+        pulse.table.C_LATENCY_HISTOGRAM => histogram(ctx, ses, p, buf, mut out),
+        _ => return .None,
+    })
+}
+
+fn slowlog_get(ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() > 3 { return pulse.cmd.reply_sub_shape(mut out, p, buf) }
+    let n: u64 = 10
+    if p.argc() == 3 {
+        let asked = pulse.cmd.parse_int(p.arg(buf, 2)) ?? -2
+        if asked < -1 { return pulse.cmd.fail_with(mut out, "ERR count should be greater than or equal to -1") }
+        n = if asked == -1 { std.u64.MAX } else { asked.to_u64() }
+    }
+    n = pulse.cmd.least(n, ctx.stats.slow.len())
+    pulse.resp.array(mut out, n)
+    for i in 0..n {
+        let e = ctx.stats.slow.get(i) ?? break
+        pulse.resp.array(mut out, 8)
+        pulse.resp.integer(mut out, e.id.to_i64())
+        pulse.resp.integer(mut out, e.at)
+        pulse.resp.integer(mut out, e.us.to_i64())
+        pulse.resp.array(mut out, e.args.len())
+        for a in e.args { pulse.resp.bulk(mut out, a.view_of()) }
+        pulse.resp.bulk_str(mut out, e.addr)
+        pulse.resp.bulk(mut out, e.name.view_of())
+        pulse.resp.integer(mut out, e.argc.to_i64())
+        // CPU time, which Pulse doesn't measure.
+        pulse.resp.integer(mut out, 0)
+    }
+    .Continue
+}
+
+fn event_of(ctx: pulse.ctx.Ctx, name: [u8]) -> Option<u64> {
+    for i in 0..ctx.stats.events.len() { if std.bytes.of_str(ctx.stats.events[i].name) == name { return .Some(i) } }
+    .None
+}
+
+fn latest(ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.array(mut out, ctx.stats.events.len())
+    for e in ctx.stats.events {
+        let last = e.samples[e.samples.len() - 1]
+        pulse.resp.array(mut out, 4)
+        pulse.resp.bulk_str(mut out, e.name)
+        pulse.resp.integer(mut out, last.at)
+        pulse.resp.integer(mut out, last.ms.to_i64())
+        pulse.resp.integer(mut out, e.max.to_i64())
+    }
+    .Continue
+}
+
+fn history(ctx: pulse.ctx.Ctx, name: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let .Some(i) = event_of(ctx, name) else { pulse.resp.array(mut out, 0); return .Continue }
+    let n = ctx.stats.events[i].samples.len()
+    pulse.resp.array(mut out, n)
+    for j in 0..n {
+        pulse.resp.array(mut out, 2)
+        pulse.resp.integer(mut out, ctx.stats.events[i].samples[j].at)
+        pulse.resp.integer(mut out, ctx.stats.events[i].samples[j].ms.to_i64())
+    }
+    .Continue
+}
+
+fn latency_reset(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let n: i64 = 0
+    if p.argc() == 2 {
+        n = ctx.stats.events.len().to_i64()
+        ctx.stats.events.clear()
+    }
+    for i in 2..p.argc() {
+        if event_of(ctx, p.arg(buf, i)) is .Some(at) { let _ = ctx.stats.events.try_remove(at); n += 1 }
+    }
+    pulse.resp.integer(mut out, n)
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// LATENCY GRAPH and DOCTOR
+
+const ROWS: u64 = 4
+const WIDTH: u64 = 80
+const MARKS: [u8; 3] = ['_', 'o', '#']
+
+/// `seconds` as a short text: "42s", "3m".
+fn age_text(seconds: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let n = seconds
+    let unit: u8 = 's'
+    if seconds >= 86400 { n = seconds / 86400; unit = 'd' }
+    else if seconds >= 3600 { n = seconds / 3600; unit = 'h' }
+    else if seconds >= 60 { n = seconds / 60; unit = 'm' }
+    b.push_i64(n)
+    b.push_byte(unit)
+    b.into_vec()
+}
+
+fn graph(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, name: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    let .Some(i) = event_of(ctx, name) else {
+        b.push_str("ERR No samples available for event '")
+        pulse.cmd.push_cstr(mut b, name)
+        b.push_str("'")
+        return pulse.cmd.fail_with(mut out, b.view_of())
+    }
+    let n = ctx.stats.events[i].samples.len()
+    let low = std.u64.MAX
+    let high: u64 = 0
+    for j in 0..n {
+        let ms = ctx.stats.events[i].samples[j].ms
+        if ms < low { low = ms }
+        if ms > high { high = ms }
+    }
+    b.push_str("${ctx.stats.events[i].name} - high $high ms, low $low ms (all time high ${ctx.stats.events[i].max} ms)\n")
+    for _ in 0..WIDTH { b.push_byte('-') }
+    b.push_byte('\n')
+    let from: u64 = 0
+    while from < n {
+        let to = pulse.cmd.least(from + WIDTH, n)
+        for r in 0..ROWS {
+            for j in from..to {
+                let steps = ROWS * MARKS.len
+                let at = if high == low { 0 } else { (ctx.stats.events[i].samples[j].ms - low) * steps / (high - low) }
+                if at == steps { at -= 1 }
+                let up = ROWS - 1 - r
+                b.push_byte(if at / MARKS.len == up { MARKS[at % MARKS.len] } else if at / MARKS.len > up { '|' } else { ' ' })
+            }
+            b.push_byte('\n')
+        }
+        // How long ago each was, written downwards.
+        for _ in from..to { b.push_byte(' ') }
+        b.push_byte('\n')
+        let row: u64 = 0
+        loop {
+            let line = std.bytes.Bytes.new()
+            let more = false
+            for j in from..to {
+                let t = age_text(ctx.now_ms / 1000 - ctx.stats.events[i].samples[j].at)
+                if row < t.len() { line.push_byte(t[row]); more = true } else { line.push_byte(' ') }
+            }
+            if !more { break }
+            b.push_bytes(line.view_of())
+            b.push_byte('\n')
+            row += 1
+        }
+        if to < n { b.push_byte('\n') }
+        from = to
+    }
+    pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
+    .Continue
+}
+
+/// `x` hundredths as a number with two decimals.
+pub fn push_hundredths(mut b: std.bytes.Bytes, x: u64) {
+    b.push_u64(x / 100)
+    b.push_byte('.')
+    if x % 100 < 10 { b.push_byte('0') }
+    b.push_u64(x % 100)
+}
+
+/// `us` microseconds as milliseconds with two decimals.
+pub fn push_ms(mut b: std.bytes.Bytes, us: u64) { push_hundredths(mut b, (us + 5) / 10) }
+
+fn doctor(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    if ctx.stats.latency_ms == 0 && ctx.stats.events.len() == 0 {
+        b.push_str("I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this Redis instance. You may use \"CONFIG SET latency-monitor-threshold <milliseconds>.\" in order to enable it. If we weren't in a deep space mission I'd suggest to take a look at https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency-monitor.\n")
+        pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
+        return .Continue
+    }
+    if ctx.stats.events.len() == 0 {
+        b.push_str("Dave, no latency spike was observed during the lifetime of this Redis instance, not in the slightest bit. I honestly think you ought to sit down calmly, take a stress pill, and think things over.\n")
+        pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
+        return .Continue
+    }
+    b.push_str("Dave, I have observed latency spikes in this Redis instance. You don't mind talking about it, do you Dave?\n\n")
+    let commands = false
+    let quick = false
+    for i in 0..ctx.stats.events.len() {
+        let e = ctx.stats.events[i]
+        if e.name == "command" { commands = true } else { quick = true }
+        let n = e.samples.len()
+        let sum: u64 = 0
+        for j in 0..n { sum += e.samples[j].ms }
+        let mean = sum / n
+        let off: u64 = 0
+        for j in 0..n { off += if e.samples[j].ms > mean { e.samples[j].ms - mean } else { mean - e.samples[j].ms } }
+        let span = ctx.now_ms / 1000 - e.samples[0].at
+        if span < 1 { span = 1 }
+        b.push_u64(i + 1)
+        b.push_str(". ${e.name}: $n latency spikes (average ${mean}ms, mean deviation ${off / n}ms, period ")
+        push_hundredths(mut b, (span.to_u64() * 200 + n) / (2 * n))
+        b.push_str(" sec). Worst all time event ${e.max}ms.\n")
+    }
+    b.push_str("\nI have a few advices for you:\n\n")
+    // Redis lets this wrap around too.
+    let us = ctx.stats.latency_ms.wrapping_mul(1000)
+    let slow_us = ctx.config_i64(b"slowlog-log-slower-than")
+    if !commands {
+    } else if slow_us < 0 {
+        b.push_str("- There are latency issues with potentially slow commands you are using. Try to enable the Slow Log Redis feature using the command 'CONFIG SET slowlog-log-slower-than $us'. If the Slow log is disabled Redis is not able to log slow commands execution for you.\n")
+    } else if slow_us.to_u64() > us {
+        b.push_str("- Your current Slow Log configuration only logs events that are slower than your configured latency monitor threshold. Please use 'CONFIG SET slowlog-log-slower-than $us'.\n")
+    }
+    if commands { b.push_str("- Check your Slow Log to understand what are the commands you are running which are too slow to execute. Please check https://redis.io/commands/slowlog for more information.\n") }
+    if quick {
+        b.push_str("- The system is slow to execute Redis code paths not containing system calls. This usually means the system does not provide Redis CPU time to run for long periods. You should try to:\n  1) Lower the system load.\n  2) Use a computer / VM just for Redis if you are running other software in the same system.\n  3) Check if you have a \"noisy neighbour\" problem.\n  4) Check with 'redis-cli --intrinsic-latency 100' what is the intrinsic latency in your system.\n  5) Check if the problem is allocator-related by recompiling Redis with MALLOC=libc, if you are using Jemalloc. However this may create fragmentation problems.\n")
+    }
+    if commands {
+        b.push_str("- Deleting, expiring or evicting (because of maxmemory policy) large objects is a blocking operation. If you have very large objects that are often deleted, expired, or evicted, try to fragment those objects into multiple smaller objects.\n")
+    }
+    pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// LATENCY HISTOGRAM
+
+/// The steps of the histogram that hold calls: the time, and how many calls took that long at most.
+fn steps(times: Vec<u32>) -> Vec<(u64, u64)> {
+    let r: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let seen: u64 = 0
+    for k in 0..21 {
+        // Doubles from 1024 ns on.
+        let last = pulse.stats.place(1024u64 << k)
+        let before = seen
+        while at < times.len() && (at <= last || k == 20) { seen += times[at].to_u64(); at += 1 }
+        if seen > before { r.push((pulse.stats.longest(last) / 1000, seen)) }
+    }
+    r
+}
+
+fn has_times(ctx: pulse.ctx.Ctx, id: u64) -> bool { id < ctx.stats.times.len() && ctx.stats.times[id].len() > 0 }
+
+fn histogram(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let ids: Vec<u64> = []
+    if p.argc() == 2 {
+        for id in 0..pulse.table.COMMANDS.len { if has_times(ctx, id) { ids.push(id) } }
+    }
+    for i in 2..p.argc() {
+        let name = p.arg(buf, i)
+        let bar = std.bytes.find_byte(name, 0, name.len(), '|')
+        let .Some(top) = pulse.table.lookup(name[0..bar]) else { continue }
+        if bar < name.len() {
+            if pulse.table.lookup_sub(top, name[bar + 1..name.len()]) is .Some(id) && has_times(ctx, id) { ids.push(id) }
+            continue
+        }
+        if has_times(ctx, top) { ids.push(top) }
+        let c = pulse.table.COMMANDS[top]
+        for id in c.sub_first.to_u64()..c.sub_first.to_u64() + c.sub_count.to_u64() { if has_times(ctx, id) { ids.push(id) } }
+    }
+    pulse.resp.map(mut out, ses.resp, ids.len())
+    for id in ids {
+        let s = steps(ctx.stats.times[id])
+        pulse.resp.bulk_str(mut out, pulse.table.COMMANDS[id].name)
+        pulse.resp.map(mut out, ses.resp, 2)
+        pulse.resp.bulk(mut out, "calls")
+        pulse.resp.integer(mut out, s[s.len() - 1].1.to_i64())
+        pulse.resp.bulk(mut out, "histogram_usec")
+        pulse.resp.map(mut out, ses.resp, s.len())
+        for (us, n) in s {
+            pulse.resp.integer(mut out, us.to_i64())
+            pulse.resp.integer(mut out, n.to_i64())
+        }
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// INFO
+
+pub fn info_commandstats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Commandstats\r\n")
+    for id in 0..pulse.table.COMMANDS.len {
+        let c = ctx.stats.counts[id]
+        if c.calls + c.rejected + c.failed == 0 { continue }
+        let us = c.ns / 1000
+        b.push_str("cmdstat_${pulse.table.COMMANDS[id].name}:calls=${c.calls},usec=$us,usec_per_call=")
+        push_hundredths(mut b, if c.calls == 0 { 0 } else { (us * 200 + c.calls) / (2 * c.calls) })
+        b.push_str(",rejected_calls=${c.rejected},failed_calls=${c.failed}")
+        if c.logged.n > 0 {
+            b.push_str(",slowlog_count=${c.logged.n},slowlog_time_ms_sum=")
+            push_ms(mut b, c.logged.sum)
+            b.push_str(",slowlog_time_ms_max=")
+            push_ms(mut b, c.logged.max)
+        }
+        b.push_str("\r\n")
+    }
+}
+
+pub fn info_errorstats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Errorstats\r\n")
+    let names: Vec<u64> = std.Vec.from_fn(ctx.stats.errors.len(), |i: u64| -> u64 { i })
+    names.sort_by(|x: u64, y: u64| -> std.Ordering { std.bytes.cmp(ctx.stats.errors[x].0.view_of(), ctx.stats.errors[y].0.view_of()) })
+    for i in names {
+        b.push_str("errorstat_")
+        b.push_bytes(ctx.stats.errors[i].0.view_of())
+        b.push_str(":count=${ctx.stats.errors[i].1}\r\n")
+    }
+}
+
+pub fn info_latencystats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+    b.push_str("# Latencystats\r\n")
+    if !ctx.stats.tracking { return }
+    for id in 0..ctx.stats.times.len() {
+        if ctx.stats.times[id].len() == 0 { continue }
+        b.push_str("latency_percentiles_usec_${pulse.table.COMMANDS[id].name}:")
+        let first = true
+        for q in ctx.stats.percentiles {
+            if !first { b.push_byte(',') }
+            first = false
+            let ns = pulse.stats.percentile(ctx.stats.times[id], pulse.num.parse_double(std.bytes.of_str(q)) ?? 0.0)
+            b.push_str("p$q=${ns / 1000}.")
+            let rest = ns % 1000
+            if rest < 100 { b.push_byte('0') }
+            if rest < 10 { b.push_byte('0') }
+            b.push_u64(rest)
+        }
+        b.push_str("\r\n")
+    }
+}
+
+/// The value of `latency-tracking-info-percentiles`, or what is wrong with it.
+pub fn percentiles(text: [u8]) -> Result<Vec<str>, str> {
+    let r: Vec<str> = []
+    if text.len() == 0 { return .Ok(r) }
+    let from: u64 = 0
+    while from <= text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), ' ')
+        let .Some(x) = pulse.num.parse_double(text[from..to]) else { return .Err("Invalid latency-tracking-info-percentiles parameters") }
+        if !(x >= 0.0 && x <= 100.0) { return .Err("latency-tracking-info-percentiles parameters should sit between [0.0,100.0]") }
+        // With six decimals.
+        r.push(pulse.num.format_double((x * 1_000_000.0).round_ties_even() / 1_000_000.0))
+        from = to + 1
+    }
+    .Ok(r)
+}

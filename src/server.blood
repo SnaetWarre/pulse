@@ -501,22 +501,23 @@ priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
     ctx.note(c.session, active)
 }
 
+@inline(never)
 priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     if c.session.blocked { return }
     ctx.actor = c.session.id
     let from = c.turn_from
-    let ran: u64 = 0
     let plain = pulse.cmd.is_plain(ctx, c.session)
     let warmed: u64 = 1
+    let run = pulse.stats.begin()
     while !c.closing {
         if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
         if warmed > 0 { warmed -= 1 }
         match c.parser.next(c.inbox.view_of()) {
             .Need => break,
             .Ready => {
-                let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain)
+                let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
                 c.parser.finish()
-                ran += 1
+                run.total += 1
                 if action is .Close {
                     c.closing = true
                     break
@@ -542,13 +543,16 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
                 let msg = std.bytes.Bytes.with_capacity(reason.len + 16)
                 msg.push_str("ERR ")
                 msg.push_str(reason)
+                let before = c.outbox.len()
                 pulse.resp.error(mut c.outbox, msg.view_of())
+                pulse.stats.note_error(mut ctx, c.outbox.view_of()[before..c.outbox.len()])
                 c.closing = true
                 break
             },
         }
     }
-    count_commands(mut ctx, mut c.session, ran)
+    pulse.stats.end(mut ctx, mut run)
+    count_commands(mut ctx, mut c.session, run.total)
     // Moving a long unread pipeline after every stop would cost more than running it.
     if !c.paused && !c.yielded || c.parser.start > c.inbox.len() / 2 {
         let gone = c.parser.compact()
@@ -855,6 +859,17 @@ priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool 
     true
 }
 
+/// Ends a wait that gave nothing. The reply begins at `from`.
+priv fn end_wait(mut ctx: pulse.ctx.Ctx, mut c: Conn, from: u64) {
+    if !c.session.postponed {
+        let req = blocked_request(c.session)
+        let p = pulse.resp.Parser.new()
+        c.session.blocked = false
+        if p.next(req.view_of()) is .Ready { pulse.stats.ran_alone(mut ctx, c.session, p, req.view_of(), c.session.last_cmd, 0, c.outbox.view_of()[from..c.outbox.len()]) }
+    }
+    ctx.unblock(mut c.session)
+}
+
 /// Runs the command that a pause held back.
 priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) {
     let req = blocked_request(c.session)
@@ -872,10 +887,13 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
         match o.what {
             .Kill => drop_client(mut conns[i]),
             .GiveUp | .Unblock => {
-                if conns[i].session.silent_wait {}
-                else if o.what == .GiveUp { pulse.resp.null_array_resp(mut conns[i].outbox, conns[i].session.resp) }
+                let from = conns[i].outbox.len()
+                let silent = conns[i].session.silent_wait
+                if o.what == .GiveUp { pulse.resp.null_array_resp(mut conns[i].outbox, conns[i].session.resp) }
                 else { pulse.resp.error(mut conns[i].outbox, "UNBLOCKED client unblocked via CLIENT UNBLOCK") }
-                ctx.unblock(mut conns[i].session)
+                if o.what == .Unblock { ctx.stats.counts[pulse.table.C_CLIENT_UNBLOCK].failed += 1 }
+                end_wait(mut ctx, mut conns[i], from)
+                if silent { conns[i].outbox.truncate(from) }
                 served.push_back(i)
             },
         }
@@ -898,8 +916,9 @@ priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
     }
     while ctx.pop_timeout(now_ms) is .Some((fd, sid)) {
         let .Some(i) = slot_of(conns, fd, sid) else { continue }
+        let from = conns[i].outbox.len()
         if !conns[i].session.silent_wait { pulse.resp.null_array_resp(mut conns[i].outbox, conns[i].session.resp) }
-        ctx.unblock(mut conns[i].session)
+        end_wait(mut ctx, mut conns[i], from)
         carry_on(mut ctx, mut conns[i], mut list, now_ms, lim)
         if ctx.db.news { settle(mut ctx, mut conns, mut list, i, now_ms, lim) }
     }

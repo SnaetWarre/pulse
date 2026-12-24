@@ -8,6 +8,7 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_CONFIG => cmd_config(mut ctx, mut ses, p, buf, now, mut out, id),
         pulse.table.C_INFO => cmd_info(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_TIME => cmd_time(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_SLOWLOG | pulse.table.C_LATENCY => return pulse.cmd_stats.dispatch(mut ctx, mut ses, p, buf, now, mut out, id),
         pulse.table.C_LOLWUT => cmd_lolwut(mut ctx, mut ses, p, buf, now, mut out),
         pulse.table.C_SHUTDOWN => cmd_shutdown(mut ctx, mut ses, p, buf, now, mut out),
         _ => return .None,
@@ -935,11 +936,11 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         if argc < 4u64 || (argc - 2u64) % 2u64 != 0u64 {
             return pulse.cmd.reply_syntax(mut out)
         }
+        let seen: Vec<str> = []
         let i: u64 = 2
         while i < argc {
             let pname = p.arg(buf, i)
-            let pval = p.arg(buf, i + 1u64)
-            if config_canonical(ctx, pname) is .None {
+            let .Some(canonical) = config_canonical(ctx, pname) else {
                 let b = std.bytes.Bytes.new()
                 b.push_str("ERR Unknown option or number of arguments for CONFIG SET - '")
                 pulse.cmd.push_cstr(mut b, pname)
@@ -951,6 +952,17 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
             if pulse.cmd.name_is(pname, "dir") || pulse.cmd.name_is(pname, "dbfilename") {
                 return config_failed(mut out, pname, "can't set protected config")
             }
+            // No more than there are parameters, because an unknown name ends this.
+            for name in seen {
+                if name == canonical { return config_failed(mut out, pname, "duplicate parameter") }
+            }
+            seen.push(canonical)
+            i += 2
+        }
+        i = 2
+        while i < argc {
+            let pname = p.arg(buf, i)
+            let pval = p.arg(buf, i + 1)
             if pval.len() > 0 && pulse.ctx.bytes_to_str(pval).len == 0 {
                 return config_failed(mut out, pname, "Pulse accepts only UTF-8 text here")
             }
@@ -970,6 +982,9 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                     }
                 }
             }
+            if pulse.cmd.name_is(pname, "latency-tracking-info-percentiles") {
+                if pulse.cmd_stats.percentiles(pval) is .Err(why) { return config_failed(mut out, pname, why) }
+            }
             let choices = choices_of(pname)
             if choices.len > 0 && chosen(pname, pval, choices) is .None {
                 return config_failed(mut out, pname, if choices == "yes, no" { "argument must be 'yes' or 'no'" } else { "argument(s) must be one of the following: $choices" })
@@ -984,7 +999,13 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
             let pname = p.arg(buf, j)
             let pval = p.arg(buf, j + 1u64)
             let canonical = config_canonical(ctx, pname) ?? ""
-            let value = if is_memory_param(pname) {
+            let value = if pulse.cmd.name_is(pname, "latency-tracking-info-percentiles") {
+                let b = std.bytes.Bytes.new()
+                if pulse.cmd_stats.percentiles(pval) is .Ok(list) {
+                    for x in list { if b.len() > 0 { b.push_byte(' ') }; b.push_str(x) }
+                }
+                b.to_str() ?? ""
+            } else if is_memory_param(pname) {
                 let n = parse_memory_bytes(pval) ?? 0u64
                 let b = std.bytes.Bytes.new()
                 b.push_u64(n)
@@ -1005,7 +1026,7 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         ctx.db.expired_keys = 0
         ctx.keyspace_hits = 0
         ctx.keyspace_misses = 0
-        ctx.total_errors = 0
+        pulse.stats.reset(mut ctx)
         pulse.resp.simple(mut out, "OK")
         return .Continue
     }
@@ -1058,7 +1079,6 @@ fn str_list_has(list: Vec<str>, name: str) -> bool {
 // ---------------------------------------------------------------------------
 // INFO, TIME, LOLWUT, SHUTDOWN
 
-fn info_sep(mut b: std.bytes.Bytes) { if b.len() > 0u64 { b.push_str("\r\n") } }
 
 fn info_server(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("# Server\r\n")
@@ -1129,11 +1149,15 @@ fn info_stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("\r\npubsub_patterns:"); b.push_u64(ctx.topic_names(pulse.ctx.PATTERN).len())
     b.push_str("\r\npubsubshard_channels:"); b.push_u64(ctx.topic_names(pulse.ctx.SHARD).len())
     b.push_str("\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n")
-    b.push_str("total_error_replies:"); b.push_u64(ctx.total_errors); b.push_str("\r\n")
+    b.push_str("total_error_replies:"); b.push_u64(ctx.stats.error_replies); b.push_str("\r\n")
     b.push_str("tracking_total_keys:"); b.push_u64(ctx.track.keys())
     b.push_str("\r\ntracking_total_items:"); b.push_u64(ctx.track.items)
     b.push_str("\r\ntracking_total_prefixes:"); b.push_u64(ctx.track.prefixes()); b.push_str("\r\n")
-    b.push_str("total_reads_processed:0\r\ntotal_writes_processed:0\r\nslowlog_commands_count:0\r\n")
+    b.push_str("total_reads_processed:0\r\ntotal_writes_processed:0\r\nslowlog_commands_count:${ctx.stats.logged.n}\r\nslowlog_commands_time_ms_max:")
+    pulse.cmd_stats.push_ms(mut b, ctx.stats.logged.max)
+    b.push_str("\r\nslowlog_commands_time_ms_sum:")
+    pulse.cmd_stats.push_ms(mut b, ctx.stats.logged.sum)
+    b.push_str("\r\n")
 }
 
 fn info_replication(mut b: std.bytes.Bytes) {
@@ -1167,40 +1191,44 @@ fn info_keyspace(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     }
 }
 
-fn build_info(ctx: pulse.ctx.Ctx, section: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(2048u64)
-    let all = section.len() == 0u64 || pulse.cmd.name_is(section, "ALL") || pulse.cmd.name_is(section, "EVERYTHING") || pulse.cmd.name_is(section, "DEFAULT")
-    if all || pulse.cmd.name_is(section, "SERVER") { info_sep(mut b); info_server(mut b, ctx) }
-    if all || pulse.cmd.name_is(section, "CLIENTS") { info_sep(mut b); info_clients(mut b, ctx) }
-    if all || pulse.cmd.name_is(section, "MEMORY") { info_sep(mut b); info_memory(mut b, ctx) }
-    if all || pulse.cmd.name_is(section, "PERSISTENCE") { info_sep(mut b); info_persistence(mut b, ctx) }
-    if all || pulse.cmd.name_is(section, "STATS") { info_sep(mut b); info_stats(mut b, ctx) }
-    if all || pulse.cmd.name_is(section, "REPLICATION") { info_sep(mut b); info_replication(mut b) }
-    if all || pulse.cmd.name_is(section, "CPU") { info_sep(mut b); info_cpu(mut b) }
-    if all || pulse.cmd.name_is(section, "MODULES") { info_sep(mut b); info_modules(mut b) }
-    if all || pulse.cmd.name_is(section, "CLUSTER") { info_sep(mut b); info_cluster(mut b) }
-    if all || pulse.cmd.name_is(section, "KEYSPACE") { info_sep(mut b); info_keyspace(mut b, ctx) }
-    b.into_vec()
-}
+const SECTIONS: [str; 17] = ["server", "clients", "memory", "persistence", "threads", "stats", "replication", "cpu", "hotkeys", "modules",
+    "commandstats", "errorstats", "latencystats", "cluster", "keyspace", "keysizes", "streams"]
+
+/// Sections that INFO shows only when asked for them or for all.
+const RARE: [str; 3] = ["commandstats", "latencystats", "streams"]
 
 fn cmd_info(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    let argc = p.argc()
-    if argc > 2u64 {
-        // Multiple sections: concatenate them.
-        let all = std.bytes.Bytes.with_capacity(4096u64)
-        let i: u64 = 1
-        while i < argc {
-            if i > 1u64 { all.push_str("\r\n") }
-            let part = build_info(ctx, p.arg(buf, i))
-            all.push_bytes(part.view_of())
-            i += 1
+    let b = std.bytes.Bytes.with_capacity(4096)
+    for name in SECTIONS {
+        let wanted = p.argc() == 1 && !listed(RARE, std.bytes.of_str(name))
+        for i in 1..p.argc() {
+            let a = p.arg(buf, i)
+            if pulse.cmd.name_is(a, name) || pulse.cmd.name_is(a, "all") || pulse.cmd.name_is(a, "everything")
+                || pulse.cmd.name_is(a, "default") && !listed(RARE, std.bytes.of_str(name)) { wanted = true }
         }
-        pulse.resp.verbatim(mut out, ses.resp, b"txt", all.view_of())
-        return .Continue
+        if !wanted { continue }
+        if b.len() > 0 { b.push_str("\r\n") }
+        match name {
+            "server" => info_server(mut b, ctx),
+            "clients" => info_clients(mut b, ctx),
+            "memory" => info_memory(mut b, ctx),
+            "persistence" => info_persistence(mut b, ctx),
+            "threads" => b.push_str("# Threads\r\n"),
+            "stats" => info_stats(mut b, ctx),
+            "replication" => info_replication(mut b),
+            "cpu" => info_cpu(mut b),
+            "hotkeys" => b.push_str("# Hotkeys\r\n"),
+            "modules" => info_modules(mut b),
+            "commandstats" => pulse.cmd_stats.info_commandstats(mut b, ctx),
+            "errorstats" => pulse.cmd_stats.info_errorstats(mut b, ctx),
+            "latencystats" => pulse.cmd_stats.info_latencystats(mut b, ctx),
+            "cluster" => info_cluster(mut b),
+            "keyspace" => info_keyspace(mut b, ctx),
+            "keysizes" => b.push_str("# Keysizes\r\n"),
+            _ => b.push_str("# Streams\r\n"),
+        }
     }
-    let sec: [u8] = if argc == 2u64 { p.arg(buf, 1) } else { b"" }
-    let text = build_info(ctx, sec)
-    pulse.resp.verbatim(mut out, ses.resp, b"txt", text.view_of())
+    pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
     .Continue
 }
 

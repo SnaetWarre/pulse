@@ -34,7 +34,7 @@ jobs:
       - run: blood lint
       - run: blood test
       - run: blood test --release
-      - run: blood build pulse.main -o pulse
+      - run: blood build pulse.main --lto thin -o pulse
       - run: python3 tests/integration.py --pulse ./pulse --network io_uring
       - run: python3 tests/integration.py --pulse ./pulse --network epoll
       - name: Compare with Redis 8.12.2

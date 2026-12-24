@@ -284,7 +284,6 @@ fn run_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let done: Option<Action> = try { route(mut ctx, mut ses, p, buf, now, mut out, id)? } catch {
         pulse.db.WrongType { .. } => {
             out.truncate(before)
-            ctx.total_errors += 1
             .Some(reply_wrongtype(mut out))
         }
     }
@@ -302,6 +301,15 @@ fn run_apart(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
     if quiet { ctx.db.set_quiet(false) }
     if ses.tracking { pulse.track.remember(mut ctx, ses, p, buf, id) }
+    act
+}
+
+/// `run_apart`, counted in `Ctx.stats`.
+fn timed(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Action {
+    let before = out.len()
+    let from = std.perf.now_ns()
+    let act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
+    pulse.stats.ran_alone(mut ctx, ses, p, buf, id, std.perf.now_ns().saturating_sub(from), out.view_of()[before..out.len()])
     act
 }
 
@@ -443,26 +451,27 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         if admit(mut ctx, mut ses, p, buf, mut out, t) is .Some(id) {
             ctx.not_run -= 1
             if id == pulse.table.C_CLIENT_REPLY {
-                act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
+                act = timed(mut ctx, mut ses, p, buf, now, mut out, id)
                 if silent && out.len() > before && out.view_of()[before] == '-' { out.truncate(before); ses.skip_replies = 0 }
                 return act
             }
-            act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
+            act = timed(mut ctx, mut ses, p, buf, now, mut out, id)
             shown = confirms(id) && !(id == pulse.table.C_RESET && skipped)
         } else if ses.postponed {
             ses.block_args = copy_args(p, buf)
             return .Continue
         } else if out.view_of()[before] == '-' {
-            ctx.total_errors += 1
+            if ses.last_cmd != pulse.ctx.NO_COMMAND { ctx.stats.counts[ses.last_cmd].rejected += 1 }
+            pulse.stats.note_error(mut ctx, out.view_of()[before..out.len()])
             if ses.multi { ses.multi_error = true }
         }
     } else {
         let name = p.arg(buf, 0)
         // A browser sent here by a hostile page talks HTTP: hang up before it reaches a body.
         if name_is(name, "Host:") || name_is(name, "POST") { return .Close }
-        ctx.total_errors += 1
         if ses.multi { ses.multi_error = true }
         reply_unknown(mut out, p, buf)
+        pulse.stats.note_error(mut ctx, out.view_of()[before..out.len()])
     }
     // CLIENT CACHING lasts until a command that isn't about the client itself, or the end of a MULTI.
     if ses.tracking && !ses.multi && !ses.blocked && !about_client(ses.last_cmd) { ctx.clients[ses.slot].tracking.caching = false }
@@ -488,17 +497,25 @@ pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:
 /// commands on data can't change it.
 @inline(always)
-pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, mut plain: bool) -> Action {
+pub fn exec_next(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, mut plain: bool, mut run: pulse.stats.Run) -> Action {
     if p.argc() == 0 { return .Continue }
     let top = p.command(buf)
     if top is .Some(id) {
         let span = pulse.table.SPAN[id].to_u64()
         if plain && p.argc() >= span & 255 && p.argc() <= span >> 8 {
             ses.last_cmd = id
-            return run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+            // A large command doesn't hide behind small ones of the same kind.
+            if id != run.id || p.pos.wrapping_sub(p.start) > pulse.stats.SMALL { pulse.stats.turn(mut ctx, mut run, id, p.pos.wrapping_sub(p.start)) }
+            let from = out.len()
+            let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
+            pulse.stats.done(mut ctx, mut run, ses, p, buf, id, out, from)
+            return act
         }
     }
+    pulse.stats.end(mut ctx, mut run)
     let act = run_checked(mut ctx, mut ses, p, buf, now, mut out, top)
+    run.since = std.perf.now_ns()
+    if ctx.stats.fresh { ctx.stats.fresh = false; run.total = 0 }
     plain = is_plain(ctx, ses)
     act
 }
@@ -520,7 +537,7 @@ fn resolve(p: pulse.resp.Parser, buf: [u8]) -> Option<u64> {
 /// Runs one queued command inside EXEC.
 pub fn dispatch_queued(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
     let .Some(id) = resolve(p, buf) else { return .Continue }
-    run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
+    timed(mut ctx, mut ses, p, buf, now, mut out, id)
 }
 
 const REPLAY_BULK: u64 = 0x100_0000_0000
