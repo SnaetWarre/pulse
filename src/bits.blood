@@ -237,7 +237,115 @@ pub fn bitop(op: BitOp, srcs: [[u8]]) -> Vec<u8> {
     }
     if maxlen == 0u64 { return out }
     out.resize_u8(maxlen, 0u8)
+    // Fast path: all sources have the same length, so full 8-byte words can
+    // be loaded directly without the padding bounds check in load8().
+    let same: bool = true
+    let si: u64 = 0u64
+    while si < n {
+        if srcs[si].len() != maxlen { same = false; break }
+        si += 1u64
+    }
     let pos: u64 = 0u64
+    if same {
+        match op {
+            .Not => {
+                while pos + 8u64 <= maxlen {
+                    let v = ~std.bytes.load_u64_le(srcs[0], pos)
+                    out.put_u64_le(pos, v)
+                    pos += 8u64
+                }
+            },
+            .And => {
+                while pos + 8u64 <= maxlen {
+                    let v = std.bytes.load_u64_le(srcs[0], pos)
+                    let j: u64 = 1u64
+                    while j < n {
+                        v = v & std.bytes.load_u64_le(srcs[j], pos)
+                        j += 1u64
+                    }
+                    out.put_u64_le(pos, v)
+                    pos += 8u64
+                }
+            },
+            .Or => {
+                while pos + 8u64 <= maxlen {
+                    let v = 0u64
+                    let j: u64 = 0u64
+                    while j < n {
+                        v = v | std.bytes.load_u64_le(srcs[j], pos)
+                        j += 1u64
+                    }
+                    out.put_u64_le(pos, v)
+                    pos += 8u64
+                }
+            },
+            .Xor => {
+                while pos + 8u64 <= maxlen {
+                    let v = 0u64
+                    let j: u64 = 0u64
+                    while j < n {
+                        v = v ^ std.bytes.load_u64_le(srcs[j], pos)
+                        j += 1u64
+                    }
+                    out.put_u64_le(pos, v)
+                    pos += 8u64
+                }
+            },
+            .Diff => {
+                while pos + 8u64 <= maxlen {
+                    let v = std.bytes.load_u64_le(srcs[0], pos)
+                    let j: u64 = 1u64
+                    while j < n {
+                        v = v & ~std.bytes.load_u64_le(srcs[j], pos)
+                        j += 1u64
+                    }
+                    out.put_u64_le(pos, v)
+                    pos += 8u64
+                }
+            },
+            .Diff1 => {
+                while pos + 8u64 <= maxlen {
+                    let first = std.bytes.load_u64_le(srcs[0], pos)
+                    let v = 0u64
+                    let j: u64 = 1u64
+                    while j < n {
+                        v = v | ((~first) & std.bytes.load_u64_le(srcs[j], pos))
+                        j += 1u64
+                    }
+                    out.put_u64_le(pos, v)
+                    pos += 8u64
+                }
+            },
+            .Andor => {
+                while pos + 8u64 <= maxlen {
+                    let first = std.bytes.load_u64_le(srcs[0], pos)
+                    let v = 0u64
+                    let j: u64 = 1u64
+                    while j < n {
+                        v = v | (first & std.bytes.load_u64_le(srcs[j], pos))
+                        j += 1u64
+                    }
+                    out.put_u64_le(pos, v)
+                    pos += 8u64
+                }
+            },
+            .One => {
+                while pos + 8u64 <= maxlen {
+                    let seen = std.bytes.load_u64_le(srcs[0], pos)
+                    let more = 0u64
+                    let j: u64 = 1u64
+                    while j < n {
+                        let x = std.bytes.load_u64_le(srcs[j], pos)
+                        more = more | (seen & x)
+                        seen = seen ^ x
+                        j += 1u64
+                    }
+                    out.put_u64_le(pos, seen & ~more)
+                    pos += 8u64
+                }
+            },
+        }
+    }
     while pos + 8u64 <= maxlen {
         let v = chunk(op, srcs, pos)
         out.put_u64_le(pos, v)
