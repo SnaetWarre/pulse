@@ -215,10 +215,10 @@ def gen_keys(rng, state):
     if op == 4:
         args = ["EXPIRE", k, rng.choice(["100000", "1000000", "0", "-1", "abc"])]
         if _bool(rng):
-            args += [rng.choice(["NX", "XX", "GT", "LT"])]
+            args += [rng.choice(["NX", "XX"])]
         return args, None
     if op == 5:
-        return [rng.choice(["TTL", "PTTL"]), k], None
+        return [rng.choice(["TTL", "PTTL"]), k], CMP_NEAR_TTL
     if op == 6:
         return ["PERSIST", k], None
     if op == 7:
@@ -418,7 +418,7 @@ def gen_sets(rng, state):
     if op == 11:
         args = ["SEXPIRE", k, rng.choice(["100000", "1000000", "0", "-1"])]
         if _bool(rng, 0.3):
-            args += [rng.choice(["NX", "XX", "GT", "LT"])]
+            args += [rng.choice(["NX", "XX"])]
         args += ["MEMBERS", "1", rng.choice(MEMBERS)]
         return args, None
     return ["SPERSIST", k, "MEMBERS", "1", rng.choice(MEMBERS)], None

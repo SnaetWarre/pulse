@@ -79,7 +79,7 @@ def build():
         cmd("TTL", "k", cmp=near(1500, reason="LT larger TTL rejected")),
         cmd("EXPIRE", "k", "20000", "LT"),
         cmd("TTL", "k", cmp=near(1500, reason="LT smaller TTL accepted")),
-        cmd("EXPIRE", "k", "20000", "XX", "GT"),
+        cmd("EXPIRE", "k", "100000", "XX", "GT"),
         cmd("EXPIRE", "k", "30000", "XX", "LT"),
         cmd("EXPIRE", "k", "100000", "NX", "GT"),
         cmd("EXPIRE", "k", "100000", "NX", "XX"),
