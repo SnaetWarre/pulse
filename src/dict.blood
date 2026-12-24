@@ -51,6 +51,9 @@ priv const INDEX: u64 = 0xff_ffff_ffff
 priv const TAG: u64 = 0xffff_ff00_0000_0000
 /// Largest compact dict: entries up to this count use linear hash comparison only.
 priv const SMALL_MAX: u64 = 16
+/// A dict drops its slot table only when it shrinks to this, so that adding and removing around
+/// `SMALL_MAX` doesn't rebuild the table every time.
+priv const SMALL_AGAIN: u64 = 8
 /// Largest slot count (a power of two); entry indexes stay inside `INDEX`.
 priv const MAX_SLOTS: u64 = 0x0000_0100_0000_0000
 /// Key plus value bytes kept inline in an entry before spilling to a heap allocation.
@@ -353,9 +356,9 @@ priv fn remove_at(mut d: Dict, i: u64) {
         d.expiries.truncate(last)
         if d.volatile == 0 { d.expiries = [] }
     }
-    if last <= SMALL_MAX {
+    if last <= SMALL_AGAIN {
         d.slots = []
-    } else {
+    } else if d.slots.len() != 0 {
         let cap = d.slots.len()
         let mask = cap - 1
         let gap = slot_of(d, i)
@@ -377,6 +380,21 @@ priv fn remove_at(mut d: Dict, i: u64) {
     }
     let e = try { d.entries.pop()? } catch { std.NotFound { .. } => return }
     if i != last { d.entries[i] = move e }
+    if d.entries.cap() > 64 && last < d.entries.cap() / 8 { shrink(mut d) }
+}
+
+/// Gives back the memory of a dict that lost most of its entries, leaving room to double.
+priv fn shrink(mut d: Dict) {
+    let n = d.entries.len()
+    let entries: Vec<Entry> = Vec.with_capacity(n * 2)
+    for e in move std.mem.replace(mut d.entries, []) { entries.push(move e) }
+    d.entries = move entries
+    if d.expiries.len() != 0 {
+        let expiries: Vec<i64> = Vec.with_capacity(n * 2)
+        for ms in d.expiries { expiries.push(ms) }
+        d.expiries = move expiries
+    }
+    if d.slots.len() != 0 { rebuild_slots(mut d, slots_for(n * 2)) }
 }
 
 /// Looks up `k` with a precomputed hash `h`.

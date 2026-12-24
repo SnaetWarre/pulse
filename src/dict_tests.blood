@@ -166,10 +166,10 @@ test "0, 1, 16, 17 entries and compact form" {
         assert has(d, k, val8(i))
     }
 
-    // Shrinking to 16 drops the slot table and lookups still work.
+    // At 16 the slot table stays, so going back and forth here doesn't rebuild it.
     assert d.remove(key8(3))
     assert d.len() == 16
-    assert d.slots.len() == 0
+    assert d.slots.len() == 32
     assert d.get(key8(3)) is .None
     for i in 0..17u64 {
         if i != 3 {
@@ -181,6 +181,14 @@ test "0, 1, 16, 17 entries and compact form" {
     assert d.set(key8(3), val8(99))
     assert d.slots.len() == 32
     assert has(d, key8(3), val8(99))
+
+    // At 8 it goes, and lookups still work.
+    for i in 0..8u64 { assert d.remove(key8(i)) }
+    assert d.len() == 9 && d.slots.len() == 32
+    assert d.remove(key8(8))
+    assert d.len() == 8 && d.slots.len() == 0
+    for i in 9..17u64 { assert has(d, key8(i), val8(i)) }
+    assert d.get(key8(8)) is .None
 }
 
 test "reserve and capacity" {
@@ -879,4 +887,20 @@ test "one million entries" {
     assert count == n - 1
     d.clear()
     assert d.len() == 0
+}
+
+test "a dict that loses its entries gives the memory back" {
+    let d = Dict.new(std.crypto.SipKey.from_bytes([3; 16]))
+    for i in 0..20000 {
+        let _ = d.set("key-$i-with-a-long-name", "v$i")
+        if i % 2 == 0 { let _ = d.set_expiry("key-$i-with-a-long-name", 5) }
+    }
+    let full = d.bytes_used()
+    for i in 20..20000 { assert d.remove("key-$i-with-a-long-name") }
+    assert d.len() == 20
+    assert d.bytes_used() < full / 100
+    for i in 0..20 {
+        assert d.get("key-$i-with-a-long-name") is .Some(v) && v.eq("v$i")
+        assert d.expiry("key-$i-with-a-long-name") == .Some(if i % 2 == 0 { 5 } else { 0 })
+    }
 }
