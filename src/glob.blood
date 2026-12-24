@@ -1,0 +1,159 @@
+/// Redis KEYS/PSUBSCRIBE glob matching: `* ? [abc] [^a] [a-z] \x`, with an ASCII
+/// case-insensitive option. Matching is an NFA simulation, never recursive backtracking.
+namespace pulse.glob
+
+@derive(Copy)
+priv struct Tok {
+    /// 0 star, 1 any, 2 literal, 3 class
+    kind: u8
+    ch: u8
+    neg: bool
+    first: u32
+    last: u32
+}
+
+@derive(Copy)
+priv struct Range {
+    lo: u8
+    hi: u8
+}
+
+priv fn fold(c: u8, nocase: bool) -> u8 {
+    if nocase && c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+priv fn class_has(ranges: [Range], first: u32, last: u32, c: u8, nocase: bool) -> bool {
+    let i = first
+    let hit: bool = false
+    while i < last {
+        let r = ranges[i]
+        if nocase {
+            let cf = fold(c, true)
+            let lo = fold(r.lo, true)
+            let hi = fold(r.hi, true)
+            if cf >= lo && cf <= hi { hit = true; break }
+        } else {
+            if c >= r.lo && c <= r.hi { hit = true; break }
+        }
+        i += 1u32
+    }
+    hit
+}
+
+/// Matches `text` against a Redis glob `pattern`. `nocase` folds ASCII letters.
+pub fn matches(pattern: [u8], text: [u8], nocase: bool) -> bool {
+    let tokens: Vec<Tok> = Vec.with_capacity(pattern.len() + 1u64)
+    let ranges: Vec<Range> = Vec.with_capacity(pattern.len())
+    let plen = pattern.len()
+    let i: u64 = 0u64
+    while i < plen {
+        let c = pattern[i]
+        if c == 42u8 {
+            // collapse runs of '*'
+            if tokens.len() > 0u64 {
+                let prev = tokens[tokens.len() - 1u64]
+                if prev.kind == 0u8 {
+                    i += 1u64
+                    continue
+                }
+            }
+            tokens.push(Tok { kind: 0u8, ch: 0u8, neg: false, first: 0u32, last: 0u32 })
+            i += 1u64
+        } else if c == 63u8 {
+            tokens.push(Tok { kind: 1u8, ch: 0u8, neg: false, first: 0u32, last: 0u32 })
+            i += 1u64
+        } else if c == 92u8 {
+            let lit: u8 = if i + 1u64 < plen { pattern[i + 1u64] } else { 92u8 }
+            tokens.push(Tok { kind: 2u8, ch: lit, neg: false, first: 0u32, last: 0u32 })
+            i += if i + 1u64 < plen { 2u64 } else { 1u64 }
+        } else if c == 91u8 {
+            // character class
+            let j = i + 1u64
+            let neg = j < plen && pattern[j] == 94u8
+            if neg { j += 1u64 }
+            let first = ranges.len().to_u32()
+            while j < plen && pattern[j] != 93u8 {
+                if pattern[j] == 92u8 && j + 1u64 < plen {
+                    let lit = pattern[j + 1u64]
+                    ranges.push(Range { lo: lit, hi: lit })
+                    j += 2u64
+                } else if j + 2u64 < plen && pattern[j + 1u64] == 45u8 {
+                    let a = pattern[j]
+                    let b = pattern[j + 2u64]
+                    let lo: u8 = if a <= b { a } else { b }
+                    let hi: u8 = if a <= b { b } else { a }
+                    ranges.push(Range { lo, hi })
+                    j += 3u64
+                } else {
+                    let lit = pattern[j]
+                    ranges.push(Range { lo: lit, hi: lit })
+                    j += 1u64
+                }
+            }
+            if j < plen && pattern[j] == 93u8 { j += 1u64 }
+            let last = ranges.len().to_u32()
+            tokens.push(Tok { kind: 3u8, ch: 0u8, neg, first, last })
+            i = j
+        } else {
+            tokens.push(Tok { kind: 2u8, ch: c, neg: false, first: 0u32, last: 0u32 })
+            i += 1u64
+        }
+    }
+    let nt = tokens.len()
+    if nt == 0u64 { return text.len() == 0u64 }
+    // NFA state sets; state k means next token is k, state nt means complete.
+    let cur: Vec<bool> = Vec.with_capacity(nt + 1u64)
+    let nxt: Vec<bool> = Vec.with_capacity(nt + 1u64)
+    let k: u64 = 0u64
+    while k < nt + 1u64 {
+        cur.push(false)
+        nxt.push(false)
+        k += 1u64
+    }
+    cur[0] = true
+    // epsilon closure for leading stars
+    let cl: u64 = 0u64
+    while cl < nt {
+        if cur[cl] && tokens[cl].kind == 0u8 { cur[cl + 1u64] = true }
+        cl += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < text.len() {
+        let c = text[ti]
+        let z: u64 = 0u64
+        while z < nt + 1u64 {
+            nxt[z] = false
+            z += 1u64
+        }
+        let s: u64 = 0u64
+        while s < nt {
+            if cur[s] {
+                let t = tokens[s]
+                if t.kind == 0u8 {
+                    nxt[s] = true
+                } else if t.kind == 1u8 {
+                    nxt[s + 1u64] = true
+                } else if t.kind == 2u8 {
+                    if fold(t.ch, nocase) == fold(c, nocase) { nxt[s + 1u64] = true }
+                } else {
+                    let hit = class_has(ranges, t.first, t.last, c, nocase)
+                    if if t.neg { !hit } else { hit } { nxt[s + 1u64] = true }
+                }
+            }
+            s += 1u64
+        }
+        // copy nxt to cur and epsilon-close
+        let q: u64 = 0u64
+        while q < nt + 1u64 {
+            cur[q] = nxt[q]
+            q += 1u64
+        }
+        let e: u64 = 0u64
+        while e < nt {
+            if cur[e] && tokens[e].kind == 0u8 { cur[e + 1u64] = true }
+            e += 1u64
+        }
+        ti += 1u64
+    }
+    cur[nt]
+}
