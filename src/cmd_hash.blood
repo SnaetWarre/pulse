@@ -237,9 +237,14 @@ pub fn look_live(mut ctx: pulse.ctx.Ctx, k: [u8], kind: pulse.db.Kind, now: i64)
     let earliest = ctx.db.hash_next_expiry(f.id)
     if earliest == 0i64 || now == 0i64 || earliest > now { return .Some(f) }
     if ctx.db.hash_expire_fields(f.id, now).len() == 0u64 { return .Some(f) }
-    if kind == .Set { ctx.event(pulse.ctx.EV_SET, "sexpired", k) } else { ctx.event(pulse.ctx.EV_HASH, "hexpired", k) }
     let still = ctx.db.look(k, kind, now)?
-    if still is .None { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
+    if ctx.pause_until_ms != 0 {
+        // Subscribers hear of it after the pause.
+        pulse.db.note_expired(mut ctx.db, k, if kind == .Set { .Member } else { .Field }, still is .None)
+    } else {
+        if kind == .Set { ctx.event(pulse.ctx.EV_SET, "sexpired", k) } else { ctx.event(pulse.ctx.EV_HASH, "hexpired", k) }
+        if still is .None { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
+    }
     ctx.changed(k)
     ctx.prop_default = false
     still

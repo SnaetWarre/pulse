@@ -114,7 +114,7 @@ priv fn print_out(s: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let args = std.os.args()
     match parse_args(args) {
         .Help => print_out(HELP),

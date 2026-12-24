@@ -1531,6 +1531,156 @@ def several_clients(ctx):
             ctx.check("same", a == b, f"script {lines[0]!r}: pulse {a!r} redis {b!r}")
 
 
+def client_fields(conn, *args):
+    """The lines of CLIENT LIST as dictionaries."""
+    _, (_, body) = conn.command("CLIENT", *(args or ("LIST",)))
+    return [dict(f.split("=", 1) for f in line.split(" ")) for line in body.decode().splitlines() if line]
+
+
+def wait_until(cond, timeout=5.0):
+    end = time.time() + timeout
+    while not cond():
+        if time.time() > end:
+            raise AssertionError("waited too long")
+        time.sleep(0.01)
+
+
+def client_id(conn):
+    raw, _ = conn.command("CLIENT", "ID")
+    return int(raw[1:])
+
+
+@test("client_no_touch", checks=("idle",), timeout=20)
+def client_no_touch(ctx):
+    """Commands of a client with NO-TOUCH don't count as a use of a key, but for TOUCH."""
+    with ctx.conn(ctx.start_target()) as c:
+        def idle():
+            return int(c.command("OBJECT", "IDLETIME", "k")[0][1:])
+
+        def in_exec(*args):
+            c.command("MULTI")
+            c.command(*args)
+            c.command("EXEC")
+
+        c.command("SET", "k", "1")
+        time.sleep(2.1)
+        c.command("CLIENT", "NO-TOUCH", "ON")
+        c.command("GET", "k")
+        in_exec("GET", "k")
+        got = [idle()]
+        in_exec("TOUCH", "k")
+        got.append(idle())
+        time.sleep(2.1)
+        got.append(idle())
+        c.command("TOUCH", "k")
+        got.append(idle())
+        c.command("CLIENT", "NO-TOUCH", "OFF")
+        # Redis counts in whole seconds.
+        ctx.check("idle", got[0] >= 1 and got[1] <= 1 and got[2] >= 1 and got[3] <= 1 and got[1] < got[0] and got[3] < got[2], f"{got}")
+
+
+@test("client_registry", checks=("fields", "order", "unblock", "postponed", "killed", "empty"))
+def client_registry(ctx):
+    srv = ctx.start_target()
+    with ctx.conn(srv) as a, ctx.conn(srv) as b, ctx.conn(srv) as c:
+        b.command("CLIENT", "SETNAME", "bee")
+        b.command("CLIENT", "SETINFO", "LIB-NAME", "lib")
+        b.command("SELECT", "3")
+        b.command("WATCH", "k", "l")
+        b.command("MULTI")
+        b.command("GET", "k")
+        ids = [client_id(a), client_id(c)]
+        entry = next(e for e in client_fields(a) if e["name"] == "bee")
+        want = {"addr": "%s:%d" % b.sock.getsockname(), "laddr": "%s:%d" % b.sock.getpeername(), "db": "3", "multi": "1",
+                "watch": "2", "flags": "x", "cmd": "get", "lib-name": "lib", "resp": "2", "tot-cmds": "5", "age": "0"}
+        got = {k: entry[k] for k in want}
+        ctx.check("fields", got == want, f"{got} instead of {want}")
+        a.command("SELECT", "3")
+        a.command("SET", "k", "1")
+        flags = client_fields(a, "LIST", "ID", entry["id"])[0]
+        ctx.check("fields", (flags["flags"], flags["watch"]) == ("xd", "0"), f"after a watched key changed: {flags}")
+        order = [e["id"] for e in client_fields(a, "LIST", "ID", ids[1], ids[0], 999999, ids[1])]
+        ctx.check("order", order == [str(ids[1]), str(ids[0]), str(ids[1])], f"{order}")
+        for how, reply in (("TIMEOUT", b"*-1\r\n"), ("ERROR", b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n")):
+            c.send(resp("BLPOP", "none", "0") + resp("ECHO", "next"))
+            wait_until(lambda: client_fields(a, "LIST", "ID", ids[1])[0]["flags"] == "b")
+            replies = [a.command("CLIENT", "UNBLOCK", ids[1], how)[0] for _ in range(2)]
+            ctx.check("unblock", replies == [b":1\r\n", b":0\r\n"], f"{replies}")
+            ctx.check("unblock", c.read_exact(len(reply) + 10) == reply + b"$4\r\nnext\r\n", how)
+        # That works after a pause held it back, and without a reply when it asked for none.
+        a.command("CLIENT", "PAUSE", "60000", "WRITE")
+        c.send(resp("DEL", "none"))
+        wait_until(lambda: client_fields(a, "LIST", "ID", ids[1])[0]["flags"] == "b")
+        a.command("CLIENT", "UNPAUSE")
+        ctx.check("unblock", c.read_exact(4) == b":0\r\n")
+        c.send(resp("BLPOP", "none", "0") + resp("CLIENT", "REPLY", "SKIP") + resp("BLPOP", "none", "0") + resp("ECHO", "next"))
+        for reply in (b"*-1\r\n", b"$4\r\nnext\r\n"):
+            wait_until(lambda: client_fields(a, "LIST", "ID", ids[1])[0]["flags"] == "b")
+            got = a.command("CLIENT", "UNBLOCK", ids[1])[0]
+            ctx.check("unblock", got == b":1\r\n", f"{got} before {reply}")
+            ctx.check("unblock", c.read_exact(len(reply)) == reply, f"{reply}")
+        # One whose key came during a pause only waits for the end of that.
+        a.command("SELECT", "0")
+        c.send(resp("BLPOP", "q", "0"))
+        wait_until(lambda: client_fields(a, "LIST", "ID", ids[1])[0]["flags"] == "b")
+        a.send(resp("MULTI") + resp("RPUSH", "q", "1") + resp("CLIENT", "PAUSE", "60000", "WRITE") + resp("EXEC"))
+        a.read_exact(len(b"+OK\r\n+QUEUED\r\n+QUEUED\r\n*2\r\n:1\r\n+OK\r\n"))
+        ctx.check("unblock", a.command("CLIENT", "UNBLOCK", ids[1])[0] == b":0\r\n", "its key was there")
+        a.command("CLIENT", "UNPAUSE")
+        ctx.check("unblock", c.read_exact(18) == b"*2\r\n$1\r\nq\r\n$1\r\n1\r\n", "the value after the pause")
+        # A client whose command a pause holds back is not blocked, and the command dies with it.
+        a.command("CLIENT", "PAUSE", "60000", "WRITE")
+        c.send(resp("SET", "late", "1"))
+        wait_until(lambda: client_fields(a, "LIST", "ID", ids[1])[0]["flags"] == "b")
+        ctx.check("postponed", a.command("CLIENT", "UNBLOCK", ids[1])[0] == b":0\r\n")
+        ctx.check("killed", a.command("CLIENT", "KILL", "ADDR", "%s:%d" % c.sock.getsockname())[0] == b":1\r\n")
+        a.command("CLIENT", "UNPAUSE")
+        ctx.check("killed", a.command("EXISTS", "late")[0] == b":0\r\n")
+        try:
+            c.read_exact(1)
+            ctx.check("killed", False, "the connection is still open")
+        except ConnClosed:
+            pass
+    # Clients that come, go, wait and kill each other at random leave nothing behind.
+    end = time.time() + 4
+
+    def visitor(seed):
+        rng = random.Random(seed)
+        while time.time() < end:
+            with socket.create_connection((srv.host, srv.port), timeout=5) as s:
+                s.settimeout(0.01)
+                for _ in range(rng.randrange(12)):
+                    name = rng.choice("abc")
+                    args = rng.choice((
+                        ("CLIENT", "KILL", "ID", rng.randrange(1, 3000)), ("CLIENT", "KILL", "TYPE", "pubsub"),
+                        ("CLIENT", "UNBLOCK", rng.randrange(1, 3000)), ("CLIENT", "PAUSE", 3, rng.choice(("ALL", "WRITE"))),
+                        ("CLIENT", "LIST"), ("SUBSCRIBE", name), ("PSUBSCRIBE", name + "*"), ("SSUBSCRIBE", name),
+                        ("UNSUBSCRIBE",), ("SUNSUBSCRIBE", name), ("PUBLISH", name, "x"), ("SPUBLISH", name, "x"),
+                        ("BLPOP", name, "0"), ("LPUSH", name, "x"), ("DEL", name), ("WATCH", name), ("MULTI",), ("EXEC",),
+                        ("RESET",), ("CLIENT", "REPLY", "SKIP"), ("HELLO", rng.choice("23"))))
+                    try:
+                        s.sendall(resp(*args))
+                        s.recv(1 << 20)
+                    except socket.timeout:
+                        pass
+                    except OSError:
+                        break
+
+    threads = [threading.Thread(target=visitor, args=(i,)) for i in range(24)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    with ctx.conn(srv) as a:
+        a.command("CLIENT", "UNPAUSE")
+        a.command("CLIENT", "KILL", "TYPE", "normal")
+        wait_until(lambda: len(client_fields(a)) == 1)
+        info = a.command("INFO", "clients")[1][1].decode()
+        left = [int(re.search(name + r":(\d+)", info)[1]) for name in ("connected_clients", "blocked_clients", "pubsub_clients", "watching_clients")]
+        topics = [a.command("PUBSUB", *q)[0] for q in (("CHANNELS",), ("SHARDCHANNELS",), ("NUMPAT",))]
+        ctx.check("empty", left == [1, 0, 0, 0] and topics == [b"*0\r\n", b"*0\r\n", b":0\r\n"], f"{left} {topics}")
+
+
 @test("subscriber_behind", checks=("in_order", "dropped", "alive"), pulse_only=True, timeout=60)
 def subscriber_behind(ctx):
     srv = ctx.start_pulse()

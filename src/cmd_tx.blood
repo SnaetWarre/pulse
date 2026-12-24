@@ -16,10 +16,10 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 pub fn abandon(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session) {
     ses.multi = false
     ses.multi_error = false
+    ses.multi_writes = false
     ses.multi_queue.clear()
-    ses.watched_keys.clear()
+    ses.watching = 0
     ctx.remove_watches(ses.id)
-    ctx.update_client(ses)
 }
 
 fn cmd_multi(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
@@ -27,9 +27,6 @@ fn cmd_multi(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         return pulse.cmd.fail_with(mut out, "ERR MULTI calls can not be nested")
     }
     ses.multi = true
-    ses.multi_error = false
-    ses.multi_queue.clear()
-    ctx.update_client(ses)
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
@@ -58,7 +55,7 @@ fn cmd_watch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 }
 
 fn cmd_unwatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    ses.watched_keys.clear()
+    ses.watching = 0
     ctx.remove_watches(ses.id)
     pulse.resp.simple(mut out, "OK")
     .Continue
@@ -80,7 +77,8 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let queue = std.mem.take(mut ses.multi_queue)
     ses.multi = false
     ses.multi_error = false
-    ses.watched_keys.clear()
+    ses.multi_writes = false
+    ses.watching = 0
     ctx.remove_watches(ses.id)
     let n = queue.len()
     pulse.resp.array(mut out, n)
@@ -88,6 +86,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let skipped = ses.skip_replies > 0
     let silent = skipped || ses.reply_mode == 1
     ses.in_exec = true
+    ses.exec_len = n
     let closed = false
     for i in 0..n {
         let args = queue[i].args
@@ -101,6 +100,10 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         if step is .Ready {
             let part = std.bytes.Bytes.with_capacity(64u64)
             let act = pulse.cmd.dispatch_queued(mut ctx, mut ses, p2, req.view_of(), now, mut part)
+            ctx.commands_processed += 1
+            ses.traffic.cmds += 1
+            // A client that kills itself gets no more replies.
+            if closed { continue }
             if act is .Close { closed = true }
             if !skipped && ses.reply_mode == 0 || pulse.cmd.is_confirmation(p2, req.view_of()) {
                 if silent { ses.loud.push_bytes(part.view_of()) } else { out.push_bytes(part.view_of()) }
@@ -109,7 +112,6 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         }
     }
     ses.in_exec = false
-    ctx.update_client(ses)
     if closed { return .Close }
     .Continue
 }

@@ -28,7 +28,7 @@ priv fn serve_uring(
     mut aof: Option<pulse.aof.Aof>,
     port: u16,
     laddr: str,
-) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Net, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let .Some(lnat) = std.sys.Net.native_fd(listener) else { return false }
     let .Some(sig_fd) = std.sys.Signals.poll_fd(sig) else { return false }
     let sig_raw = std.os.BorrowedFd.raw_fd(sig_fd)
@@ -60,7 +60,7 @@ priv fn serve_uring(
         let wait_for: u32 = if touched.len() > 0 { 0 } else { 1 }
         if !timer_set {
             let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, accept_failed, next_sweep, next_sync, std.sys.Clock.now())
-            let capped = if ctx.blocked.len() > 0u64 {
+            let capped = if ctx.next_wake() != 0 {
                 let wall_ms = std.sys.Clock.wall().ns / 1_000_000
                 cap_blocked_timeout(base, ctx, wall_ms)
             } else { base }
@@ -84,7 +84,7 @@ priv fn serve_uring(
         ctx.now_us = wall_ns / 1000
 
         if now_ns >= next_sweep {
-            ctx.db.tend(now_ms, 20000)
+            if ctx.pause_until_ms == 0 { ctx.db.tend(now_ms, 20000) }
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             accept_failed = false
         }
@@ -119,9 +119,7 @@ priv fn serve_uring(
                         conns.push(conn_dead())
                     }
                     let nc = conn_new(fd)
-                    let sess = ctx.new_session("127.0.0.1:0", laddr)
-                    sess.fd = fd
-                    nc.session = sess
+                    nc.session = ctx.new_session(fd, sock_text(fd, false, "127.0.0.1:0"), sock_text(fd, true, laddr))
                     conns[fd.to_u64()] = move nc
                     client_count += 1
                     queue_send(mut touched, mut conns[fd.to_u64()])
@@ -162,7 +160,7 @@ priv fn serve_uring(
             }
             conns[idx].queued = false
             if finished(conns[idx]) {
-                ctx.remove_session(conns[idx].session.id)
+                ctx.remove_client(conns[idx].session.slot, conns[idx].session.id)
                 close_raw(fd)
                 conns[idx] = conn_dead()
                 client_count -= 1
@@ -198,6 +196,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
         let buf = (done.flags >> 16).to_u16()
         if done.res > 0 && !r.closing {
             ring.copy_buf_into(buf, done.res.to_u32(), mut r.inbox)
+            count_read(mut r, done.res.to_u64())
         }
         ring.recycle_buf(buf)
     }
@@ -222,6 +221,7 @@ priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.c
         return
     }
     if r.dropped { return }
+    r.session.traffic.bytes_out += res.to_u64()
     let at = r.sent_from + res.to_u64()
     if at < buf.len() {
         if at > buf.len() / 2 {

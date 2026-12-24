@@ -877,7 +877,6 @@ fn cmd_select(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     if dbi != ses.db {
         ses.db = dbi
         let _ = ctx.db.use_db(dbi)
-        ctx.update_client(ses)
     }
     pulse.resp.simple(mut out, "OK")
     .Continue

@@ -627,3 +627,123 @@ A COMMAND GETKEYS XREADGROUP GROUP STREAMS a b c d 0 0
 A COMMAND GETKEYS XREAD GROUP g c STREAMS a 0
 A COMMAND GETKEYS XREAD NOACK STREAMS a 0
 A COMMAND GETKEYS XREAD COUNT x STREAMS a 0
+
+# A pause holds commands back, and lets them go in order when it ends.
+a CLIENT PAUSE 60000 WRITE
+b GET k
+b< SET k 1;GET k;INCR k
+c PUBLISH ch hi
+c PING
+d MULTI
+d GET k
+d EXEC
+e MULTI
+a CLIENT UNPAUSE
+e< SET k 5;EXEC
+a GET k
+
+# A pause of everything, on top of one of writes. Errors in the command itself come at once.
+a CLIENT PAUSE 900 ALL
+b NOSUCH
+b GET
+b< PING;SUBSCRIBE ch;PING
+c< CLIENT REPLY SKIP;SET k 7;GET k
+d QUIT
+f< MULTI;SET x 1;INCR x;EXEC
+a PING
+sleep 900
+
+# A client that waits for a key gets it after the pause, even when its time is up by then.
+b BLPOP q 0
+c BLPOP z 2
+d XREAD BLOCK 0 STREAMS s $
+a< MULTI;RPUSH q 1;RPUSH z 1;XADD s 1-1 f v;CLIENT PAUSE 60000 WRITE;EXEC
+a< LLEN q;LLEN z
+sleep 2000
+a CLIENT UNPAUSE
+a< LLEN q;LLEN z
+
+# After a pause each client runs all it has sent, in the order they were held back.
+a CLIENT PAUSE 60000 WRITE
+c< INCR k;INCR k;GET k
+b< INCR k;INCR k;GET k
+d< INCR k;CLIENT PAUSE 60000 WRITE;PING;INCR k
+e< INCR k;GET k
+a< CLIENT UNPAUSE;GET k
+a< CLIENT UNPAUSE;CLIENT PAUSE 60000 WRITE
+a GET k
+a CLIENT UNPAUSE
+
+# One that gets its key at the end of a pause comes after those.
+d BLPOP q 0
+d INCR k;INCR k
+a CLIENT PAUSE 60000 WRITE
+b RPUSH q 1
+c INCR k
+a CLIENT UNPAUSE
+
+# An EXEC that can only fail isn't held back.
+a< MULTI;NOSUCH;SET k 1
+b CLIENT PAUSE 60000 WRITE
+a EXEC
+b CLIENT UNPAUSE
+
+# The longest and strictest pause wins, also one of no time.
+a CLIENT PAUSE 900 WRITE
+a CLIENT PAUSE 0 ALL
+b GET k
+sleep 900
+
+# What expires in a pause is announced after it.
+s PSUBSCRIBE __key*
+a CONFIG SET notify-keyspace-events KEA
+a< SET k 1 PX 100;CLIENT PAUSE 60000 WRITE
+sleep 200
+a GET k
+a CLIENT UNPAUSE
+a CONFIG SET notify-keyspace-events ""
+
+s PSUBSCRIBE __key*
+a CONFIG SET notify-keyspace-events KEA
+a< HSET h f 1 g 2;HPEXPIRE h 100 FIELDS 1 f;CLIENT PAUSE 60000 WRITE
+sleep 200
+a HGET h f
+a CLIENT UNPAUSE
+a CONFIG SET notify-keyspace-events ""
+
+# An EXEC that is refused outside MULTI ends the watches too.
+a WATCH k
+a SUBSCRIBE c
+a EXEC
+a UNSUBSCRIBE c
+b SET k 1
+a< MULTI;PING;EXEC
+
+a< MULTI;BLMOVE x y LEFT RIGHT 0;BRPOPLPUSH x y 0;BLPOP x 0;EXEC
+a< MULTI;NOSUCH;SET k 1;EXEC
+a< CLIENT REPLY SKIP;CLIENT REPLY x;PING
+
+# Shard channels are apart from the others.
+a SSUBSCRIBE s1
+b SUBSCRIBE s1
+b PSUBSCRIBE s*
+c SPUBLISH s1 one
+c PUBLISH s1 two
+c PUBSUB SHARDNUMSUB s1 nobody
+c PUBSUB NUMSUB s1 nobody
+c PUBSUB NUMPAT
+c PUBSUB CHANNELS *
+c PUBSUB SHARDCHANNELS x*
+a GET k
+a SUNSUBSCRIBE s1 s1
+a GET k
+c SPUBLISH s1 three
+b RESET
+c PUBLISH s1 four
+
+# Killed clients are gone for the next command.
+a SUBSCRIBE ch
+b PSUBSCRIBE c*
+d BLPOP k 0
+c< CLIENT KILL TYPE pubsub;PUBSUB NUMSUB ch;PUBLISH ch 1;CLIENT KILL TYPE normal;RPUSH k 1;LLEN k
+c< MULTI;CLIENT KILL SKIPME no;PING;EXEC;PING

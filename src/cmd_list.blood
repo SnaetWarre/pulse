@@ -866,6 +866,10 @@ fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     let moved = do_lmove(mut ctx, p.arg(buf, 1), p.arg(buf, 2), from == 1u8, to == 1u8, now, mut out)?
     if moved { return .Continue }
+    if ses.in_exec {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
     let keys: Vec<Vec<u8>> = []
     keys.push(p.arg(buf, 1).to_vec())
     pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, t, now, mut out)
@@ -879,6 +883,10 @@ fn cmd_brpoplpush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     }
     let moved = do_lmove(mut ctx, p.arg(buf, 1), p.arg(buf, 2), false, true, now, mut out)?
     if moved { return .Continue }
+    if ses.in_exec {
+        pulse.resp.null_bulk_resp(mut out, ses.resp)
+        return .Continue
+    }
     let keys: Vec<Vec<u8>> = []
     keys.push(p.arg(buf, 1).to_vec())
     pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, t, now, mut out)
