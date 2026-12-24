@@ -180,13 +180,13 @@ pub fn add(mut h: Vec<u8>, elem: [u8], max: u64) -> bool fails { Corrupt } {
     if idx > first { parts.push((run.val, idx - first)) }
     parts.push((val, 1u64))
     if idx + 1u64 < first + run.len { parts.push((run.val, first + run.len - idx - 1u64)) }
-    let to = at + run.size
+    // A damaged value can end in the middle of a run.
+    let to = if at + run.size > h.len() { h.len() } else { at + run.size }
     if to < h.len() && run_at(h, to).val != 0u8 {
         parts.push((run_at(h, to).val, run_at(h, to).len))
         to += 1u64
     }
-    let out: Vec<u8> = Vec.with_capacity(h.len() + 4u64)
-    out.push_bytes(h[0u64..from])
+    let out: Vec<u8> = Vec.with_capacity(16u64)
     let (v, n) = parts[0]
     for i in 1u64..parts.len() {
         let (next, len) = parts[i]
@@ -196,9 +196,15 @@ pub fn add(mut h: Vec<u8>, elem: [u8], max: u64) -> bool fails { Corrupt } {
         n = len
     }
     push_run(mut out, v, n)
-    if to < h.len() { out.push_bytes(h[to..h.len()]) }
-    out[15] = out[15] | 0x80u8
-    h = out
+    if out.len() != to - from {
+        // Move what comes after it.
+        let tail = h[to..h.len()].to_vec()
+        h.truncate(from + out.len())
+        h.resize_u8(from + out.len(), 0u8)
+        h.push_bytes(tail.view_of())
+    }
+    for i in 0u64..out.len() { h[from + i] = out[i] }
+    h[15] = h[15] | 0x80u8
     true
 }
 
@@ -356,7 +362,9 @@ priv fn estimate(hist: [u64]) -> u64 {
     z = z + m * sigma(hist[0].to_f64() / m)
     // Only a damaged value has every register at 63. Redis replies this for an infinite count.
     if z == 0.0f64 { return 1u64 << 63u64 }
-    (HLL_ALPHA_INF * m * m / z + 0.5f64).to_u64()
+    let n = HLL_ALPHA_INF * m * m / z
+    // From 2^52 on there are only whole numbers, and adding a half would round them up.
+    if n >= 9_223_372_036_854_775_808.0f64 { 1u64 << 63u64 } else if n >= 4_503_599_627_370_496.0f64 { n.to_u64() } else { (n + 0.5f64).to_u64() }
 }
 
 /// The count of a value, from its registers.
