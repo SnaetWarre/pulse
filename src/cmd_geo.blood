@@ -110,10 +110,11 @@ fn cmd_geohash(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Par
 /// The distance from `a` to `b`, which is about `meters`, with four decimals.
 fn reply_distance(mut out: std.bytes.Bytes, meters: f64, unit: pulse.geo.Unit, a: pulse.geo.Point, b: pulse.geo.Point) {
     let text: str = ""
-    // Only next to where the fourth decimal changes does the last bit matter.
+    // Only next to where the fourth decimal changes do the last bits matter. Toward the other side
+    // of the globe the quick answer is off by more.
     let steps = meters / pulse.geo.unit_factor(unit) * 10000.0
     let rest = steps - steps.floor() - 0.5
-    pulse.geo.push_distance(mut text, if rest < 0.001 && rest > -0.001 { pulse.geo.exact_distance(a, b) } else { meters }, unit)
+    pulse.geo.push_distance(mut text, if rest < 0.005 && rest > -0.005 || meters > pulse.geo.FAR { pulse.geo.exact_distance(a, b) } else { meters }, unit)
     pulse.resp.bulk_str(mut out, text)
 }
 
@@ -334,20 +335,27 @@ fn gather(z: pulse.zset.ZSet, q: Query) -> Vec<Hit> {
     let bound: Option<f64> = .None
     let keep = if q.any || q.count == 0 || q.count > 1_000_000 { std.u64.MAX } else { q.count * 2 + 64 }
     let next = -1.0
-    for r in pulse.geo.ranges(rect) {
+    let areas = pulse.geo.ranges(rect)
+    if q.any {
+        // Any places will do, so start around the center, where every place counts.
+        let home = pulse.geo.encode(q.center.lon, q.center.lat)
+        for i in 1..areas.len() { if areas[i].lo <= home && home <= areas[i].hi { areas.swap(0, i); break } }
+    }
+    for r in areas {
         let end = r.hi.to_f64() + 1.0
         // The last walk already saw that there is nothing before `next`.
-        if end <= next { continue }
-        let .Some(at) = z.cursor_at(z.lower_bound_score(r.lo.to_f64())) else { break }
+        if end <= next && !q.any { continue }
+        let .Some(at) = z.cursor_at(z.lower_bound_score(r.lo.to_f64())) else { if q.any { continue } else { break } }
         loop {
             let here = at
             let .Some((score, _)) = at.next(z) else { next = std.f64.INFINITY; break }
             if score >= end { next = score; break }
             let place = pulse.geo.decode_score(score)
             let meters = near.distance(place)
+            if meters > pulse.geo.FAR { meters = pulse.geo.exact_distance(q.center, place) }
             if q.boxed {
                 if !pulse.geo.in_box(place, q.center, q.width, q.height, .Meters) { continue }
-            } else if meters > q.radius { continue }
+            } else if !pulse.geo.within(meters, q.radius, q.center, place) { continue }
             if bound is .Some(b) && (if q.desc { meters < b } else { meters > b }) { continue }
             hits.push(Hit { meters, score, at: here })
             if q.any && hits.len() == q.count { break }

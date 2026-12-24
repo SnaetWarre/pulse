@@ -3385,6 +3385,77 @@ def geo_search_finds_every_place(ctx):
 
 
 @test(
+    "geo_edges",
+    checks=("on_the_edge", "opposite_side", "any_far_cells"),
+    timeout=20,
+)
+def geo_edges(ctx):
+    """Expected replies are those of Redis 8.12.2."""
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        c.command("GEOADD", "q", "-3.3703110399192564", "-54.728284083250905", "a", "-3.349735933258266", "-7.281122150092472", "b")
+        _, got = c.command("GEORADIUSBYMEMBER", "q", "a", "5277372.537782358", "m")
+        ctx.check("on_the_edge", [x[1] for x in got[1]] == [b"a", b"b"], f"got {got!r}")
+        # Due south, and far away.
+        for lon, lat, to_lon, to_lat, radius in (
+            ("79.82759134822481", "3.4637116173230993", "79.82759134822481", "-74.70956215385436", "8694923.793125596"),
+            ("3.66", "79.79", "62.46", "-50.91", "1.5005288780241814e+7"),
+        ):
+            c.command("DEL", "k")
+            c.command("GEOADD", "k", lon, lat, "a", to_lon, to_lat, "b")
+            _, got = c.command("GEORADIUSBYMEMBER", "k", "a", radius, "m", "ASC")
+            ctx.check("on_the_edge", [x[1] for x in got[1]] == [b"a", b"b"], f"{radius}: got {got!r}")
+        c.command("DEL", "k")
+        c.command("GEOADD", "k", "133.20841566161772", "3.8629153719042506", "a", "133.32943638367072", "3.335162186134375", "b")
+        _, got = c.command("GEOSEARCH", "k", "FROMMEMBER", "a", "BYBOX", "50000000", "117400.31454690702", "m", "ASC")
+        ctx.check("on_the_edge", [x[1] for x in got[1]] == [b"a", b"b"], f"height: got {got!r}")
+        c.command("GEOADD", "n", "57.6762136", "41.7394320", "a", "-122.3237916", "-41.7394294", "b")
+        _, got = c.command("GEODIST", "n", "a", "b")
+        ctx.check("opposite_side", got[1] == b"20020733.4628", f"got {got!r}")
+        c.command("DEL", "k")
+        c.command("GEOADD", "k", "76.00966812957226", "48.84122272029475", "o", "-103.9903182", "-48.8412336", "x", "-103.9903409", "-48.8412145", "y")
+        _, got = c.command("GEORADIUSBYMEMBER", "k", "o", "30000000", "m", "ASC")
+        ctx.check("opposite_side", [x[1] for x in got[1]] == [b"o", b"y", b"x"], f"got {got!r}")
+        # Every place is far from the center, in cells on all sides of it.
+        spots = [(lon, lat) for lon in (4.0, 6.0) for lat in (50.0, 52.0)]
+        for i, (lon, lat) in enumerate(spots):
+            c.command("GEOADD", "z", str(lon), str(lat), f"p{i}")
+        bad = []
+        for lon, lat in [(5.0, 51.0)] + spots:
+            for count in range(1, 5):
+                _, got = c.command("GEOSEARCH", "z", "FROMLONLAT", str(lon), str(lat), "BYRADIUS", "400", "km", "COUNT", str(count), "ANY")
+                if len({x[1] for x in got[1]}) != count:
+                    bad.append((lon, lat, count, got))
+        ctx.check("any_far_cells", not bad, f"{bad[:3]!r}")
+
+
+@test(
+    "hyperloglog_odd_values",
+    checks=("large_value", "cut_value", "infinite_count"),
+    timeout=30,
+)
+def hyperloglog_odd_values(ctx):
+    head = b"HYLL\x01" + bytes(10) + b"\x80"
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        # Runs far past the last register. An add must not copy all of them for every element.
+        c.command("SET", "large", head + bytes(10_000_000))
+        began = time.monotonic()
+        c.command("PFADD", "large", *(f"e{i}" for i in range(1000)))
+        took = time.monotonic() - began
+        ctx.check("large_value", took < 1.0, f"1000 adds took {took:.2f}s")
+        # The last run misses its second byte.
+        for i in range(200):
+            c.command("SET", "cut", head + b"q\xa6\x84M")
+            c.command("PFADD", "cut", f"e{i}", f"f{i}", f"g{i}")
+        raw, _ = c.command("PING")
+        ctx.check("cut_value", raw == b"+PONG\r\n", f"got {raw!r}")
+        c.command("SET", "full", b"HYLL\x00" + bytes(10) + b"\x80" + b"\xff" * 12288)
+        raw, _ = c.command("PFCOUNT", "full")
+        ctx.check("infinite_count", raw == b":-9223372036854775808\r\n", f"got {raw!r}")
+
+
+@test(
     "aof_hyperloglog_restart",
     checks=("counts", "same_bytes"),
     pulse_only=True,
