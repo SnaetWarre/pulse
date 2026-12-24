@@ -154,6 +154,8 @@ priv fn read_block(mut s: Stream, mut r: pulse.rdb.Rd) fails { pulse.rdb.Bad } {
     if head.len() != 16 { fail bad }
     let key = pulse.rdb.Rd { d: head }
     let base = read_id(mut key)?
+    // Nodes are in the order of their first IDs, and no two have the same.
+    if s.blocks.len() > 0 && base <= s.blocks[s.blocks.len() - 1].base { fail bad }
     let raw = pulse.rdb.rd_string(mut r)?
     let w = pulse.rdb.Walk.open(raw)?
     // Numbers are written out here, as fields and values are always text.

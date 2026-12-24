@@ -3488,7 +3488,7 @@ def dump_restore_all_types(ctx):
 
 @test(
     "dump_restore_hostile",
-    checks=("nothing", "added", "length", "only_deleted", "read", "duration", "version_16_only", "version_17_only", "counters", "deleted", "huge_list", "name_kept_once", "name_compared_once", "one_block", "memory", "ziplist", "idle", "still_there"),
+    checks=("nothing", "added", "length", "only_deleted", "read", "duration", "version_16_only", "version_17_only", "counters", "deleted", "huge_list", "name_kept_once", "name_compared_once", "one_block", "memory", "same_node_id", "trim", "ziplist", "idle", "still_there"),
     pulse_only=True,
     timeout=40,
 )
@@ -3614,6 +3614,22 @@ def dump_restore_hostile(ctx):
         with open(f"/proc/{srv.proc.pid}/status") as f:
             peak = next(int(x.split()[1]) for x in f if x.startswith("VmHWM"))
         ctx.check("memory", peak < 200_000, f"peak {peak} kB")
+        # Two nodes with the first ID 5-0 made XINFO STREAM end the server.
+        nodes = b""
+        for ms in (1, 2):
+            node = pack([1, 0, 1, b"f", 0, 2, ms, 0, b"v", 4])
+            nodes += b"\x10" + struct.pack(">QQ", 5, 0) + size(len(node)) + node
+        twins = b"\x1b\x02" + nodes + bytes([2, 7, 0, 6, 0, 0, 0, 2, 0]) + size(100) + size(100) + bytes(3)
+        raw = c.command("RESTORE", "twins", "0", seal(twins))[0]
+        ctx.check("same_node_id", raw == b"-ERR Bad data format\r\n", repr(raw))
+        # Each entry that XTRIM removes looked at all those removed before it.
+        whole = stream([(i, 0) for i in range(1, 200_001)], 200_000, 200_000, 200_000)
+        expect_raw(c, ("RESTORE", "whole", "0", whole + b"\x11\x00" + bytes(8)), b"+OK\r\n")
+        start = time.monotonic()
+        raw = c.command("XTRIM", "whole", "MAXLEN", "101000")[0]
+        took = time.monotonic() - start
+        first = c.command("XRANGE", "whole", "-", "+", "COUNT", "1")[0]
+        ctx.check("trim", raw == b":99000\r\n" and b"1-99001\r\n" in first and took < 0.7, f"{raw!r} {first!r} took {took:.2f} s")
         # The header of a ziplist says where the last item is and how many there are, and each item
         # how long the one before it was.
         good = struct.pack("<IIH", 17, 13, 2) + b"\x00\x01a\x03\x01b\xff"
