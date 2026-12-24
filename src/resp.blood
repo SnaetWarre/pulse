@@ -432,7 +432,7 @@ pub fn null_bulk(mut out: std.bytes.Bytes) { out.push_bytes(b"$-1\r\n") }
 
 /// `*-1\r\n`
 @inline(always)
-pub fn null_array(mut out: std.bytes.Bytes) { out.push_bytes(b"*-1\r\n") }
+priv fn null_array(mut out: std.bytes.Bytes) { out.push_bytes(b"*-1\r\n") }
 
 /// `*n\r\n`; the caller then writes `n` replies.
 @inline(always)
@@ -440,4 +440,157 @@ pub fn array(mut out: std.bytes.Bytes, n: u64) {
     out.push_byte(42u8)
     push_dec(mut out, n)
     out.push_u16_le(0x0a0du16)
+}
+
+// ---------------------------------------------------------------------------
+// RESP3-aware replies. `resp` is 2 or 3 (the session's protocol version).
+
+/// Null in RESP3 (`_`), a null bulk string in RESP2 (`$-1`).
+@inline(always)
+pub fn null(mut out: std.bytes.Bytes, resp: u8) {
+    if resp >= 3u8 { out.push_bytes(b"_\r\n") } else { out.push_bytes(b"$-1\r\n") }
+}
+
+/// Null bulk string: `$-1` in RESP2, `_` in RESP3.
+@inline(always)
+pub fn null_bulk_resp(mut out: std.bytes.Bytes, resp: u8) {
+    null(mut out, resp)
+}
+
+/// Null array: `*-1` in RESP2, `_` in RESP3.
+@inline(always)
+pub fn null_array_resp(mut out: std.bytes.Bytes, resp: u8) {
+    if resp >= 3u8 { out.push_bytes(b"_\r\n") } else { out.push_bytes(b"*-1\r\n") }
+}
+
+/// Map header with `pairs` key/value pairs following. RESP2 is a flat array of 2*pairs.
+@inline(always)
+pub fn map(mut out: std.bytes.Bytes, resp: u8, pairs: u64) {
+    if resp >= 3u8 {
+        out.push_byte(37u8)
+        push_dec(mut out, pairs)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        out.push_byte(42u8)
+        push_dec(mut out, pairs * 2u64)
+        out.push_u16_le(0x0a0du16)
+    }
+}
+
+/// Set header: `~n` in RESP3, `*n` in RESP2.
+@inline(always)
+pub fn set(mut out: std.bytes.Bytes, resp: u8, n: u64) {
+    if resp >= 3u8 {
+        out.push_byte(126u8)
+        push_dec(mut out, n)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        array(mut out, n)
+    }
+}
+
+/// Push header: `>n` in RESP3, `*n` in RESP2.
+@inline(always)
+pub fn push(mut out: std.bytes.Bytes, resp: u8, n: u64) {
+    if resp >= 3u8 {
+        out.push_byte(62u8)
+        push_dec(mut out, n)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        array(mut out, n)
+    }
+}
+
+/// Double: `,text` in RESP3, bulk text in RESP2.
+@inline(always)
+pub fn double(mut out: std.bytes.Bytes, resp: u8, text: [u8]) {
+    if resp >= 3u8 {
+        out.push_byte(44u8)
+        out.push_bytes(text)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        bulk(mut out, text)
+    }
+}
+
+/// Boolean: `#t` / `#f` in RESP3, `:1` / `:0` in RESP2.
+@inline(always)
+pub fn boolean(mut out: std.bytes.Bytes, resp: u8, v: bool) {
+    if resp >= 3u8 {
+        if v { out.push_bytes(b"#t\r\n") } else { out.push_bytes(b"#f\r\n") }
+    } else {
+        integer(mut out, if v { 1i64 } else { 0i64 })
+    }
+}
+
+/// Verbatim string: `=<len>\r\n<fmt>:<text>\r\n` in RESP3, bulk `<text>` in RESP2.
+pub fn verbatim(mut out: std.bytes.Bytes, resp: u8, fmt: [u8], text: [u8]) {
+    if resp >= 3u8 {
+        out.push_byte(61u8)
+        push_dec(mut out, 4u64 + text.len())
+        out.push_u16_le(0x0a0du16)
+        out.push_bytes(fmt)
+        out.push_byte(58u8)
+        out.push_bytes(text)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        bulk(mut out, text)
+    }
+}
+
+/// Big number: `(<digits>` in RESP3, bulk in RESP2.
+pub fn big_number(mut out: std.bytes.Bytes, resp: u8, digits: [u8]) {
+    if resp >= 3u8 {
+        out.push_byte(40u8)
+        out.push_bytes(digits)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        bulk(mut out, digits)
+    }
+}
+
+/// Blob error: `!<len>\r\n<text>\r\n` in RESP3, plain error in RESP2.
+pub fn blob_error(mut out: std.bytes.Bytes, resp: u8, text: [u8]) {
+    if resp >= 3u8 {
+        out.push_byte(33u8)
+        push_dec(mut out, text.len())
+        out.push_u16_le(0x0a0du16)
+        out.push_bytes(text)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        error(mut out, text)
+    }
+}
+
+
+/// `$len\r\ndata\r\n` for an owned `str` without allocating a byte vector.
+pub fn bulk_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(36u8)
+    push_dec(mut out, s.len)
+    out.push_u16_le(0x0a0du16)
+    let i: u64 = 0
+    while i < s.len {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.push_u16_le(0x0a0du16)
+}
+
+
+/// `+s\r\n` for an owned `str` without allocating.
+pub fn simple_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(43u8)
+    let i: u64 = 0
+    while i < s.len {
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.push_u16_le(0x0a0du16)
+}
+
+
+/// Alias for [[boolean]] using the name from the RESP3 contract.
+@inline(always)
+pub fn bool(mut out: std.bytes.Bytes, resp: u8, v: bool) {
+    boolean(mut out, resp, v)
 }

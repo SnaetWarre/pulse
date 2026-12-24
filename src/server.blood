@@ -27,6 +27,8 @@ pub struct Config {
     aof: Option<str> = .None
     /// Use epoll even if io_uring works.
     epoll: bool = false
+    /// Number of databases (SELECT range).
+    databases: u64 = 16
 }
 
 @derive(Copy, Eq)
@@ -49,6 +51,7 @@ priv struct Conn {
     eof: bool = false
     closing: bool = false
     queued: bool = false
+    session: pulse.ctx.Session = pulse.ctx.Session.new()
 }
 
 priv fn conn_new(fd: i32) -> Conn {
@@ -133,7 +136,23 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     std.sys.Net.set_nonblocking(listener, true)?
     let port = std.sys.Net.local_port(listener)?
 
-    if !cfg.epoll && serve_uring(cfg, listener, sig, mut db, mut aof, port)? {
+    let start_ms = std.sys.Clock.wall().ns / 1_000_000
+    let ctx = pulse.ctx.Ctx.new(move db, start_ms)
+    ctx.db.databases = cfg.databases
+    ctx.port = port
+    ctx.host = cfg.host.text()
+    ctx.aof_on = cfg.aof is .Some(_)
+    if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
+    ctx.run_id = "0123456789abcdef0123456789abcdef01234567"
+    let laddr = make_laddr(ctx.host, port)
+    let port_s = std.bytes.Bytes.new()
+    port_s.push_u64(port.to_u64())
+    let _ = ctx.config_set(b"port", port_s.to_str() ?? "6379")
+    let db_s = std.bytes.Bytes.new()
+    db_s.push_u64(cfg.databases)
+    let _ = ctx.config_set(b"databases", db_s.to_str() ?? "16")
+
+    if !cfg.epoll && serve_uring(cfg, listener, sig, mut ctx, mut aof, port, laddr)? {
         return
     }
 
@@ -160,16 +179,22 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     let stopped = false
 
     while true {
-        let timeout = next_timeout(aof.is_some(), db.volatile, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
+        let base_timeout = next_timeout(aof.is_some(), ctx.db.volatile, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
+        let timeout = if ctx.blocked.len() > 0u64 {
+            let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
+            cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
+        } else { base_timeout }
         let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
         let now_ns = std.sys.Clock.now()
         let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        ctx.now_ms = now_ms
+        ctx.now_us = (now_ns / 1000u64).to_i64()
         send_list.clear()
         closed_batch.clear()
 
         if now_ns >= next_sweep {
-            if db.volatile > 0 {
-                let _ = db.sweep(now_ms, 20000)
+            if ctx.db.volatile > 0 {
+                let _ = ctx.db.sweep(now_ms, 20000)
             }
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             if !listener_watched {
@@ -211,7 +236,12 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                                     while conns.len() <= fd.to_u64() {
                                         conns.push(conn_dead())
                                     }
-                                    conns[fd.to_u64()] = conn_new(fd)
+                                    let nc = conn_new(fd)
+                                    let sess = ctx.new_session("127.0.0.1:0", laddr)
+                                    sess.fd = fd
+                                    sess.cmds = 0
+                                    nc.session = sess
+                                    conns[fd.to_u64()] = move nc
                                     client_count += 1
                                 } else {
                                     close_raw(fd)
@@ -229,8 +259,9 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 if idx >= conns.len() || conns[idx].fd < 0 || closed_batch_has(closed_batch, fd) {
                     continue
                 }
-                let keep = handle_client(mut poll, mut conns[idx], mut db, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list, lim)
+                let keep = handle_client_impl(mut poll, mut conns[idx], mut ctx, now_ms, ev.readable, ev.writable, ev.hangup, ev.error, mut send_list, lim)
                 if !keep {
+                    ctx.remove_session(conns[idx].session.id)
                     close_registered(mut poll, fd)
                     closed_batch.push(fd)
                     conns[idx] = conn_dead()
@@ -238,12 +269,15 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
                 }
             }
         }
+        service_blocked(mut ctx, mut conns, mut send_list, now_ms, lim)
+        deliver_pushes(mut ctx, mut conns, mut send_list)
+        if ctx.shutdown { stopped = true }
         if stopped {
             break
         }
 
         if aof.is_some() {
-            append_aof(mut aof, mut db)?
+            append_aof(mut aof, mut ctx)?
         }
         if aof.is_some() && now_ns >= next_sync {
             sync_aof(mut aof)?
@@ -261,6 +295,7 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
             }
             let ok = send_replies(mut poll, mut conns[idx], lim)
             if !ok {
+                ctx.remove_session(conns[idx].session.id)
                 close_registered(mut poll, fd)
                 closed_batch.push(fd)
                 conns[idx] = conn_dead()
@@ -270,17 +305,38 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
     }
 
     if aof.is_some() {
-        append_aof(mut aof, mut db)?
+        append_aof(mut aof, mut ctx)?
         sync_aof(mut aof)?
     }
     flush_pending_once(mut conns, lim)
     let _ = client_count
 }
 
+/// Legacy single-keyspace entry point kept for the model checker.
 priv fn handle_client(
     mut poll: std.sys.Poller,
     mut c: Conn,
     mut db: pulse.db.Db,
+    now: i64,
+    readable: bool,
+    writable: bool,
+    hangup: bool,
+    failed: bool,
+    mut send_list: Vec<i32>,
+    lim: Limits,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let old = std.mem.replace(mut db, pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])))
+    let ctx = pulse.ctx.Ctx.new(move old, now)
+    let keep = handle_client_impl(mut poll, mut c, mut ctx, now, readable, writable, hangup, failed, mut send_list, lim)
+    let done = std.mem.replace(mut ctx.db, pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16])))
+    let _ = std.mem.replace(mut db, move done)
+    keep
+}
+
+priv fn handle_client_impl(
+    mut poll: std.sys.Poller,
+    mut c: Conn,
+    mut ctx: pulse.ctx.Ctx,
     now: i64,
     readable: bool,
     writable: bool,
@@ -317,7 +373,7 @@ priv fn handle_client(
             .Done => {
                 c.write_wanted = false
                 c.paused = false
-                process(mut c, mut db, now, lim)
+                process(mut c, mut ctx, now, lim)
                 if c.eof && !c.paused {
                     c.closing = true
                 }
@@ -334,7 +390,7 @@ priv fn handle_client(
     if readable {
         match recv_some(c.fd, mut c.inbox, lim.recv) {
             .Data => {
-                process(mut c, mut db, now, lim)
+                process(mut c, mut ctx, now, lim)
                 if c.closing && unsent(c) == 0 {
                     return false
                 }
@@ -394,19 +450,24 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
     sync_interest(mut poll, mut c, lim)
 }
 
-priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64, lim: Limits) {
+priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
+    if c.session.blocked { return }
     let from = c.parser.start
     let warmed: u64 = 1
     while !c.closing {
-        if warmed == 0 { warmed = db.warm(c.inbox.view_of(), c.parser.start) }
+        if c.session.blocked { break }
+        if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
         if warmed > 0 { warmed -= 1 }
         match c.parser.next(c.inbox.view_of()) {
             .Need => break,
             .Ready => {
-                let action = pulse.cmd.exec(mut db, c.parser, c.inbox.view_of(), now, mut c.outbox)
+                let action = pulse.cmd.exec_ctx(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox)
                 c.parser.finish()
                 if action is .Close {
                     c.closing = true
+                    break
+                }
+                if c.session.blocked {
                     break
                 }
                 // The second test lets other clients in between the parts of a long pipeline.
@@ -448,7 +509,7 @@ priv fn process(mut c: Conn, mut db: pulse.db.Db, now: i64, lim: Limits) {
 
 /// Paused clients may still buffer as much input as one request may take.
 priv fn wants_read(c: Conn, lim: Limits) -> bool {
-    !c.closing && !c.eof && (!c.paused || c.inbox.len() < lim.input)
+    !c.closing && !c.eof && ((!c.paused && !c.session.blocked) || c.inbox.len() < lim.input)
 }
 
 priv fn unsent(c: Conn) -> u64 {
@@ -623,11 +684,11 @@ priv fn close_aof(move aof: Option<pulse.aof.Aof>) needs { std.sys.Fs } {
     pulse.aof.Aof.close(move a)
 }
 
-priv fn append_aof(mut aof: Option<pulse.aof.Aof>, mut db: pulse.db.Db) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn append_aof(mut aof: Option<pulse.aof.Aof>, mut ctx: pulse.ctx.Ctx) needs { std.sys.Fs } fails { std.sys.IoError } {
     let held = std.mem.take(mut aof)
     let .Some(a) = move held else { return }
     let outcome: Option<std.sys.IoError> = try {
-        a.append(mut db)?
+        a.append(mut ctx.db)?
         .None
     } catch {
         err => .Some(err)
@@ -654,5 +715,148 @@ priv fn sync_aof(mut aof: Option<pulse.aof.Aof>) needs { std.sys.Fs } fails { st
     match outcome {
         .None => {}
         .Some(err) => fail err,
+    }
+}
+
+
+/// Builds the local address string for CLIENT INFO.
+priv fn make_laddr(host: str, port: u16) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(host)
+    b.push_byte(58u8)
+    b.push_u64(port.to_u64())
+    b.to_str() ?? "127.0.0.1:6379"
+}
+
+/// Caps a timeout by the earliest blocked-client deadline.
+priv fn cap_blocked_timeout(base: Option<u64>, ctx: pulse.ctx.Ctx, now_ms: i64) -> Option<u64> {
+    let earliest_ms: i64 = 0
+    for i in 0..ctx.blocked.len() {
+        let d = ctx.blocked[i].deadline_ms
+        if d != 0i64 && (earliest_ms == 0i64 || d < earliest_ms) { earliest_ms = d }
+    }
+    if earliest_ms == 0i64 { return base }
+    let wait: u64 = if earliest_ms <= now_ms {
+        0u64
+    } else {
+        let ms = earliest_ms - now_ms
+        let ns = try { ms.checked_mul(1_000_000i64)? } catch { std.Overflow { .. } => return .Some(0u64) }
+        ns.to_u64()
+    }
+    match base {
+        .None => .Some(wait),
+        .Some(b) => .Some(if wait < b { wait } else { b }),
+    }
+}
+
+/// Index of the live connection whose session has id `sid`.
+priv fn conn_of_sid(conns: Vec<Conn>, sid: u64) -> Option<u64> {
+    for i in 0..conns.len() {
+        if conns[i].fd >= 0 && conns[i].session.id == sid { return .Some(i) }
+    }
+    .None
+}
+
+/// Rebuilds the request bytes of a blocked command from its captured arguments.
+priv fn blocked_request(ses: pulse.ctx.Session) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    pulse.resp.array(mut b, ses.block_args.len())
+    for i in 0..ses.block_args.len() {
+        pulse.resp.bulk(mut b, ses.block_args[i].view_of())
+    }
+    b.into_vec()
+}
+
+/// Writes the timeout reply for a blocked command.
+priv fn write_block_timeout(mut c: Conn) {
+    if c.session.block_timeout_kind == 1u8 {
+        pulse.resp.null_bulk_resp(mut c.outbox, c.session.resp)
+    } else {
+        pulse.resp.null_array_resp(mut c.outbox, c.session.resp)
+    }
+}
+
+/// Retries one ready blocked client. Returns true when it left the blocked state.
+priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, sid: u64, now_ms: i64, lim: Limits) -> bool {
+    let _ = sid
+    let req = blocked_request(c.session)
+    let p2 = pulse.resp.Parser.new()
+    let step = p2.next(req.view_of())
+    c.session.blocked = false
+    if step is .Ready {
+        let act = pulse.cmd.exec_ctx(mut ctx, mut c.session, p2, req.view_of(), now_ms, mut c.outbox)
+        if act is .Close { c.closing = true }
+        p2.finish()
+    }
+    if c.session.blocked { return false }
+    ctx.unblock(mut c.session)
+    process(mut c, mut ctx, now_ms, lim)
+    if c.eof && !c.paused { c.closing = true }
+    true
+}
+
+/// Handles expired blocking deadlines and ready blocked clients between commands and AOF writes.
+priv fn service_blocked(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_list: Vec<i32>, now_ms: i64, lim: Limits) {
+    if ctx.blocked.len() == 0u64 && ctx.ready_blocked.len() == 0u64 { return }
+    // Deadlines first.
+    let expired = ctx.collect_timeouts(now_ms)
+    for i in 0..expired.len() {
+        let sid = expired[i]
+        if conn_of_sid(conns, sid) is .Some(ci) {
+            let idx = ci
+            if conns[idx].fd >= 0 && conns[idx].session.id == sid {
+                write_block_timeout(mut conns[idx])
+                ctx.unblock(mut conns[idx].session)
+                process(mut conns[idx], mut ctx, now_ms, lim)
+                if conns[idx].eof && !conns[idx].paused { conns[idx].closing = true }
+                if conns[idx].outbox.len() > conns[idx].out_at {
+                    queue_send(mut send_list, mut conns[idx])
+                }
+            }
+        }
+    }
+    while ctx.pop_ready() is .Some(sid) {
+        if conn_of_sid(conns, sid) is .Some(ci) {
+            let idx = ci
+            if conns[idx].fd >= 0 && conns[idx].session.blocked {
+                let _ = retry_blocked(mut ctx, mut conns[idx], sid, now_ms, lim)
+                if conns[idx].outbox.len() > conns[idx].out_at {
+                    queue_send(mut send_list, mut conns[idx])
+                }
+            }
+        }
+    }
+}
+
+
+/// Encodes one pub/sub push for the target connection's protocol.
+priv fn encode_push(mut c: Conn, d: pulse.ctx.PendingPush) {
+    let resp = c.session.resp
+    if d.pattern {
+        pulse.resp.push(mut c.outbox, resp, 4u64)
+        pulse.resp.bulk(mut c.outbox, "pmessage")
+        pulse.resp.bulk(mut c.outbox, d.target.view_of())
+        pulse.resp.bulk(mut c.outbox, d.channel.view_of())
+        pulse.resp.bulk(mut c.outbox, d.payload.view_of())
+    } else {
+        pulse.resp.push(mut c.outbox, resp, 3u64)
+        pulse.resp.bulk(mut c.outbox, "message")
+        pulse.resp.bulk(mut c.outbox, d.target.view_of())
+        pulse.resp.bulk(mut c.outbox, d.payload.view_of())
+    }
+}
+
+/// Drains queued pub/sub deliveries into the target connections' output buffers.
+priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_list: Vec<i32>) {
+    if ctx.pushes.len() == 0u64 { return }
+    while ctx.pushes.len() > 0u64 {
+        let d = ctx.pushes.pop_front() ?? pulse.ctx.PendingPush { sid: 0, pattern: false }
+        if conn_of_sid(conns, d.sid) is .Some(ci) {
+            let idx = ci
+            if conns[idx].fd >= 0 {
+                encode_push(mut conns[idx], d)
+                queue_send(mut send_list, mut conns[idx])
+            }
+        }
     }
 }

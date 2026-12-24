@@ -3,12 +3,20 @@
 namespace pulse.db
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Str, List, Hash }
+pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Array, Json }
 
-/// The list or the hash of an entry that isn't a string.
-priv struct Items {
-    list: std.VecDeque<Vec<u8>> = std.VecDeque.new()
-    hash: Vec<std.SecureMap<Vec<u8>, Vec<u8>>> = []
+/// The payload of an entry that isn't a string. Each type has a 0-or-1 element Vec so wave 2 can
+/// add a collection type without changing the shape of the string hot path.
+pub struct Items {
+    pub list: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    pub hash: Vec<std.SecureMap<Vec<u8>, Vec<u8>>> = []
+    // Placeholders reserved for the collection families added in wave 2. Their element types
+    // change when the owning module lands; the 0-or-1 shape does not.
+    pub set: Vec<Vec<u8>> = []
+    pub zset: Vec<Vec<u8>> = []
+    pub stream: Vec<Vec<u8>> = []
+    pub array: Vec<Vec<u8>> = []
+    pub json: Vec<Vec<u8>> = []
 }
 
 /// One key and its value. The key's bytes and a string value share `blob`, so comparing the key
@@ -29,23 +37,37 @@ priv struct Entry {
 priv const INDEX: u64 = 0xff_ffff_ffff
 priv const TAG: u64 = 0xffff_ff00_0000_0000
 
+@derive(std.Default)
+struct Saved {
+    entries: Vec<Entry> = []
+    slots: Vec<u64> = []
+    volatile: u64 = 0
+    cursor: u64 = 0
+}
+
 pub struct Db {
-    key: std.crypto.SipKey
+    /// Which database is currently loaded in the fields below.
+    pub active: u64 = 0
+    /// Whether changes are recorded in `journal`.
+    pub journaling: bool = false
     /// Every entry, in no particular order.
     entries: Vec<Entry> = []
     /// Open-addressing table over `entries`: a power of two long, at most 3/4 full, 0 when empty.
     slots: Vec<u64> = []
+    key: std.crypto.SipKey
     /// How many entries have an expiry, so `sweep` can skip a keyspace without any.
     volatile: u64 = 0
     /// Where the next `sweep` starts.
     cursor: u64 = 0
-    /// Whether changes are recorded in `journal`.
-    journaling: bool = false
     /// RESP requests that repeat every change since the server last wrote them to the AOF.
     journal: std.bytes.Bytes
     /// Scratch for `warm`.
     peek: pulse.resp.Parser = pulse.resp.Parser.new()
     ahead: Vec<u64> = []
+    /// How many databases exist (SELECT index range).
+    pub databases: u64 = 16
+    /// Inactive databases, indexed by db number; `saved[active]` is empty.
+    saved: Vec<Saved> = []
 }
 
 /// The key holds another kind of value.
@@ -80,6 +102,104 @@ pub fn Db.flush(mut db: Db) {
     db.slots = []
     db.volatile = 0
     db.cursor = 0
+}
+
+/// Loads database `n` into the active keyspace fields.
+pub fn Db.use_db(mut db: Db, n: u64) -> bool {
+    if n >= db.databases { return false }
+    if db.active == n { return true }
+    let top = if n > db.active { n } else { db.active }
+    let need = top + 1u64
+    if db.saved.len() < need {
+        let extra = need - db.saved.len()
+        for _ in 0..extra { db.saved.push(Saved {}) }
+    }
+    let cur = Saved {
+        entries: std.mem.take(mut db.entries)
+        slots: std.mem.take(mut db.slots)
+        volatile: db.volatile
+        cursor: db.cursor
+    }
+    db.saved[db.active] = move cur
+    let next = std.mem.take(mut db.saved[n])
+    db.entries = move next.entries
+    db.slots = move next.slots
+    db.volatile = next.volatile
+    db.cursor = next.cursor
+    db.active = n
+    true
+}
+
+/// Swaps the contents of databases `a` and `b`.
+pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
+    if a >= db.databases || b >= db.databases { return false }
+    if a == b { return true }
+    let hi = if a > b { a } else { b }
+    let hia = if db.active > hi { db.active } else { hi }
+    let need = hia + 1u64
+    if db.saved.len() < need {
+        let extra = need - db.saved.len()
+        for _ in 0..extra { db.saved.push(Saved {}) }
+    }
+    let cur = Saved {
+        entries: std.mem.take(mut db.entries)
+        slots: std.mem.take(mut db.slots)
+        volatile: db.volatile
+        cursor: db.cursor
+    }
+    db.saved[db.active] = move cur
+    let sa = std.mem.take(mut db.saved[a])
+    let sb = std.mem.take(mut db.saved[b])
+    db.saved[a] = move sb
+    db.saved[b] = move sa
+    let next = std.mem.take(mut db.saved[db.active])
+    db.entries = move next.entries
+    db.slots = move next.slots
+    db.volatile = next.volatile
+    db.cursor = next.cursor
+    true
+}
+
+/// Clears every database.
+pub fn Db.flush_all(mut db: Db) {
+    db.entries = []
+    db.slots = []
+    db.volatile = 0
+    db.cursor = 0
+    db.saved = []
+}
+
+/// Whether any database holds a key.
+pub fn Db.any_keys(db: Db) -> bool {
+    if db.entries.len() > 0 { return true }
+    for i in 0..db.saved.len() {
+        if db.saved[i].entries.len() > 0 { return true }
+    }
+    false
+}
+
+/// Number of keys in database `n`, without switching away from the active one.
+pub fn Db.db_len(db: Db, n: u64) -> u64 {
+    if n == db.active { return db.entries.len() }
+    if n < db.saved.len() { return db.saved[n].entries.len() }
+    0
+}
+
+/// Number of keys with an expiry in database `n`.
+pub fn Db.db_volatile(db: Db, n: u64) -> u64 {
+    if n == db.active { return db.volatile }
+    if n < db.saved.len() { return db.saved[n].volatile }
+    0
+}
+
+/// Appends `SELECT n` to the journal when journaling is on.
+pub fn Db.journal_select(mut db: Db, n: u64) {
+    if !db.journaling { return }
+    db.journal.push_str("*2\r\n$6\r\nSELECT\r\n$")
+    db.journal.push_u64(n)
+    db.journal.push_str("\r\n")
+    db.journal.push_u64(n)
+    db.journal.push_str("\r\n")
 }
 
 /// Appends `DEL k` to the journal when journaling is on.
@@ -172,6 +292,60 @@ priv fn remove_at(mut db: Db, i: u64) {
     }
     let e = try { db.entries.pop()? } catch { std.NotFound { .. } => return }
     if i != last { db.entries[i] = move e }
+}
+
+/// Removes entry `i` from the table and returns it, for MOVE.
+priv fn detach_at(mut db: Db, i: u64) -> Entry {
+    if db.entries[i].expire_ms != 0 { db.volatile -= 1 }
+    let cap = db.slots.len()
+    let mask = cap - 1
+    let gap = slot_of(db, i)
+    let s = (gap + 1) & mask
+    while db.slots[s] != 0 {
+        let home = db.entries[(db.slots[s] & INDEX) - 1].hash & mask
+        if (s + cap - home) & mask >= (s + cap - gap) & mask {
+            db.slots[gap] = db.slots[s]
+            gap = s
+        }
+        s = (s + 1) & mask
+    }
+    db.slots[gap] = 0
+    let last = db.entries.len() - 1
+    if i != last {
+        let t = slot_of(db, last)
+        db.slots[t] = (db.slots[t] & TAG) | (i + 1)
+    }
+    let e = try { db.entries.pop()? } catch { std.NotFound { .. } => return Entry { hash: 0, klen: 0, kind: .Str, blob: [] } }
+    if i != last {
+        std.mem.replace(mut db.entries[i], move e)
+    } else {
+        move e
+    }
+}
+
+/// Result of MOVE.
+@derive(Copy, Eq)
+pub enum MoveResult { Moved, Missing, Exists, SameDb, OutOfRange }
+
+/// Moves key `k` from the active database to database `dest`, keeping its type and expiry.
+pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
+    if dest >= db.databases { return .OutOfRange }
+    if dest == db.active { return .SameDb }
+    let src = db.active
+    let .Some(si) = Db.find(mut db, k, now) else { return .Missing }
+    let _ = si
+    let _ = db.use_db(dest)
+    if Db.find(mut db, k, now) is .Some(_) {
+        let _ = db.use_db(src)
+        return .Exists
+    }
+    let _ = db.use_db(src)
+    let .Some(i) = Db.find(mut db, k, now) else { return .Missing }
+    let e = detach_at(mut db, i)
+    let _ = db.use_db(dest)
+    add(mut db, move e)
+    let _ = db.use_db(src)
+    .Moved
 }
 
 /// The index of `k`'s entry. An expired key is removed first, and journaled as `DEL k`.
@@ -442,4 +616,94 @@ pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
     let len = db.entries.len()
     db.cursor = if i < len { i } else { 0 }
     removed
+}
+
+
+/// The type of the value at `k`, or None when missing.
+pub fn Db.kind_of(mut db: Db, k: [u8], now: i64) -> Option<Kind> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    .Some(db.entries[i].kind)
+}
+
+/// The reference's TYPE names.
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        .Str => "string",
+        .List => "list",
+        .Hash => "hash",
+        .Set => "set",
+        .ZSet => "zset",
+        .Stream => "stream",
+        .Array => "array",
+        .Json => "json",
+    }
+}
+
+/// Redis's strict integer encoding test (string2ll).
+pub fn is_redis_int(s: [u8]) -> bool {
+    parse_strict_i64(s) is .Some(_)
+}
+
+/// The OBJECT ENCODING name of the value at `k`, using the limits from CONFIG.
+pub fn Db.encoding(mut db: Db, k: [u8], now: i64, hash_entries: u64, hash_value: u64, set_int_entries: u64, set_lp_entries: u64, set_lp_value: u64, zset_lp_entries: u64, zset_lp_value: u64) -> Option<str> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let kind = db.entries[i].kind
+    if kind == .Str {
+        let v = text(db, i)
+        if is_redis_int(v) { return .Some("int") }
+        if k.len() + v.len() <= 41u64 { return .Some("embstr") }
+        return .Some("raw")
+    }
+    if kind == .List {
+        return .Some(if list_max_ok(db, i) { "listpack" } else { "quicklist" })
+    }
+    if kind == .Hash {
+        let es = db.entries.view_of()
+        let h = es[i].items[0].hash[0]
+        if h.len() <= hash_entries && map_max_value_ok(db, i, hash_value) { return .Some("listpack") }
+        return .Some("hashtable")
+    }
+    if kind == .Set {
+        let _ = (set_int_entries, set_lp_entries, set_lp_value)
+        return .Some("hashtable")
+    }
+    if kind == .ZSet {
+        let _ = (zset_lp_entries, zset_lp_value)
+        return .Some("btree")
+    }
+    if kind == .Stream { return .Some("stream") }
+    if kind == .Array { return .Some("array") }
+    .Some("json")
+}
+
+/// Whether the active list entry fits in one listpack (8 KiB by default).
+priv fn list_max_ok(db: Db, i: u64) -> bool {
+    let es = db.entries.view_of()
+    let list = es[i].items[0].list
+    let n = list.len()
+    let bytes: u64 = 0
+    let j: u64 = 0
+    while j < n {
+        if list.get(j) is .Some(item) {
+            let add = item.len() + 2u64
+            if add > 8192u64 || bytes > 8192u64 - add { return false }
+            bytes += add
+        }
+        j += 1
+    }
+    true
+}
+
+priv fn map_max_value_ok(db: Db, i: u64, value_limit: u64) -> bool {
+    let es = db.entries.view_of()
+    let h = es[i].items[0].hash[0]
+    let ks = h.keys_view()
+    let vs = h.values_view()
+    let n = ks.len()
+    let j: u64 = 0
+    while j < n {
+        if ks[j].len() > value_limit || vs[j].len() > value_limit { return false }
+        j += 1
+    }
+    true
 }

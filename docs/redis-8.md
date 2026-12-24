@@ -50,3 +50,87 @@ A handler gets the server state, the client session, the arguments as views, and
 - block the client on keys until a deadline, with a retry when one of them changes.
 
 The same handler runs for a socket, `EXEC`, a script, replay and a replica link. It must not care which.
+
+## How to add a command
+
+Every Redis 8.12.2 command and subcommand is already in `src/table.blood`, generated from the
+reference dumps by `tools/gen_table.py` (run `python3 tools/gen_table.py` after changing the dumps).
+Dispatch validates the command name, arity, subcommand, auth/loading flags and MULTI queueing from
+that table before it calls a family handler. You only write the handler and register it once in its
+family file; an unimplemented table command already replies
+`-ERR Pulse does not support '<name>' yet`.
+
+1. Pick the family file that owns the command (`cmd_string.blood`, `cmd_keys.blood`,
+   `cmd_list.blood`, `cmd_hash.blood`, `cmd_conn.blood`, `cmd_server.blood`). Add one arm to its
+   `dispatch` function. That arm is the command's single registration.
+
+2. Write the handler with the family convention. It receives the server context `ctx`, the client
+   session `ses`, the parsed request `p` over `buf`, the wall-clock milliseconds `now`, and the
+   reply buffer `out`. Use `p.argc()` and `p.arg(buf, i)` for argument views and reply through
+   `pulse.resp` with `ses.resp` so RESP2 and RESP3 both work. Never allocate a copy of an
+   argument unless you are storing it.
+
+```blood
+// src/cmd_string.blood: register in dispatch
+if pulse.cmd.name_is(name, "STRLEN") {
+    return .Some(strlen(mut ctx, mut ses, p, buf, now, mut out));
+}
+
+// The handler: STRLEN key
+fn strlen(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.replay { ctx.fail_replay(); return .Continue }
+    if p.argc() != 2u64 {
+        pulse.cmd.reply_arity(mut out, "strlen")
+        return .Continue
+    }
+    let k = p.arg(buf, 1)
+    let v = try { ctx.db.get(k, now)? } catch {
+        pulse.db.WrongType { .. } => {
+            pulse.cmd.reply_wrongtype(mut out)
+            return .Continue
+        }
+    }
+    if v is .Some(d) {
+        pulse.resp.integer(mut out, d.len().to_i64())
+    } else {
+        pulse.resp.integer(mut out, 0)
+    }
+    .Continue
+}
+```
+
+Write commands additionally call the change hooks; the default log form is the command as
+received, so `ctx.changed(key)` both records the change and marks watchers/blocked clients:
+
+```blood
+ctx.db.set(k, v, 0)
+ctx.changed(k)                       // default propagation is the request as received
+// For a time- or randomness-dependent result, override the logged form instead:
+ctx.changed(k)
+ctx.prop_start()
+ctx.prop_array(3)
+ctx.prop_bulk("PEXPIREAT")
+ctx.prop_bulk(k)
+ctx.prop_i64(expire_at_ms)
+```
+
+`ctx.db` is the active keyspace (the dispatch layer selects the session's database). Commands that
+must not block inside `EXEC` check `ses.in_exec`; blocking commands store `keys` as owned
+`Vec<Vec<u8>>`, set `ses.block_timeout_kind` (0 for a null array, 1 for a null bulk) and call
+`ctx.block(mut ses, move keys, deadline_ms)` (0 means no deadline). Dispatch captures the request
+for retry and the server retries the same handler when `changed` wakes the key. Avoid blocking work
+on the hot path: the hot commands (`GET SET INCR DECR LPUSH RPUSH LPOP RPOP`) also have a direct
+`u64` arm in `src/cmd.blood`'s `exec_ctx` which calls the same family handler; add an arm there
+only when that command must be that fast, and keep the family `dispatch` arm so `EXEC`, blocking
+retries, and `CLIENT REPLY` still reach it.
+
+Reply helpers in `src/resp.blood`: protocol-independent `array`, `bulk`, `integer`, `simple`,
+`error`; RESP3-aware `null`, `null_bulk_resp`, `null_array_resp`, `map(out, resp, pairs)`,
+`set(out, resp, n)`, `bool(out, resp, v)`, `double(out, resp, text)`, `push(out, resp, n)`,
+`verbatim(out, resp, b"txt", text)`, `big_number(out, resp, digits)`. `bulk_str` and `simple_str`
+encode an owned `str` without allocating a temporary `Vec<u8>`.
+
+3. Add unit tests beside the module in `<module>_tests.blood` (same namespace). A handler that
+   writes must also be accepted by `replay` if the command can appear in the AOF: check `ctx.replay`
+   and validate the journaled form before changing anything, marking `ctx.fail_replay()` when the
+   form is not accepted. Then run `blood check && blood lint && blood test`.
