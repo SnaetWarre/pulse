@@ -20,11 +20,15 @@ jobs:
           sh install.sh --version 0.0.21
           rm install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-          curl -fsSL https://packages.redis.io/gpg | sudo gpg --dearmor -o /usr/share/keyrings/redis.gpg
-          echo "deb [signed-by=/usr/share/keyrings/redis.gpg] https://packages.redis.io/deb noble main" | sudo tee /etc/apt/sources.list.d/redis.list
+          curl -fsSLO https://download.redis.io/releases/redis-8.12.2.tar.gz
+          echo "4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00  redis-8.12.2.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/redis"
+          tar xzf redis-8.12.2.tar.gz -C "$RUNNER_TEMP/redis" --strip-components 1
+          rm redis-8.12.2.tar.gz
           sudo apt-get update -q
-          sudo apt-get install -qy clang redis-server=6:8.12.2-1rl1~noble1 redis-tools=6:8.12.2-1rl1~noble1
-          sudo systemctl stop redis-server
+          sudo apt-get install -qy clang
+          make -C "$RUNNER_TEMP/redis/src" -j "$(nproc)" > /dev/null
+          echo "$RUNNER_TEMP/redis/src" >> "$GITHUB_PATH"
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint
@@ -38,6 +42,7 @@ jobs:
           mkdir redis8
           cp "$(command -v redis-server)" "$(command -v redis-cli)" redis8/
           redis-server --port 7999 --save '' --daemonize yes
+          timeout 10 sh -c "until redis-cli -p 7999 ping; do sleep 0.1; done"
           redis-cli -p 7999 -3 --json command docs > redis8/command-docs.json
           redis-cli -p 7999 shutdown nosave
           export REDIS8="$PWD/redis8"

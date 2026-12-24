@@ -1039,8 +1039,8 @@ pub fn Stream.set_id(mut s: Stream, last: Id, entries_added: Option<u64>, max_de
         s.added = v
     }
     if max_deleted is .Some(md) {
-        let v = max_deleted ?? Id.min()
-        s.max_deleted = v
+        // Zero says nothing about deleted entries.
+        if !md.is_zero() { s.max_deleted = md }
     }
     s.last = last
     // No group has read more than was ever added.
@@ -1124,6 +1124,11 @@ pub fn Stream.group_setid(mut s: Stream, name: [u8], last: Id, entries_read: Opt
     }
     s.groups[slot].last_delivered = last
     s.groups[slot].entries_read = er
+}
+
+/// Sets how many entries a group has read exactly as the log has it, which can be more than were added.
+pub fn Stream.group_restore_read(mut s: Stream, name: [u8], read: i64) {
+    if group_slot(s, name) is .Some(slot) { s.groups[slot].entries_read = if read < 0 { -1 } else { read } }
 }
 
 /// Removes a group and all its PEL/consumer state. Returns false when it did not exist.
@@ -1401,9 +1406,11 @@ priv fn idmp_forget(mut s: Stream, pid: [u8], iid: [u8]) {
     }
 }
 
+priv fn time_of(id: Id) -> i64 { if id.ms > std.i64.MAX.to_u64() { std.i64.MAX } else { id.ms.to_i64() } }
+
 /// Adds a pid/iid mapping and enforces IDMP-MAXSIZE by evicting the oldest mapping for that
 /// producer. Increments iids-tracked and iids-added.
-priv fn idmp_put(mut s: Stream, pid: [u8], iid: Vec<u8>, id: Id, now: i64) {
+priv fn idmp_put(mut s: Stream, pid: [u8], iid: Vec<u8>, id: Id, at_ms: i64) {
     if s.producers.index_of_slice_opt(pid) is .None {
         let p = new_producer(s.key)
         s.producers.insert(copy_bytes(pid), move p)
@@ -1417,8 +1424,6 @@ priv fn idmp_put(mut s: Stream, pid: [u8], iid: Vec<u8>, id: Id, now: i64) {
         let _ = vs[pi].index.remove(rec.iid)
         evicted += 1
     }
-    // While the log is loaded there is no time, but an automatic ID says when it was made.
-    let at_ms = if now != 0 { now } else if id.ms > std.i64.MAX.to_u64() { std.i64.MAX } else { id.ms.to_i64() }
     vs[pi].records.push_back(IdmpRecord { iid: iid.clone(), stream_id: id, at_ms })
     vs[pi].index.insert(iid.clone(), id)
     if evicted > 0 { s.iids_tracked -= evicted }
@@ -1505,7 +1510,8 @@ pub fn Stream.xcfgset(mut s: Stream, duration: Option<u64>, maxsize: Option<u64>
 }
 
 /// XIDMPRECORD: records an existing stream entry's pid/iid mapping. Repeating the same pair and
-/// stream ID is idempotent; the same pair pointing at another stream ID is an error.
+/// stream ID is idempotent; the same pair pointing at another stream ID is an error. The mapping
+/// is as old as the entry, but stays for one to two seconds, as Redis looks for old ones now and then.
 pub fn Stream.idmp_record(mut s: Stream, pid: [u8], iid: [u8], id: Id, now: i64) -> () fails { EmptyProducerId, EmptyIdempotentId, NoSuchEntry, IidConflict } {
     if pid.len() == 0 { fail EmptyProducerId {} }
     if iid.len() == 0 { fail EmptyIdempotentId {} }
@@ -1517,7 +1523,9 @@ pub fn Stream.idmp_record(mut s: Stream, pid: [u8], iid: [u8], id: Id, now: i64)
         if now != 0 { fail IidConflict {} }
         idmp_forget(mut s, pid, iid)
     }
-    idmp_put(mut s, pid, copy_bytes(iid), id, now)
+    let made = time_of(id)
+    let least = if now == 0 { 0 } else { now - s.idmp_duration.to_i64() * 1000 + 1000 }
+    idmp_put(mut s, pid, copy_bytes(iid), id, if made > least { made } else { least })
 }
 
 /// IDMP settings and lifetime counters for XINFO STREAM.
@@ -1586,7 +1594,8 @@ priv fn add_inner(mut s: Stream, mode: IdMode, fields: [FieldArg], opts: AddOpts
     let id = Id.resolve_add(mode, s.last, now)?
     append_block(mut s, id, fields)
     if kind != .Off {
-        idmp_put(mut s, opts.idmp.pid, iid, id, now)
+        // An automatic ID says when it was made, also while the log is loaded and there is no time.
+        idmp_put(mut s, opts.idmp.pid, iid, id, time_of(id))
     }
     match opts.trim {
         .Some(ts) => {

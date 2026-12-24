@@ -364,6 +364,25 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
     true
 }
 
+/// The keys of XREAD and XREADGROUP, whose number follows from the arguments after STREAMS.
+fn read_keys(p: pulse.resp.Parser, buf: [u8], start: u64, mut keys: Vec<KeyRef>) -> bool {
+    let i = start + 1
+    let grouped = !pulse.cmd.name_is(p.arg(buf, start), "XREADGROUP")
+    while i < p.argc() {
+        let t = p.arg(buf, i)
+        if pulse.cmd.name_is(t, "STREAMS") {
+            let rest = p.argc() - i - 1
+            for j in 0..rest / 2 { push_key(mut keys, i + 1 + j, pulse.table.KS_RO | pulse.table.KS_ACCESS) }
+            return grouped && rest > 0 && rest % 2 == 0
+        }
+        if pulse.cmd.name_is(t, "GROUP") { grouped = true }
+        i += if pulse.cmd.name_is(t, "GROUP") { 3 } else if pulse.cmd.name_is(t, "NOACK") { 1 }
+            else if pulse.cmd.name_is(t, "COUNT") || pulse.cmd.name_is(t, "BLOCK") || pulse.cmd.name_is(t, "CLAIM")
+                || pulse.cmd.name_is(t, "MAXCOUNT") || pulse.cmd.name_is(t, "MAXSIZE") { 2 } else { return false }
+    }
+    false
+}
+
 fn resolve_command(p: pulse.resp.Parser, buf: [u8], start: u64) -> Option<u64> {
     let cname = p.arg(buf, start)
     let .Some(ti) = pulse.table.lookup(cname) else { return .None }
@@ -393,7 +412,7 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
         return
     }
     let keys2: Vec<KeyRef> = []
-    let good = extract_keys(p, buf, start, ci, mut keys2, start)
+    let good = if c.name.starts_with("xread") { read_keys(p, buf, start, mut keys2) } else { extract_keys(p, buf, start, ci, mut keys2, start) }
     if c.name.starts_with("eval") || c.name.starts_with("fcall") {
         // A script may have no keys, and one with a wrong number of them counts as such.
         if !good { keys2.clear() }
@@ -401,7 +420,7 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
             pulse.resp.array(mut out, 0)
             return
         }
-    } else if !good || keys2.len() == 0 && c.name.starts_with("xread") {
+    } else if !good {
         pulse.resp.error(mut out, "ERR Invalid arguments specified for command")
         return
     }
@@ -636,8 +655,8 @@ fn parse_memory_bytes(s: [u8]) -> Option<u64> {
         let c = s[i]
         if c >= 48u8 && c <= 57u8 {
             let d = (c - 48u8).to_u64()
-            if n > (std.u64.MAX - d) / 10u64 { return .None }
-            n = n * 10u64 + d
+            // Redis takes the largest number for one that doesn't fit.
+            n = if n > (std.u64.MAX - d) / 10u64 { std.u64.MAX } else { n * 10u64 + d }
             i += 1
         } else { break }
     }
@@ -652,8 +671,7 @@ fn parse_memory_bytes(s: [u8]) -> Option<u64> {
         else if pulse.ctx.eq_ci(unit, "g") { 1_000_000_000u64 }
         else if pulse.ctx.eq_ci(unit, "gb") { 1_073_741_824u64 }
         else { return .None }
-    let out = try { n.checked_mul(mult)? } catch { std.Overflow { .. } => return .None }
-    .Some(out)
+    .Some(n.saturating_mul(mult))
 }
 
 /// Settings that take a size, such as `64mb`.
@@ -663,6 +681,64 @@ priv const SIZES: [str; 16] = [
     "zset-max-ziplist-value", "stream-node-max-bytes", "hll-sparse-max-bytes", "cluster-link-sendbuf-limit",
     "cluster-slot-migration-handoff-max-lag-bytes", "active-defrag-ignore-bytes", "auto-aof-rewrite-min-size", "replica-full-sync-buffer-limit",
 ]
+
+priv struct ConfigChoice {
+    name: str
+    values: str
+}
+
+/// The settings that take one of a few words, besides those that take `yes` or `no`.
+priv const CHOICES: [ConfigChoice; 14] = [
+    ConfigChoice { name: "acl-pubsub-default", values: "allchannels, resetchannels" },
+    ConfigChoice { name: "appendfsync", values: "everysec, always, no" },
+    ConfigChoice { name: "cluster-preferred-endpoint-type", values: "ip, hostname, unknown-endpoint" },
+    ConfigChoice { name: "cluster-slot-stats-enabled", values: "no, yes, cpu, net, mem" },
+    ConfigChoice { name: "loglevel", values: "debug, verbose, notice, warning, nothing" },
+    ConfigChoice { name: "maxmemory-policy", values: "volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction" },
+    ConfigChoice { name: "oom-score-adj", values: "no, yes, relative, absolute" },
+    ConfigChoice { name: "propagation-error-behavior", values: "ignore, panic, panic-on-replicas" },
+    ConfigChoice { name: "repl-diskless-load", values: "disabled, on-empty-db, swapdb, flushdb" },
+    ConfigChoice { name: "sanitize-dump-payload", values: "no, yes, clients" },
+    ConfigChoice { name: "shutdown-on-sigint", values: "default, save, nosave, now, force" },
+    ConfigChoice { name: "shutdown-on-sigterm", values: "default, save, nosave, now, force" },
+    ConfigChoice { name: "tls-auth-clients", values: "no, yes, optional" },
+    ConfigChoice { name: "tls-auth-clients-user", values: "CN, off" },
+]
+
+/// The words that setting `name` accepts, empty when it accepts any text.
+priv fn choices_of(name: [u8]) -> str {
+    for c in CHOICES { if pulse.ctx.eq_ci(name, c.name) { return c.values.clone() } }
+    for d in pulse.table.CONFIG_DEFAULTS {
+        if (d.value == "yes" || d.value == "no") && pulse.ctx.eq_ci(name, d.name) { return "yes, no" }
+    }
+    ""
+}
+
+/// How Redis spells `val`, which has to be one of `choices`, or several for the shutdown settings.
+priv fn chosen(name: [u8], val: [u8], choices: str) -> Option<str> {
+    let several = pulse.ctx.eq_ci(name, "shutdown-on-sigint") || pulse.ctx.eq_ci(name, "shutdown-on-sigterm")
+    let given = pulse.ctx.bytes_to_str(val)
+    let known: u64 = 0
+    let found: Vec<str> = []
+    let words = given.split(" ")
+    for c in choices.split(", ") {
+        let times: u64 = 0
+        for w in words { if pulse.ctx.str_eq_ci(c, w) { times += 1 } }
+        known += times
+        // Next to other words, `default` means nothing.
+        if times > 0 && !(c == "default" && words.len() > times) { found.push(c.clone()) }
+    }
+    if known != words.len() || found.len() > 1 && !several { return .None }
+    let text = std.bytes.Bytes.new()
+    for i in 0..found.len() {
+        if i > 0 {
+            if found[i] == "nosave" && found[i - 1] == "save" { return .None }
+            text.push_byte(' ')
+        }
+        text.push_str(found[i])
+    }
+    .Some(text.to_str() ?? "")
+}
 
 /// Settings that only the command line can give.
 priv const IMMUTABLE: [str; 39] = [
@@ -759,7 +835,7 @@ priv fn number_error(name: [u8], val: [u8]) -> Option<str> {
     for r in RANGES { if pulse.ctx.eq_ci(name, r.name) { low = r.low; high = r.high } }
     let ok = if is_memory_param(name) {
         let n = parse_memory_bytes(val) ?? return .Some("argument must be a memory value")
-        n >= low.to_u64() && n <= high.to_u64()
+        n >= low.to_u64() && (n <= high.to_u64() || pulse.ctx.eq_ci(name, "maxmemory"))
     } else {
         let n = pulse.cmd.parse_int(val) ?? return .Some("argument couldn't be parsed into an integer")
         n >= low && n <= high
@@ -861,16 +937,6 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                 pulse.resp.error(mut out, b.view_of())
                 return .Continue
             }
-            if pulse.cmd.name_is(pname, "maxmemory-policy") {
-                let ok = pulse.cmd.name_is(pval, "volatile-lru") || pulse.cmd.name_is(pval, "volatile-lfu")
-                    || pulse.cmd.name_is(pval, "volatile-random") || pulse.cmd.name_is(pval, "volatile-ttl")
-                    || pulse.cmd.name_is(pval, "volatile-lrm") || pulse.cmd.name_is(pval, "allkeys-lru")
-                    || pulse.cmd.name_is(pval, "allkeys-lfu") || pulse.cmd.name_is(pval, "allkeys-random")
-                    || pulse.cmd.name_is(pval, "allkeys-lrm") || pulse.cmd.name_is(pval, "noeviction")
-                if !ok {
-                    return pulse.cmd.fail_with(mut out, "ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction")
-                }
-            }
             if listed(IMMUTABLE, pname) { return config_failed(mut out, pname, "can't set immutable config") }
             if pulse.cmd.name_is(pname, "dir") || pulse.cmd.name_is(pname, "dbfilename") {
                 return config_failed(mut out, pname, "can't set protected config")
@@ -894,6 +960,10 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                     }
                 }
             }
+            let choices = choices_of(pname)
+            if choices.len > 0 && chosen(pname, pval, choices) is .None {
+                return config_failed(mut out, pname, if choices == "yes, no" { "argument must be 'yes' or 'no'" } else { "argument(s) must be one of the following: $choices" })
+            }
             if is_memory_param(pname) || default_is_int(pname) {
                 if number_error(pname, pval) is .Some(why) { return config_failed(mut out, pname, why) }
             }
@@ -910,7 +980,7 @@ fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                 b.push_u64(n)
                 b.to_str() ?? "0"
             } else {
-                pulse.ctx.bytes_to_str(pval)
+                chosen(pname, pval, choices_of(pname)) ?? pulse.ctx.bytes_to_str(pval)
             }
             let _ = ctx.config_set(pname, value)
             let _ = canonical

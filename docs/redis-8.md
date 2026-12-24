@@ -95,6 +95,8 @@ ctx.event(pulse.ctx.EV_SET, "sadd", k)           // keyspace event
 if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
 ```
 
+`ctx.touched()` instead of `ctx.changed(k)` only logs the request. It is for changes that Redis does not count for `WATCH`, such as what a consumer group has read.
+
 The log gets the request as received. When the result depends on time, chance or the state of the key, log the outcome instead: `ctx.prop_start()`, `ctx.prop_array(3)`, `ctx.prop_bulk(...)`, `ctx.prop_i64(...)`. Several requests in a row are fine.
 
 Loading the log calls the same handler with `now` at 0 and `ctx.replay` true, and stops at an error reply. So a logged request never fails, never holds a relative time, and needs no other special case.
@@ -127,6 +129,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, sorted set, st
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
 - The largest negative count of `HRANDFIELD` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
 - `CONFIG SET` accepts only UTF-8 text, also for `requirepass`.
+- `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.
 - A floating-point argument of more than about 5,000 characters is refused.
 - `LSET` and `LINSERT` move the items between that place and the nearer end. In the middle of a list of 100,000 items, `LSET` takes 0.7 ms, and 0.01 ms in Redis.
 - `COPY` of a list with 1,000 short items takes about 12 times as long as in Redis, because Pulse allocates every item.

@@ -506,6 +506,11 @@ priv fn says_at(mut db: pulse.db.Db, now: i64, args: [str]) -> Vec<u8> needs { s
     out.into_vec()
 }
 
+priv fn includes(text: [u8], part: [u8]) -> bool {
+    for i in 0..=text.len().saturating_sub(part.len()) { if text[i..text.len()].starts_with(part) { return true } }
+    false
+}
+
 test "the log rebuilds repeated idempotent IDs and claims" {
     let db = pulse.db.Db.new(std.crypto.SipKey.from_bytes([17; 16]))
     db.journaling = true
@@ -519,8 +524,23 @@ test "the log rebuilds repeated idempotent IDs and claims" {
     assert std.bytes.eq(says_at(mut db, 200000, ["XGROUP", "CREATE", "s", "g", "0"]), b"+OK\r\n")
     let _ = says_at(mut db, 200000, ["XREADGROUP", "GROUP", "g", "a", "STREAMS", "s", ">"])
     assert std.bytes.eq(says_at(mut db, 200500, ["XCLAIM", "s", "g", "b", "100", "1000", "JUSTID"]), b"*1\r\n$6\r\n1000-0\r\n")
+    // A group that was told it read everything goes on counting, past the number of entries.
+    let _ = says_at(mut db, 200500, ["XGROUP", "CREATE", "s", "h", "1000", "ENTRIESREAD", "2"])
+    let _ = says_at(mut db, 200500, ["XREADGROUP", "GROUP", "h", "c", "NOACK", "STREAMS", "s", ">"])
+    // The log has the numbers that were used, not the ones that were asked for.
+    let _ = says_at(mut db, 200500, ["XGROUP", "CREATE", "s", "k", "0", "ENTRIESREAD", "100"])
+    let _ = says_at(mut db, 200500, ["XGROUP", "CREATE", "s", "l", "0"])
+    let _ = says_at(mut db, 200500, ["XGROUP", "SETID", "s", "l", "1000", "ENTRIESREAD", "50"])
+    // A recorded ID is as old as its entry, but good for a second or two.
+    let _ = says_at(mut db, 200500, ["XADD", "u", "1-0", "a", "1"])
+    let _ = says_at(mut db, 200500, ["XIDMPRECORD", "u", "p", "i", "1-0"])
+    assert std.bytes.eq(says_at(mut db, 200600, ["XADD", "u", "IDMP", "p", "i", "*", "a", "1"]), b"$3\r\n1-0\r\n")
+    // An ID made ahead of the clock keeps its idempotent ID for 100 seconds from its own time.
+    let _ = says_at(mut db, 200500, ["XADD", "t", "300000-0", "a", "1"])
+    assert std.bytes.eq(says_at(mut db, 200500, ["XADD", "t", "IDMP", "p", "i", "*", "a", "1"]), b"$8\r\n300000-1\r\n")
 
     let back = pulse.db.Db.new(std.crypto.SipKey.from_bytes([18; 16]))
+    back.loaded_ms = 200550
     let ctx = pulse.cmd.lend(mut back, 0)
     let ses = pulse.ctx.Session.new()
     ses.db = ctx.db.active
@@ -540,4 +560,12 @@ test "the log rebuilds repeated idempotent IDs and claims" {
             assert ours[0] != '-'
         }
     }
+    assert std.bytes.eq(says_at(mut back, 200600, ["XINFO", "GROUPS", "s"]), says_at(mut db, 200600, ["XINFO", "GROUPS", "s"]))
+    assert includes(says_at(mut back, 200600, ["XINFO", "GROUPS", "s"]), b"entries-read\r\n:3\r\n")
+    // Loading counts as a use of the consumer.
+    assert includes(says_at(mut back, 200600, ["XINFO", "CONSUMERS", "s", "g"]), b"idle\r\n:50\r\n")
+    assert std.bytes.eq(says_at(mut db, 202600, ["XADD", "u", "IDMP", "p", "i", "*", "a", "1"]), b"$8\r\n202600-0\r\n")
+    assert std.bytes.eq(says_at(mut back, 200600, ["XADD", "u", "IDMP", "p", "i", "*", "a", "1"]), b"$8\r\n200600-0\r\n")
+    assert std.bytes.eq(says_at(mut db, 399999, ["XADD", "t", "IDMP", "p", "i", "*", "a", "1"]), b"$8\r\n300000-1\r\n")
+    assert std.bytes.eq(says_at(mut back, 399999, ["XADD", "t", "IDMP", "p", "i", "*", "a", "1"]), b"$8\r\n300000-1\r\n")
 }

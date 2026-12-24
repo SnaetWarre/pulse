@@ -8,17 +8,20 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     })
 }
 
+/// Whether these are the name and password of a user. Without a password set, any will do.
+pub fn may_log_in(ctx: pulse.ctx.Ctx, user: [u8], pass: [u8]) -> bool {
+    user.eq(b"default") && (!ctx.password_set || pulse.ctx.bytes_eq_str(pass, ctx.requirepass))
+}
+
 fn cmd_auth(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
-    if argc != 2u64 && argc != 3u64 {
-        return pulse.cmd.reply_arity(mut out, "auth")
-    }
+    if argc > 3u64 { return pulse.cmd.reply_syntax(mut out) }
     let user: [u8] = if argc == 3u64 { p.arg(buf, 1) } else { b"default" }
     let pass: [u8] = if argc == 3u64 { p.arg(buf, 2) } else { p.arg(buf, 1) }
-    if ctx.requirepass.len == 0u64 {
+    if argc == 2u64 && !ctx.password_set {
         return pulse.cmd.fail_with(mut out, "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
     }
-    if !pulse.ctx.eq_ci(user, "default") || !pulse.ctx.bytes_eq_str(pass, ctx.requirepass) {
+    if !may_log_in(ctx, user, pass) {
         return pulse.cmd.fail_with(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
     }
     ses.authenticated = true

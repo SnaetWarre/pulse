@@ -514,8 +514,6 @@ fn cmd_xadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     bulk_id(mut out, id)
     if ctx.db.streams.at[f.id].duplicates() != repeats {
         // A repeated idempotent message only changes a counter, which the log doesn't keep.
-        ctx.changed(k)
-        ctx.prop_default = false
         return .Continue
     }
     let len_after = ctx.db.streams.at[f.id].len()
@@ -539,8 +537,8 @@ priv fn check_add(mode: pulse.stream.IdMode, last: pulse.stream.Id, now: i64) ->
 priv fn emit_xadd_change(mut ctx: pulse.ctx.Ctx, k: [u8], id: pulse.stream.Id, len_before: u64, len_after: u64, has_trim: bool, opts: pulse.stream.AddOpts, mode: pulse.stream.IdMode, idmp: pulse.stream.IdmpArg, p: pulse.resp.Parser, buf: [u8], data_start: u64, nfields: u64) {
     let removed = if len_before + 1u64 > len_after { len_before + 1u64 - len_after } else { 0u64 }
     ctx.changed(k)
-    if has_trim && removed > 0u64 { ctx.event(pulse.ctx.EV_STREAM, "xtrim", k) }
     ctx.event(pulse.ctx.EV_STREAM, "xadd", k)
+    if has_trim && removed > 0u64 { ctx.event(pulse.ctx.EV_STREAM, "xtrim", k) }
     let do_log = ctx.db.journaling && !ctx.replay
     let need_override = !(mode is .Explicit) || has_trim || idmp.kind != .Off
     if do_log && need_override {
@@ -749,9 +747,11 @@ fn cmd_xdelex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     for j in 0..codes.len() {
         if codes[j] == pulse.stream.DELEX_DELETED { deleted = true; changed = true }
     }
-    if changed {
+    if deleted {
         ctx.changed(k)
-        if deleted { ctx.event(pulse.ctx.EV_STREAM, "xdel", k) }
+        ctx.event(pulse.ctx.EV_STREAM, "xdel", k)
+    } else if changed {
+        ctx.touched()
     }
     pulse.resp.array(mut out, codes.len())
     for j in 0..codes.len() { pulse.resp.integer(mut out, codes[j]) }
@@ -790,9 +790,11 @@ fn cmd_xackdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     for j in 0..codes.len() {
         if codes[j] == pulse.stream.DELEX_DELETED { deleted = true; changed = true }
     }
-    if changed {
+    if deleted {
         ctx.changed(k)
-        if deleted { ctx.event(pulse.ctx.EV_STREAM, "xdel", k) }
+        ctx.event(pulse.ctx.EV_STREAM, "xdel", k)
+    } else if changed {
+        ctx.touched()
     }
     pulse.resp.array(mut out, codes.len())
     for j in 0..codes.len() { pulse.resp.integer(mut out, codes[j]) }
@@ -883,7 +885,7 @@ fn cmd_xsetid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         pulse.stream.SetIdEntriesTooSmall { .. } => return pulse.cmd.fail_with(mut out, "ERR The entries_added specified in XSETID is smaller than the target stream length"),
         pulse.stream.SetIdMaxDeletedAboveLast { .. } => return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id"),
     }
-    ctx.changed(k)
+    ctx.touched()
     ctx.event(pulse.ctx.EV_STREAM, "xsetid", k)
     pulse.resp.simple(mut out, "OK")
     .Continue
@@ -936,7 +938,7 @@ fn cmd_xcfgset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         pulse.stream.InvalidMaxsize { .. } => return pulse.cmd.fail_with(mut out, "ERR IDMP-MAXSIZE must be between 1 and 10000 entries"),
         pulse.stream.AtLeastOneParam { .. } => return pulse.cmd.fail_with(mut out, "ERR At least one parameter must be specified"),
     }
-    ctx.changed(k)
+    ctx.touched()
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
@@ -959,10 +961,13 @@ fn cmd_xidmprecord(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
         pulse.stream.NoSuchEntry { .. } => return pulse.cmd.fail_with(mut out, "ERR No such message in stream"),
         pulse.stream.IidConflict { .. } => return pulse.cmd.fail_with(mut out, "ERR IID already exists for this producer with a different stream ID"),
     }
-    ctx.changed(k)
+    ctx.touched()
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
+
+/// The time at which a command happens for a consumer. Loading counts as a use.
+priv fn use_time(ctx: pulse.ctx.Ctx, now: i64) -> i64 { if ctx.replay { ctx.db.loaded_ms } else { now } }
 
 fn cmd_xack(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
@@ -981,7 +986,7 @@ fn cmd_xack(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         ids.push(idv)
     }
     let acked = ctx.db.streams.at[f.id].xack(g, ids.view_of())
-    if acked > 0u64 { ctx.changed(k) }
+    if acked > 0u64 { ctx.touched() }
     pulse.resp.integer(mut out, acked.to_i64())
     .Continue
 }
@@ -1039,7 +1044,10 @@ fn cmd_xnack(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         pulse.stream.NoSuchGroup { .. } => return reply_nogroup_key(mut out, k, g),
         pulse.stream.InvalidRetryCount { .. } => return pulse.cmd.fail_with(mut out, "ERR Invalid RETRYCOUNT value, must be >= 0"),
     }
-    if processed > 0u64 { ctx.changed(k) }
+    if processed > 0u64 {
+        ctx.touched()
+        ctx.wake_claimers(k)
+    }
     pulse.resp.integer(mut out, processed.to_i64())
     .Continue
 }
@@ -1213,12 +1221,7 @@ fn cmd_xclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
             if !ctx.db.streams.at[f.id].contains(ids[di]) { dangling.push(ids[di]) }
         }
     }
-    let eff_now = if ctx.replay {
-        if opts.delivery_time is .Some(_) {
-            let t = opts.delivery_time ?? now
-            if t > now { t } else { now }
-        } else { now }
-    } else { now }
+    let eff_now = use_time(ctx, now)
     let hdr = reserve_header(mut out)
     let count: u64 = 0
     let lines: Vec<LogClaim> = []
@@ -1239,7 +1242,10 @@ fn cmd_xclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let after_last = ctx.db.streams.at[f.id].group_last_id(g) ?? before_last
     let changed = count > 0u64 || after_pending != before_pending || after_last != before_last || new_consumer
     if new_consumer { ctx.event(pulse.ctx.EV_STREAM, "xgroup-createconsumer", k) }
-    if changed { ctx.changed(k) }
+    if changed {
+        ctx.touched()
+        ctx.wake_claimers(k)
+    }
     if do_log && changed {
         ctx.prop_start()
         if lines.len() > 0 {
@@ -1315,7 +1321,7 @@ fn cmd_xautoclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     finish_placeholder(mut out, cur_pos, 64u64, cur.view_of())
     let changed = scan.claimed > 0u64 || scan.deleted.len() > 0u64 || new_consumer
     if new_consumer { ctx.event(pulse.ctx.EV_STREAM, "xgroup-createconsumer", k) }
-    if changed { ctx.changed(k) }
+    if changed { ctx.touched() }
     if do_log && changed {
         ctx.prop_start()
         if lines.len() > 0 {
@@ -1671,7 +1677,10 @@ fn cmd_xreadgroup(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         let new_last = ctx.db.streams.at[f.id].group_last_id(group) ?? last
         let new_read = ctx.db.streams.at[f.id].group_entries_read(group)
         if new_consumer { ctx.event(pulse.ctx.EV_STREAM, "xgroup-createconsumer", k) }
-        if more && got > 0u64 || new_consumer { ctx.changed(k) }
+        if more && got > 0u64 || new_consumer {
+            ctx.touched()
+            ctx.wake_claimers(k)
+        }
         if !logging { continue }
         for l in lines { log_claim_line(mut ctx, k, group, consumer, l.id, l.dt, l.count, new_last) }
         if new_consumer && lines.len() == 0u64 { log_createconsumer(mut ctx, k, group, consumer) }
@@ -1687,7 +1696,7 @@ fn cmd_xreadgroup(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
                 if at.saturating_add(min_idle) < first { first = at.saturating_add(min_idle) }
             }
         }
-        if first != std.i64.MAX { ctx.retry_at(ses, if first < now + 100 { now + 100 } else { first }) }
+        ctx.wait_to_claim(ses, if first == std.i64.MAX { 0 } else if first < now + 100 { now + 100 } else { first })
     }
     act
 }
@@ -1729,7 +1738,7 @@ fn cmd_xgroup_create(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: puls
     try { ctx.db.streams.at[f.id].group_create(g, last, if has_er { .Some(er) } else { .None })? } catch {
         pulse.stream.GroupExists { .. } => return pulse.cmd.fail_with(mut out, "BUSYGROUP Consumer Group name already exists"),
     }
-    ctx.changed(k)
+    if found is .None { ctx.changed(k) } else { ctx.touched() }
     ctx.event(pulse.ctx.EV_STREAM, "xgroup-create", k)
     pulse.resp.simple(mut out, "OK")
     .Continue
@@ -1741,11 +1750,11 @@ fn cmd_xgroup_createconsumer(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session,
     let c = p.arg(buf, 4)
     let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_xgroup_missing(mut out) }
     if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_consumer(mut out, k, g) }
-    let created = try { ctx.db.streams.at[f.id].group_createconsumer(g, c, now)? } catch {
+    let created = try { ctx.db.streams.at[f.id].group_createconsumer(g, c, use_time(ctx, now))? } catch {
         pulse.stream.NoSuchGroup { .. } => return reply_nogroup_consumer(mut out, k, g),
     }
     if created {
-        ctx.changed(k)
+        ctx.touched()
         ctx.event(pulse.ctx.EV_STREAM, "xgroup-createconsumer", k)
     }
     pulse.resp.integer(mut out, if created { 1i64 } else { 0i64 })
@@ -1763,7 +1772,7 @@ fn cmd_xgroup_delconsumer(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p:
         pulse.stream.NoSuchGroup { .. } => return reply_nogroup_consumer(mut out, k, g),
     }
     if existed {
-        ctx.changed(k)
+        ctx.touched()
         ctx.event(pulse.ctx.EV_STREAM, "xgroup-delconsumer", k)
     }
     pulse.resp.integer(mut out, removed.to_i64())
@@ -1776,7 +1785,9 @@ fn cmd_xgroup_destroy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pul
     let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_xgroup_missing(mut out) }
     let destroyed = ctx.db.streams.at[f.id].group_destroy(g)
     if destroyed {
-        ctx.changed(k)
+        ctx.touched()
+        // Those who wait for the group get an error.
+        ctx.wake_blocked(ctx.db.active, k)
         ctx.event(pulse.ctx.EV_STREAM, "xgroup-destroy", k)
     }
     pulse.resp.integer(mut out, if destroyed { 1i64 } else { 0i64 })
@@ -1814,7 +1825,14 @@ fn cmd_xgroup_setid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
     try { ctx.db.streams.at[f.id].group_setid(g, last, read)? } catch {
         pulse.stream.NoSuchGroup { .. } => return reply_nogroup_consumer(mut out, k, g),
     }
-    ctx.changed(k)
+    if read is .Some(v) {
+        // The log has the number that the group ended up with.
+        if ctx.replay { ctx.db.streams.at[f.id].group_restore_read(g, v) } else if ctx.db.journaling {
+            ctx.prop_start()
+            log_setid(mut ctx, k, g, last, ctx.db.streams.at[f.id].group_entries_read(g))
+        }
+    }
+    ctx.touched()
     ctx.event(pulse.ctx.EV_STREAM, "xgroup-setid", k)
     pulse.resp.simple(mut out, "OK")
     .Continue

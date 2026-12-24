@@ -304,6 +304,33 @@ fn allowed_subscribed(id: u64) -> bool {
     }
 }
 
+/// Replies that a command can't run. An EXEC that can't run ends its transaction.
+fn refuse(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, mut out: std.bytes.Bytes, id: u64, why: [u8]) -> Option<u64> {
+    if id != pulse.table.C_EXEC {
+        pulse.resp.error(mut out, why)
+        return .None
+    }
+    if ses.multi { pulse.cmd_tx.abandon(mut ctx, mut ses) }
+    let b = std.bytes.Bytes.new()
+    b.push_str("EXECABORT Transaction discarded because of: ")
+    b.push_bytes(if why.starts_with(b"ERR ") { why[4..why.len()] } else { why })
+    pulse.resp.error(mut out, b.view_of())
+    .None
+}
+
+/// Commands whose confirmations are messages, not replies: CLIENT REPLY doesn't hold them back.
+/// RESET ends that mode before it replies.
+fn confirms(id: u64) -> bool {
+    match id {
+        pulse.table.C_SUBSCRIBE | pulse.table.C_UNSUBSCRIBE | pulse.table.C_PSUBSCRIBE
+            | pulse.table.C_PUNSUBSCRIBE | pulse.table.C_SSUBSCRIBE | pulse.table.C_SUNSUBSCRIBE | pulse.table.C_RESET => true,
+        _ => false,
+    }
+}
+
+/// Whether the reply of this queued command is sent whatever CLIENT REPLY says.
+pub fn is_confirmation(p: pulse.resp.Parser, buf: [u8]) -> bool { confirms(resolve(p, buf) ?? pulse.table.C_PING) }
+
 /// Checks everything that can refuse a command before it runs, or queues it in MULTI. Returns the id
 /// to run, which is that of the subcommand when there is one. Otherwise the reply is in `out`.
 fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes, top: u64) -> Option<u64> {
@@ -324,26 +351,20 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         id = found
     }
     if !arity_ok(id, argc) {
-        if id == pulse.table.C_EXEC && ses.multi {
-            pulse.cmd_tx.abandon(mut ctx, mut ses)
-            pulse.resp.error(mut out, "EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command")
-            return .None
-        }
+        if id == pulse.table.C_EXEC { return refuse(mut ctx, mut ses, mut out, id, "wrong number of arguments for 'exec' command") }
         let _ = reply_arity(mut out, pulse.table.COMMANDS[id].name)
         return .None
     }
     let flags = pulse.table.FLAGS[id]
     if ctx.password_set && !ses.authenticated && flags & pulse.table.FLAG_NO_AUTH == 0 {
-        pulse.resp.error(mut out, "NOAUTH Authentication required.")
-        return .None
+        return refuse(mut ctx, mut ses, mut out, id, "NOAUTH Authentication required.")
     }
     if ses.restricted_pubsub && !allowed_subscribed(id) {
         let b = std.bytes.Bytes.new()
         b.push_str("ERR Can't execute '")
         b.push_str(pulse.table.COMMANDS[id].name)
         b.push_str("': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
-        pulse.resp.error(mut out, b.view_of())
-        return .None
+        return refuse(mut ctx, mut ses, mut out, id, b.view_of())
     }
     if ctx.loading && flags & pulse.table.FLAG_LOADING == 0 {
         pulse.resp.error(mut out, "LOADING Redis is loading the dataset in memory")
@@ -365,13 +386,16 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
 /// The path for everything but a plain command from a client in no special state.
 fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, top: Option<u64>) -> Action {
     let before = out.len()
-    let silent = ses.reply_mode == 1 || ses.skip_replies > 0
+    let skipped = ses.skip_replies > 0
+    let silent = ses.reply_mode == 1 || skipped
     let act: Action = .Continue
+    let shown = false
     let queued = ses.multi_queue.len()
     if top is .Some(t) {
         if admit(mut ctx, mut ses, p, buf, mut out, t) is .Some(id) {
             if id == pulse.table.C_CLIENT_REPLY { return run_apart(mut ctx, mut ses, p, buf, now, mut out, id) }
             act = run_apart(mut ctx, mut ses, p, buf, now, mut out, id)
+            shown = confirms(id) && !(id == pulse.table.C_RESET && skipped)
         } else if ses.multi_queue.len() == queued {
             ctx.total_errors += 1
             if ses.multi { ses.multi_error = true }
@@ -385,8 +409,13 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         reply_unknown(mut out, p, buf)
     }
     if silent {
-        out.truncate(before)
-        if ses.skip_replies > 0 { ses.skip_replies -= 1 }
+        if !shown { out.truncate(before) }
+        if ses.loud.len() > 0 {
+            out.push_bytes(ses.loud.view_of())
+            ses.loud = std.bytes.Bytes.new()
+        }
+        ses.silent_wait = ses.blocked
+        if skipped { ses.skip_replies = 0 }
     }
     act
 }

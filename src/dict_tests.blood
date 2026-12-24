@@ -935,3 +935,36 @@ test "a dict that loses its entries gives the memory back" {
         assert d.expiry("key-$i-with-a-long-name") == .Some(if i % 2 == 0 { 5 } else { 0 })
     }
 }
+
+test "expiries follow fields that are removed, added again and moved" {
+    let d = fresh()
+    let want: Vec<i64> = []
+    for _ in 0..64u64 { want.push(-1) }
+    let x: u64 = 1
+    for step in 0..20000u64 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let k = (x >> 40) & 63
+        let at = ((x >> 20) & 1023).to_i64() + 1
+        match (x >> 50) & 7 {
+            0 | 1 => { let _ = d.remove(key8(k)); want[k] = -1 },
+            2 => if want[k] >= 0 { let _ = d.clear_expiry(key8(k)); want[k] = 0 },
+            3 | 4 => { let _ = d.set(key8(k), val8(k)); if want[k] < 0 { want[k] = 0 } },
+            _ => if want[k] >= 0 { let _ = d.set_expiry(key8(k), at); want[k] = at },
+        }
+        if step % 500 == 499 {
+            let gone: Vec<Vec<u8>> = []
+            d.expire_collect(at, 1000, mut gone)
+            let due: u64 = 0
+            for i in 0..64u64 { if want[i] > 0 && want[i] <= at { due += 1; want[i] = -1 } }
+            assert gone.len() == due
+        }
+        let first: i64 = 0
+        let n: u64 = 0
+        for i in 0..64u64 {
+            if want[i] >= 0 { n += 1 }
+            if want[i] > 0 && (first == 0 || want[i] < first) { first = want[i] }
+        }
+        assert d.len() == n
+        assert (d.next_expiry() ?? 0) == first
+    }
+}

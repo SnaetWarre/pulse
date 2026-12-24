@@ -1571,6 +1571,54 @@ def blocked_client_input(ctx):
     ctx.check("alive", ping_ok(srv.host, srv.port))
 
 
+@test("blocked_claim", checks=("claimed", "nacked"), pulse_only=True, timeout=60)
+def blocked_claim(ctx):
+    srv = ctx.start_pulse()
+    with ctx.conn(srv) as a, ctx.conn(srv) as b:
+        for key, idle in (("s", "300"), ("t", "60000")):
+            b.command("XADD", key, "1", "f", "v")
+            b.command("XGROUP", "CREATE", key, "g", "$")
+            a.send(resp("XREADGROUP", "GROUP", "g", "a", "BLOCK", "5000", "CLAIM", idle, "STREAMS", key, ">"))
+            time.sleep(0.1)
+            # The entry becomes pending while the reader waits, so there was no time to wake it at.
+            b.command("XCLAIM", key, "g", "b", "0", "1", "FORCE", "JUSTID")
+            if key == "t":
+                b.command("XNACK", key, "g", "FAIL", "IDS", "1", "1")
+            raw, _ = a.read_reply_raw()
+            ctx.check("claimed" if key == "s" else "nacked", b"$3\r\n1-0\r\n" in raw, repr(raw))
+
+
+@test("replies_off", checks=("done",), pulse_only=True, timeout=60)
+def replies_off(ctx):
+    srv = ctx.start_pulse()
+    n = 20
+    with ctx.conn(srv, timeout=20) as c:
+        # Far more than one turn of a client, without a reply to wait for.
+        c.send(resp("CLIENT", "REPLY", "OFF") + resp("RPUSH", "k", b"x" * 300_000) * n + resp("CLIENT", "REPLY", "ON") + resp("LLEN", "k"))
+        raw, _ = c.read_reply_raw()
+        assert raw == b"+OK\r\n", raw
+        raw, _ = c.read_reply_raw()
+        ctx.check("done", raw == b":%d\r\n" % n, repr(raw))
+
+
+@test("unread_replies_with_events", checks=("memory", "replies"), pulse_only=True, timeout=60)
+def unread_replies_with_events(ctx):
+    srv = ctx.start_pulse()
+    value = b"x" * 1_000_000
+    n = 500
+    with ctx.conn(srv) as sub, ctx.conn(srv, timeout=20) as c:
+        expect_raw(c, ("CONFIG", "SET", "notify-keyspace-events", "Eg"), b"+OK\r\n")
+        sub.command("SUBSCRIBE", "__keyevent@0__:expire")
+        expect_raw(c, ("SET", "k", value), b"+OK\r\n")
+        # Each one publishes an event. The replies nobody reads yet may not pile up.
+        c.send(resp("GETEX", "k", "EX", "100") * n)
+        time.sleep(1.0)
+        used = read_rss_bytes(srv.proc.pid)
+        ctx.check("memory", used < 150_000_000, f"{used} bytes in use")
+        want = reply_bulk(value)
+        ctx.check("replies", all(c.read_reply_raw()[0] == want for _ in range(n)))
+
+
 @test("aof_databases_and_fields", checks=("database", "fields"), pulse_only=True, timeout=60)
 def aof_databases_and_fields(ctx):
     path = os.path.join(ctx.tmpdir, "dbs.aof")

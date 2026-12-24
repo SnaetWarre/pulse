@@ -80,8 +80,13 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let queue = std.mem.take(mut ses.multi_queue)
     ses.multi = false
     ses.multi_error = false
+    ses.watched_keys.clear()
+    ctx.remove_watches(ses.id)
     let n = queue.len()
     pulse.resp.array(mut out, n)
+    // CLIENT REPLY can be one of the commands, so each reply is for the mode at that moment.
+    let skipped = ses.skip_replies > 0
+    let silent = skipped || ses.reply_mode == 1
     ses.in_exec = true
     let closed = false
     for i in 0..n {
@@ -97,13 +102,13 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             let part = std.bytes.Bytes.with_capacity(64u64)
             let act = pulse.cmd.dispatch_queued(mut ctx, mut ses, p2, req.view_of(), now, mut part)
             if act is .Close { closed = true }
-            out.push_bytes(part.view_of())
+            if !skipped && ses.reply_mode == 0 || pulse.cmd.is_confirmation(p2, req.view_of()) {
+                if silent { ses.loud.push_bytes(part.view_of()) } else { out.push_bytes(part.view_of()) }
+            }
             p2.finish()
         }
     }
     ses.in_exec = false
-    ses.watched_keys.clear()
-    ctx.remove_watches(ses.id)
     ctx.update_client(ses)
     if closed { return .Close }
     .Continue

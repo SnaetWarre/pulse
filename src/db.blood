@@ -136,6 +136,8 @@ pub struct Db {
     pub active: u64 = 0
     /// The time in units of 1024 ms, which `set_clock` keeps current.
     clock: u32 = 0
+    /// When the append-only file was loaded: `now` is 0 meanwhile.
+    pub loaded_ms: i64 = 0
     /// Whether anybody may watch keys, wait for them or subscribe to their events.
     pub hooked: bool = false
     /// Set when a command did something that concerns other clients, which the server must see to

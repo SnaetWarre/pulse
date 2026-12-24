@@ -143,10 +143,8 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         }
     }
     if have_auth {
-        if ctx.requirepass.len > 0u64 {
-            if !pulse.ctx.eq_ci(new_user.view_of(), "default") || !pulse.ctx.bytes_eq_str(new_pass.view_of(), ctx.requirepass) {
-                return pulse.cmd.fail_with(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
-            }
+        if !pulse.cmd_acl.may_log_in(ctx, new_user.view_of(), new_pass.view_of()) {
+            return pulse.cmd.fail_with(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
         }
         ses.authenticated = true
     }
@@ -329,12 +327,7 @@ fn cmd_client(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
             ses.reply_mode = 1
             ses.skip_replies = 0
         } else if pulse.cmd.name_is(v, "SKIP") {
-            if ses.reply_mode == 0u8 {
-                ses.skip_replies = 1
-            } else {
-                ses.reply_mode = 0
-                ses.skip_replies = 1
-            }
+            if ses.reply_mode == 0u8 { ses.skip_replies = 1 }
         } else {
             pulse.cmd.reply_syntax(mut out)
         }

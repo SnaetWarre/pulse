@@ -34,6 +34,8 @@ pub struct BlockedEntry {
     /// The type of value it waits for. None: any change to its keys may end the wait.
     pub kind: Option<pulse.db.Kind>
     pub ready: bool = false
+    /// It takes over entries that others leave pending (XREADGROUP with CLAIM).
+    pub claims: bool = false
     pub keys: Vec<Vec<u8>> = []
 }
 
@@ -57,23 +59,52 @@ pub struct ClientEntry {
     pub psub_count: u64 = 0
 }
 
-/// A pushed message queued by PUBLISH and the keyspace event hook.
-pub struct PendingPush {
-    pub sid: u64
-    pub fd: i32 = -1
-    pub pattern: bool
-    pub target: Vec<u8> = []
+/// A message queued by PUBLISH and the keyspace event hook, with everyone it goes to.
+pub struct Message {
     pub channel: Vec<u8> = []
     pub payload: Vec<u8> = []
+    /// Subscribers of the channel first, then those with a pattern.
+    pub to: Vec<Receiver> = []
+}
+
+pub struct Receiver {
+    pub sid: u64
+    pub fd: i32
+    /// The pattern that matched, for a pattern subscription.
+    pub pattern: Option<Vec<u8>>
 }
 
 /// One channel or pattern subscription.
 pub struct SubEntry {
     pub sid: u64
     pub fd: i32
-    pub pattern: bool
     pub name: Vec<u8> = []
 }
+
+/// Counts names by hash, so one lookup tells that nobody asked about a name.
+pub struct Names {
+    counts: Vec<u32> = []
+}
+
+priv const NAME_SLOTS: u64 = 16384
+
+/// Reads the end of a long name only: names that go together tend to start the same.
+priv fn name_slot(name: [u8]) -> u64 {
+    let h = name.len().wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    for i in name.len().saturating_sub(32)..name.len() { h = (h ^ name[i].to_u64()).wrapping_mul(0x100_0000_01b3) }
+    (h ^ (h >> 32)) & (NAME_SLOTS - 1)
+}
+
+fn Names.add(mut n: Names, name: [u8]) {
+    if n.counts.len() == 0 { for _ in 0..NAME_SLOTS { n.counts.push(0) } }
+    n.counts[name_slot(name)] += 1
+}
+
+/// Takes back one `add` of the same name.
+fn Names.drop(mut n: Names, name: [u8]) { n.counts[name_slot(name)] -= 1 }
+
+/// False when `name` was not added. True may be wrong.
+fn Names.may_have(n: Names, name: [u8]) -> bool { n.counts.len() > 0 && n.counts[name_slot(name)] > 0 }
 
 /// One connection's state. Owned by the connection, passed to command handlers.
 pub struct Session {
@@ -87,10 +118,14 @@ pub struct Session {
     /// CLIENT REPLY mode: 0 on, 1 off, 2 skip (with skip_left counting down).
     pub reply_mode: u8 = 0
     pub skip_replies: u64 = 0
+    /// What a command under CLIENT REPLY OFF or SKIP sends all the same.
+    pub loud: std.bytes.Bytes = std.bytes.Bytes.new()
     pub authenticated: bool = true
     pub restricted_pubsub: bool = false
     /// Blocking state.
     pub blocked: bool = false
+    /// The blocked command gets no reply, because of CLIENT REPLY.
+    pub silent_wait: bool = false
     /// The blocked command is running again, so it keeps its first deadline.
     pub retrying: bool = false
     pub block_deadline_ms: i64 = 0
@@ -159,8 +194,13 @@ pub struct Ctx {
     pub watches: Vec<WatchKey> = []
     pub blocked: Vec<BlockedEntry> = []
     pub clients: Vec<ClientEntry> = []
-    pub pushes: std.VecDeque<PendingPush> = std.VecDeque.new()
-    pub pubsub: Vec<SubEntry> = []
+    /// The keys in `watches` and `blocked`.
+    wanted: Names = Names {}
+    pub pushes: std.VecDeque<Message> = std.VecDeque.new()
+    channels: Vec<SubEntry> = []
+    patterns: Vec<SubEntry> = []
+    /// The names in `channels`.
+    channel_names: Names = Names {}
     pub next_client_id: u64 = 1
     pub connections_received: u64 = 0
     pub total_errors: u64 = 0
@@ -392,6 +432,7 @@ pub fn Ctx.remove_watches(mut ctx: Ctx, sid: u64) {
     let i: u64 = 0
     while i < ctx.watches.len() {
         if ctx.watches[i].sid == sid {
+            ctx.wanted.drop(ctx.watches[i].key.view_of())
             let _ = ctx.watches.try_remove(i)
         } else {
             i += 1
@@ -403,10 +444,15 @@ pub fn Ctx.remove_watches(mut ctx: Ctx, sid: u64) {
 pub fn Ctx.remove_blocked(mut ctx: Ctx, sid: u64) {
     for i in 0..ctx.blocked.len() {
         if ctx.blocked[i].sid == sid {
-            let _ = ctx.blocked.try_remove(i)
+            ctx.drop_blocked(i)
             return
         }
     }
+}
+
+priv fn Ctx.drop_blocked(mut ctx: Ctx, i: u64) {
+    for j in 0..ctx.blocked[i].keys.len() { ctx.wanted.drop(ctx.blocked[i].keys[j].view_of()) }
+    let _ = ctx.blocked.try_remove(i)
 }
 
 /// Records that a command changed `key`, for the log and for clients that watch or wait for it.
@@ -416,13 +462,21 @@ pub fn Ctx.changed(mut ctx: Ctx, key: [u8]) { ctx.changed_in(ctx.db.active, key)
 /// Like `changed`, for a key in database `db`.
 @inline(always)
 pub fn Ctx.changed_in(mut ctx: Ctx, db: u64, key: [u8]) {
+    ctx.touched()
+    if ctx.db.hooked { ctx.wake(db, key) }
+}
+
+/// Records a change that a client watching the key does not count as one, such as what a consumer
+/// group has read.
+@inline(always)
+pub fn Ctx.touched(mut ctx: Ctx) {
     ctx.prop_default = true
     ctx.dirty += 1
-    if ctx.db.hooked { ctx.wake(db, key) }
 }
 
 /// Tells the clients that watch or wait for `key` in database `dbi` that it changed.
 pub fn Ctx.wake(mut ctx: Ctx, dbi: u64, key: [u8]) {
+    if !ctx.wanted.may_have(key) { return }
     for i in 0..ctx.watches.len() {
         if ctx.watches[i].db == dbi && ctx.watches[i].key.view_of().eq(key) {
             ctx.watches[i].dirty = true
@@ -431,7 +485,9 @@ pub fn Ctx.wake(mut ctx: Ctx, dbi: u64, key: [u8]) {
     ctx.wake_blocked(dbi, key)
 }
 
-priv fn Ctx.wake_blocked(mut ctx: Ctx, dbi: u64, key: [u8]) {
+/// Lets the clients that wait for `key` in database `dbi` try again.
+pub fn Ctx.wake_blocked(mut ctx: Ctx, dbi: u64, key: [u8]) {
+    if !ctx.wanted.may_have(key) { return }
     for i in 0..ctx.blocked.len() {
         if ctx.blocked[i].db == dbi && !ctx.blocked[i].ready && BlockedEntry.has_key(ctx.blocked[i], key) {
             ctx.blocked[i].ready = true
@@ -497,6 +553,7 @@ priv fn Ctx.emit_event(mut ctx: Ctx, dbi: u64, ev: str, key: [u8]) {
     ctx.event_count += 1
     // Keys that expired while this command ran did so before what it changed.
     ctx.drain_expired()
+    if ctx.channels.len() + ctx.patterns.len() == 0 { return }
     if (f & 1u32) != 0u32 {
         // Keyspace: __keyspace@<db>__:<key> -> event
         let ch = std.bytes.Bytes.with_capacity(32u64 + key.len())
@@ -528,7 +585,11 @@ pub fn Ctx.subscribe(mut ctx: Ctx, mut ses: Session, name: [u8], pattern: bool) 
     }
     if !have {
         if pattern { ses.sub_patterns.push(name.to_vec()) } else { ses.sub_channels.push(name.to_vec()) }
-        ctx.pubsub.push(SubEntry { sid: ses.id, fd: ses.fd, pattern, name: name.to_vec() })
+        let entry = SubEntry { sid: ses.id, fd: ses.fd, name: name.to_vec() }
+        if pattern { ctx.patterns.push(move entry) } else {
+            ctx.channel_names.add(name)
+            ctx.channels.push(move entry)
+        }
     }
     ses.restricted_pubsub = ses.resp < 3u8 && (ses.sub_channels.len() + ses.sub_patterns.len()) > 0u64
     ses.sub_channels.len() + ses.sub_patterns.len()
@@ -554,9 +615,16 @@ priv fn drop_name(mut names: Vec<Vec<u8>>, name: [u8]) {
 }
 
 priv fn Ctx.remove_pubsub_entry(mut ctx: Ctx, sid: u64, name: [u8], pattern: bool) -> bool {
-    for i in 0..ctx.pubsub.len() {
-        if ctx.pubsub[i].sid == sid && ctx.pubsub[i].pattern == pattern && ctx.pubsub[i].name.view_of().eq(name) {
-            let _ = ctx.pubsub.try_remove(i)
+    if pattern { return remove_sub(mut ctx.patterns, sid, name) }
+    let gone = remove_sub(mut ctx.channels, sid, name)
+    if gone { ctx.channel_names.drop(name) }
+    gone
+}
+
+priv fn remove_sub(mut list: Vec<SubEntry>, sid: u64, name: [u8]) -> bool {
+    for i in 0..list.len() {
+        if list[i].sid == sid && list[i].name.view_of().eq(name) {
+            let _ = list.try_remove(i)
             return true
         }
     }
@@ -566,10 +634,15 @@ priv fn Ctx.remove_pubsub_entry(mut ctx: Ctx, sid: u64, name: [u8], pattern: boo
 /// Removes every subscription of a session.
 pub fn Ctx.remove_subscriptions(mut ctx: Ctx, sid: u64) {
     let i: u64 = 0
-    while i < ctx.pubsub.len() {
-        if ctx.pubsub[i].sid == sid {
-            let _ = ctx.pubsub.try_remove(i)
+    while i < ctx.channels.len() {
+        if ctx.channels[i].sid == sid {
+            ctx.channel_names.drop(ctx.channels[i].name.view_of())
+            let _ = ctx.channels.try_remove(i)
         } else { i += 1 }
+    }
+    i = 0
+    while i < ctx.patterns.len() {
+        if ctx.patterns[i].sid == sid { let _ = ctx.patterns.try_remove(i) } else { i += 1 }
     }
 }
 
@@ -586,32 +659,28 @@ pub fn Ctx.sub_names(ctx: Ctx, ses: Session, pattern: bool) -> Vec<Vec<u8>> {
     out
 }
 
-/// Publishes to channel subscribers and glob-matching pattern subscribers. Returns receiver count.
+/// Publishes to the subscribers of a channel, then to those whose pattern matches it. Returns how many.
 pub fn Ctx.publish(mut ctx: Ctx, channel: [u8], payload: [u8]) -> u64 {
-    let chan: Vec<u8> = channel.to_vec()
-    let count: u64 = 0
-    for i in 0..ctx.pubsub.len() {
-        let sid = ctx.pubsub[i].sid
-        let fd = ctx.pubsub[i].fd
-        let is_pat = ctx.pubsub[i].pattern
-        let name = ctx.pubsub[i].name.view_of()
-        if !is_pat {
-            if name.eq(chan.view_of()) {
-                let ch = chan.clone()
-                ctx.pushes.push_back(PendingPush { sid, fd, pattern: false, target: ch, channel: [], payload: payload.to_vec() })
-                count += 1
-            }
-        } else {
-            // Unlike KEYS, a `*` here does not match an empty name.
-            if if chan.len() == 0 { name.len() == 0 } else { pulse.glob.matches(name, chan.view_of(), false) } {
-                let pat = ctx.pubsub[i].name.clone()
-                let ch = chan.clone()
-                ctx.pushes.push_back(PendingPush { sid, fd, pattern: true, target: pat, channel: ch, payload: payload.to_vec() })
-                count += 1
+    let to: Vec<Receiver> = []
+    if ctx.channel_names.may_have(channel) {
+        for i in 0..ctx.channels.len() {
+            if ctx.channels[i].name.view_of().eq(channel) {
+                to.push(Receiver { sid: ctx.channels[i].sid, fd: ctx.channels[i].fd, pattern: .None })
             }
         }
     }
-    if count > 0 { ctx.db.news = true }
+    for i in 0..ctx.patterns.len() {
+        let name = ctx.patterns[i].name.view_of()
+        // Unlike KEYS, a `*` here does not match an empty name.
+        if if channel.len() == 0 { name.len() == 0 } else { pulse.glob.matches(name, channel, false) } {
+            to.push(Receiver { sid: ctx.patterns[i].sid, fd: ctx.patterns[i].fd, pattern: .Some(ctx.patterns[i].name.clone()) })
+        }
+    }
+    let count = to.len()
+    if count > 0 {
+        ctx.db.news = true
+        ctx.pushes.push_back(Message { channel: channel.to_vec(), payload: payload.to_vec(), to: move to })
+    }
     count
 }
 
@@ -667,6 +736,7 @@ pub fn Ctx.watch(mut ctx: Ctx, mut ses: Session, key: [u8]) {
         }
     }
     let exp = ctx.db.expiry(key, ctx.now_ms) ?? 0
+    ctx.wanted.add(key)
     ctx.watches.push(WatchKey {
         sid: ses.id, db: dbi, expire_ms: exp, dirty: false, key: key.to_vec(),
     })
@@ -700,19 +770,36 @@ pub fn Ctx.block(mut ctx: Ctx, mut ses: Session, move keys: Vec<Vec<u8>>, kind: 
     // Its entry is still there, with its place in the queue.
     if ses.retrying { return }
     ses.block_deadline_ms = deadline_ms
+    for i in 0..keys.len() { ctx.wanted.add(keys[i].view_of()) }
     ctx.blocked.push(BlockedEntry { sid: ses.id, fd: ses.fd, db: ctx.db.active, deadline_ms, kind, keys: move keys })
 }
 
-/// Makes a blocked session try again at `at_ms`, whether or not its keys change.
-pub fn Ctx.retry_at(mut ctx: Ctx, ses: Session, at_ms: i64) {
+/// Makes a blocked session try again at `at_ms` (0 for never) and after `wake_claimers`.
+pub fn Ctx.wait_to_claim(mut ctx: Ctx, ses: Session, at_ms: i64) {
     for i in 0..ctx.blocked.len() {
-        if ctx.blocked[i].sid == ses.id { ctx.blocked[i].retry_ms = at_ms }
+        if ctx.blocked[i].sid == ses.id {
+            ctx.blocked[i].claims = true
+            ctx.blocked[i].retry_ms = at_ms
+        }
+    }
+}
+
+/// Lets those who wait to claim entries of stream `key` look again at which are pending.
+pub fn Ctx.wake_claimers(mut ctx: Ctx, key: [u8]) {
+    if !ctx.wanted.may_have(key) { return }
+    let dbi = ctx.db.active
+    for i in 0..ctx.blocked.len() {
+        if ctx.blocked[i].claims && ctx.blocked[i].db == dbi && BlockedEntry.has_key(ctx.blocked[i], key) {
+            ctx.blocked[i].ready = true
+            ctx.db.news = true
+        }
     }
 }
 
 /// Unblocks a session locally and from the registry.
 pub fn Ctx.unblock(mut ctx: Ctx, mut ses: Session) {
     ses.blocked = false
+    ses.silent_wait = false
     ses.block_deadline_ms = 0
     ses.block_args.clear()
     ctx.remove_blocked(ses.id)
@@ -745,7 +832,7 @@ pub fn Ctx.pop_timeout(mut ctx: Ctx, now_ms: i64) -> Option<(i32, u64)> {
         let e = ctx.blocked[i]
         if e.deadline_ms != 0 && e.deadline_ms <= now_ms {
             let who = (e.fd, e.sid)
-            let _ = ctx.blocked.try_remove(i)
+            ctx.drop_blocked(i)
             return .Some(who)
         }
         if e.retry_ms != 0 && e.retry_ms <= now_ms {

@@ -195,7 +195,7 @@ fn cmd_zadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             if ctx.db.zsets.at[f_id].scores.value_mut(member) is .Some(v) {
                 exists = true
                 old = decode_score(v)
-                if incr {
+                if incr && !nx {
                     new_score = old + score0
                     if new_score != new_score {
                         return pulse.cmd.fail_with(mut out, "ERR resulting score is not a number (NaN)")
