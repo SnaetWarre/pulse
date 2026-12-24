@@ -70,9 +70,12 @@ priv fn serve_uring(
     while !stopped {
         let wait_for: u32 = if touched.len() > 0 { 0 } else { 1 }
         if !timer_set {
-            let wall_ms = std.sys.Clock.wall().ns / 1_000_000
             let base = next_timeout(aof.is_some(), ctx.db.volatile, accept_failed, next_sweep, next_sync, std.sys.Clock.now())
-            match cap_blocked_timeout(base, ctx, wall_ms) {
+            let capped = if ctx.blocked.len() > 0u64 {
+                let wall_ms = std.sys.Clock.wall().ns / 1_000_000
+                cap_blocked_timeout(base, ctx, wall_ms)
+            } else { base }
+            match capped {
                 .None => {},
                 .Some(0) => wait_for = 0,
                 // A completion can come before the timer starts and make something due earlier. The cap
@@ -336,6 +339,7 @@ priv fn conn_of_sid_ring(conns: Vec<RingConn>, sid: u64) -> Option<u64> {
 
 /// Handles expired blocking deadlines and ready blocked clients in the io_uring loop.
 priv fn service_blocked_uring(mut ctx: pulse.ctx.Ctx, mut conns: Vec<RingConn>, mut touched: Vec<i32>, now_ms: i64, lim: Limits) {
+    if ctx.blocked.len() == 0u64 && ctx.ready_blocked.len() == 0u64 { return }
     let expired = ctx.collect_timeouts(now_ms)
     for i in 0..expired.len() {
         let sid = expired[i]
@@ -380,6 +384,7 @@ priv fn service_blocked_uring(mut ctx: pulse.ctx.Ctx, mut conns: Vec<RingConn>, 
 
 
 priv fn deliver_pushes_uring(mut ctx: pulse.ctx.Ctx, mut conns: Vec<RingConn>, mut touched: Vec<i32>) {
+    if ctx.pushes.len() == 0u64 { return }
     while ctx.pushes.len() > 0u64 {
         let d = ctx.pushes.pop_front() ?? pulse.ctx.PendingPush { sid: 0, pattern: false }
         if conn_of_sid_ring(conns, d.sid) is .Some(ci) {

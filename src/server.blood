@@ -180,8 +180,10 @@ priv fn serve(cfg: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, s
 
     while true {
         let base_timeout = next_timeout(aof.is_some(), ctx.db.volatile, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
-        let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
-        let timeout = cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
+        let timeout = if ctx.blocked.len() > 0u64 {
+            let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
+            cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
+        } else { base_timeout }
         let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
         let now_ns = std.sys.Clock.now()
         let now_ms = std.sys.Clock.wall().ns / 1_000_000
@@ -795,6 +797,7 @@ priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, sid: u64, now_ms: i64
 
 /// Handles expired blocking deadlines and ready blocked clients between commands and AOF writes.
 priv fn service_blocked(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_list: Vec<i32>, now_ms: i64, lim: Limits) {
+    if ctx.blocked.len() == 0u64 && ctx.ready_blocked.len() == 0u64 { return }
     // Deadlines first.
     let expired = ctx.collect_timeouts(now_ms)
     for i in 0..expired.len() {
@@ -845,6 +848,7 @@ priv fn encode_push(mut c: Conn, d: pulse.ctx.PendingPush) {
 
 /// Drains queued pub/sub deliveries into the target connections' output buffers.
 priv fn deliver_pushes(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut send_list: Vec<i32>) {
+    if ctx.pushes.len() == 0u64 { return }
     while ctx.pushes.len() > 0u64 {
         let d = ctx.pushes.pop_front() ?? pulse.ctx.PendingPush { sid: 0, pattern: false }
         if conn_of_sid(conns, d.sid) is .Some(ci) {
