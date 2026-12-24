@@ -148,10 +148,9 @@ priv fn print_value(mut out: Vec<u8>, v: pulse.rdb.Value) {
                 i += 1u64
             }
         },
-        .Stream(sv) => {
+        .Stream(x) => {
             out.push_str("stream:")
-            out.push_u64(sv.entries.len())
-            out.push_byte(58u8); out.push_u64(sv.last_id.ms); out.push_byte(45u8); out.push_u64(sv.last_id.seq)
+            out.push_u64(x.len())
         },
     }
 }
@@ -233,7 +232,7 @@ priv fn run_line(line: [u8], mut out: Vec<u8>, mut hlls: Map<Vec<u8>, Vec<u8>>) 
     } else if eq(f0, "rdb") && eq(f1, "roundtrip_dump") {
         let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
         let v = try {
-            pulse.rdb.decode_dump(d)?
+            pulse.rdb.decode_dump(d, std.crypto.SipKey.from_bytes([0; 16]))?
         } catch { pulse.rdb.Bad { .. } => { out.push_str("bad\n"); return } }
         let enc = pulse.rdb.encode_dump(v)
         out.push_str("ok ")
@@ -242,7 +241,7 @@ priv fn run_line(line: [u8], mut out: Vec<u8>, mut hlls: Map<Vec<u8>, Vec<u8>>) 
     } else if eq(f0, "rdb") && eq(f1, "roundtrip_rdb") {
         let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
         let entries = try {
-            pulse.rdb.read_rdb(d)?
+            pulse.rdb.read_rdb(d, std.crypto.SipKey.from_bytes([0; 16]))?
         } catch { pulse.rdb.Bad { .. } => { out.push_str("bad\n"); return } }
         let enc = pulse.rdb.encode_rdb(entries)
         out.push_str("ok ")
@@ -251,7 +250,7 @@ priv fn run_line(line: [u8], mut out: Vec<u8>, mut hlls: Map<Vec<u8>, Vec<u8>>) 
     } else if eq(f0, "rdb") && eq(f1, "decode_dump_info") {
         let .Some(d) = unhex(f2) else { out.push_str("err\n"); return }
         let v = try {
-            pulse.rdb.decode_dump(d)?
+            pulse.rdb.decode_dump(d, std.crypto.SipKey.from_bytes([0; 16]))?
         } catch { pulse.rdb.Bad { .. } => { out.push_str("bad\n"); return } }
         out.push_str("ok ")
         print_value(mut out, v)

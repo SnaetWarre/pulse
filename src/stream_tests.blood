@@ -979,11 +979,13 @@ test "xcfgset and xidmprecord" {
     s.xcfgset(.Some(300), .Some(1000))?
     let st = s.idmp_stats(0)
     assert st.duration == 300 && st.maxsize == 1000
-    // XCFGSET clears the producer map even when the values are unchanged.
+    // XCFGSET clears the producer map, but only when a value changes, as Redis 8.12.2 does.
     let fv = one_field(b"v")
     let _ = s.add(.Auto, fv.view_of(), idmp_manual(b"p", b"i"), 10)?
     assert s.idmp_stats(10).iids == 1
     s.xcfgset(.Some(300), .Some(1000))?
+    assert s.idmp_stats(10).iids == 1
+    s.xcfgset(.Some(300), .Some(1001))?
     let st2 = s.idmp_stats(10)
     assert st2.iids == 0 && st2.pids == 0 && st2.added == 1
     // XIDMPRECORD is idempotent for the same pair/ID and rejects conflicts.

@@ -96,7 +96,10 @@ pub fn write_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64, mut out: Vec<u8>) ->
                 pulse.rdb.write_string(mut out, pulse.rdb.lp_finish(mut lp))
             }
         },
-        .Stream => pulse.rdb.write_value(mut out, .Stream(ctx.db.streams.at[id].export())),
+        .Stream => {
+            out.push_byte(pulse.stream.DUMP_TYPE)
+            ctx.db.streams.at[id].write(mut out)
+        },
         .Array | .Json => return false,
     }
     true
@@ -180,6 +183,8 @@ struct ReadyHash {
     set: bool
     timed: bool = false
     ints: bool = false
+    /// Whether it has the large form whatever its size.
+    big: bool = false
     /// The length of the longest field or value.
     longest: u64 = 0
 }
@@ -193,11 +198,13 @@ fn ReadyHash.add(mut h: ReadyHash, field: [u8], value: [u8], expire_ms: i64) fai
 }
 
 fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
+    // The type and at least one byte come before the version and the checksum.
+    if payload.len() < 12 { fail pulse.rdb.Bad {} }
     let kind = payload[0]
     let key = ctx.db.dict_key()
     let v = if kind == 16 || kind == 17 || kind == 18 || kind == 20 {
         read_packed(ctx, payload[0..payload.len() - 10])?
-    } else { match pulse.rdb.decode_sealed(payload)? {
+    } else { match pulse.rdb.decode_sealed(payload, key)? {
         .Str(s) => Ready.Str(s),
         .List(items) => {
             let l = pulse.db.List {}
@@ -210,7 +217,7 @@ fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
             Ready.Hash(move h)
         },
         .TimedSet(xs) => {
-            let h = ReadyHash { map: pulse.dict.Dict.new(key), set: true, timed: true }
+            let h = ReadyHash { map: pulse.dict.Dict.new(key), set: true, timed: true, big: kind == 35 }
             for x in xs { h.add(x.field, b"", x.expire_ms)? }
             Ready.Hash(move h)
         },
@@ -227,10 +234,7 @@ fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
             for x in xs { add_scored(mut z, x.member, x.score)? }
             Ready.ZSet(move z)
         },
-        .Stream(sv) => {
-            let s = try { pulse.stream.Stream.import(key, sv)? } catch { pulse.stream.Broken { .. } => fail pulse.rdb.Bad {} }
-            return Ready.Stream(move s)
-        },
+        .Stream(s) => Ready.Stream(move s),
     } }
     // Only a stream may be empty.
     let empty = match v {
@@ -252,18 +256,25 @@ fn add_scored(mut z: pulse.db.ZSet, member: [u8], score: f64) fails { pulse.rdb.
 fn read_packed(ctx: pulse.ctx.Ctx, body: [u8]) -> Ready fails { pulse.rdb.Bad } {
     let kind = body[0]
     let r = pulse.rdb.Rd { d: body, i: 1 }
+    r.start()
     let (one, two): (Vec<u8>, Vec<u8>) = ([], [])
     if kind == 18 {
         let l = pulse.db.List {}
-        for _ in 0..pulse.rdb.rd_len(mut r)? {
+        let nodes = pulse.rdb.rd_len(mut r)?
+        for _ in 0..nodes {
             let form = pulse.rdb.rd_len(mut r)?
             let raw = pulse.rdb.rd_string(mut r)?
             if form == 1 { pulse.cmd_list.push_item(mut l, move raw, false, ctx.list_lp_size); continue }
             if form != 2 { fail pulse.rdb.Bad {} }
             let w = pulse.rdb.Walk.open(raw)?
-            for _ in 0..w.n { pulse.cmd_list.push_item(mut l, w.next(mut one)?.bytes(raw, one).to_vec(), false, ctx.list_lp_size) }
+            for _ in 0..w.n {
+                r.item()?
+                pulse.cmd_list.push_item(mut l, w.next(mut one)?.bytes(raw, one).to_vec(), false, ctx.list_lp_size)
+            }
         }
         if r.i != body.len() { fail pulse.rdb.Bad {} }
+        // Redis turns only a single node into the compact form.
+        if nodes > 1 { l.big = true }
         return .List(move l)
     }
     let raw = pulse.rdb.rd_string(mut r)?
@@ -275,15 +286,12 @@ fn read_packed(ctx: pulse.ctx.Ctx, body: [u8]) -> Ready fails { pulse.rdb.Bad } 
         let n = w.n / 2
         let z = pulse.db.empty_zset(key)
         z.big = n > ctx.zset_max_entries
-        let long = false
         for _ in 0..n {
             let (m, sc) = (w.next(mut one)?, w.next(mut two)?)
             let member = m.bytes(raw, one)
             let score = pulse.num.parse_double(sc.bytes(raw, two)) ?? fail pulse.rdb.Bad {}
-            if member.len() > ctx.zset_max_value { long = true }
             add_scored(mut z, member, score)?
         }
-        if long { z.big = true }
         return .ZSet(move z)
     }
     let h = ReadyHash { map: pulse.dict.Dict.new(key), set: kind == 20 }
@@ -296,6 +304,8 @@ fn read_packed(ctx: pulse.ctx.Ctx, body: [u8]) -> Ready fails { pulse.rdb.Bad } 
             h.add(field.bytes(raw, one), value.bytes(raw, two), 0)?
         }
     }
+    // However long an item is, it came in the compact form and stays in it.
+    h.longest = 0
     .Hash(move h)
 }
 
@@ -313,7 +323,7 @@ fn put(mut ctx: pulse.ctx.Ctx, k: [u8], move v: Ready) {
             let id = ctx.db.replace(k, if h.set { .Set } else { .Hash }).id
             ctx.db.hashes.at[id].ints = h.ints
             ctx.db.hashes.at[id].timed = h.timed
-            ctx.db.hashes.at[id].big = !h.ints && (n > most || h.longest > longest)
+            ctx.db.hashes.at[id].big = !h.ints && (h.big || n > most || h.longest > longest)
             ctx.db.hash_fill(id, move h.map)
         },
         .ZSet(z) => {

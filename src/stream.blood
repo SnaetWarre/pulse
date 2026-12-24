@@ -30,6 +30,9 @@ pub const MAX_BLOCK_ENTRIES: u64 = 100
 /// A new block also starts when Redis's packing of this one, with the next entry's names and values,
 /// would reach this size. That way approximate trims remove the same entries.
 pub const MAX_BLOCK_BYTES: u64 = 4096
+/// How long IDMP can remember a message, in seconds, and how many per producer.
+const MAX_DURATION: u64 = 86400
+const MAX_IIDS: u64 = 10000
 /// Only the first names in a block are interned. A huge single entry with distinct names
 /// therefore stays linear instead of comparing every name against the whole name table.
 priv const MAX_BLOCK_NAMES: u64 = 32
@@ -256,7 +259,7 @@ pub struct EntryView {
     pub off: u64
 }
 
-priv fn name_slice(names: [u8], ends: [u32], idx: u64) -> [u8] from { names } {
+fn name_slice(names: [u8], ends: [u32], idx: u64) -> [u8] from { names } {
     if idx >= ends.len() { return names[0..0] }
     let end = ends[idx].to_u64()
     let start: u64 = if idx == 0 { 0 } else { ends[idx - 1].to_u64() }
@@ -275,7 +278,7 @@ priv fn put_varint(mut v: Vec<u8>, x: u64) {
 }
 
 /// Decodes an unsigned LEB128 varint at `at`, returning the value and the next offset.
-priv fn get_varint(data: [u8], at: u64) -> Option<(u64, u64)> {
+fn get_varint(data: [u8], at: u64) -> Option<(u64, u64)> {
     let n = data.len()
     let pos = at
     let shift: u64 = 0
@@ -347,15 +350,13 @@ priv fn packed_int(v: i64) -> u64 {
 
 /// Bytes the distance between two halves of an ID takes, which can be negative for the second half.
 priv fn packed_step(from: u64, to: u64) -> u64 {
-    let d = if to >= from { to - from } else { from - to }
-    if d >= 9223372036854775808 { return 10 }
-    packed_int(if to >= from { d.to_i64() } else { -d.to_i64() })
+    packed_int(to.wrapping_sub(from).to_i64())
 }
 
 /// Bytes a string takes in a listpack. One that reads as an integer is stored as such.
 priv fn packed_str(v: [u8]) -> u64 {
     let n = v.len()
-    if n > 0 && n <= 20 && v[0] <= '9' && pulse.cmd.parse_int(v) is .Some(i) { return packed_int(i) }
+    if n > 0 && n <= 20 && v[0] <= '9' && pulse.num.parse_i64(v) is .Some(i) { return packed_int(i) }
     let body = n + if n < 64 { 1u64 } else if n < 4096 { 2u64 } else { 5u64 }
     body + if body < 128 { 1u64 } else if body < 16384 { 2u64 } else if body < 2097152 { 3u64 } else if body < 268435456 { 4u64 } else { 5u64 }
 }
@@ -371,8 +372,8 @@ fn Block.same_names(b: Block, fields: [FieldArg]) -> bool {
     true
 }
 
-priv const DEAD: u32 = 0x8000_0000
-priv const OFFSET_MASK: u32 = 0x7fff_ffff
+const DEAD: u32 = 0x8000_0000
+const OFFSET_MASK: u32 = 0x7fff_ffff
 
 fn Block.is_alive(b: Block, slot: u64) -> bool {
     b.offsets[slot] & DEAD == 0
@@ -1070,7 +1071,7 @@ priv fn hole_after(s: Stream, id: Id) -> bool {
 }
 
 /// How many entries were ever added up to `id`, where that follows from the stream alone.
-priv fn position_of(s: Stream, id: Id) -> Option<u64> {
+fn position_of(s: Stream, id: Id) -> Option<u64> {
     if s.added == 0 { return .Some(0) }
     if id == s.last || s.count == 0 && id < s.last { return .Some(s.added) }
     if s.count == 0 || id > s.last { return .None }
@@ -1428,7 +1429,8 @@ fn idmp_put(mut s: Stream, pid: [u8], iid: Vec<u8>, id: Id, at_ms: i64) {
     vs[pi].index.insert(iid.clone(), id)
     if evicted > 0 { s.iids_tracked -= evicted }
     s.iids_tracked += 1
-    s.iids_added += 1
+    // It wraps, as in Redis. RESTORE can set it to anything.
+    s.iids_added = s.iids_added.wrapping_add(1)
 }
 
 @overflow(wrap)
@@ -1482,7 +1484,7 @@ priv fn auto_iid(fields: [FieldArg]) -> Vec<u8> {
     out
 }
 
-/// XCFGSET: changes IDMP duration/maxsize and clears all tracked producers. At least one option
+/// XCFGSET: changes IDMP duration/maxsize, and clears all tracked producers if either is new. At least one option
 /// must be passed; duration is 1..86400 seconds and maxsize 1..10000 per producer. Lifetime
 /// iids-added/iids-duplicates counters are preserved; the producer map and iids-tracked reset.
 @derive(Copy)
@@ -1496,14 +1498,16 @@ pub fn Stream.xcfgset(mut s: Stream, duration: Option<u64>, maxsize: Option<u64>
     if duration is .None && maxsize is .None { fail AtLeastOneParam {} }
     if duration is .Some(_) {
         let d = duration ?? 0
-        if d < 1 || d > 86400 { fail InvalidDuration {} }
+        if d < 1 || d > MAX_DURATION { fail InvalidDuration {} }
     }
     if maxsize is .Some(_) {
         let m = maxsize ?? 0
-        if m < 1 || m > 10000 { fail InvalidMaxsize {} }
+        if m < 1 || m > MAX_IIDS { fail InvalidMaxsize {} }
     }
-    if duration is .Some(_) { s.idmp_duration = duration ?? 100 }
-    if maxsize is .Some(_) { s.idmp_maxsize = maxsize ?? 100 }
+    let (d, m) = (duration ?? s.idmp_duration, maxsize ?? s.idmp_maxsize)
+    if d == s.idmp_duration && m == s.idmp_maxsize { return }
+    s.idmp_duration = d
+    s.idmp_maxsize = m
     s.producers = std.SecureMap.with_key<Vec<u8>, Producer>(s.key)
     s.prune_cursor = 0
     s.iids_tracked = 0
@@ -1585,7 +1589,7 @@ priv fn add_inner(mut s: Stream, mode: IdMode, fields: [FieldArg], opts: AddOpts
         if idmp_lookup(s, opts.idmp.pid, iid) is .Some(old) {
             // The log has only messages that were added, so there the old mapping had expired.
             if mode is .Auto {
-                s.iids_duplicates += 1
+                s.iids_duplicates = s.iids_duplicates.wrapping_add(1)
                 return old
             }
             idmp_forget(mut s, opts.idmp.pid, iid)
@@ -1839,7 +1843,8 @@ priv fn u64_to_i64_sat(v: u64) -> i64 {
 }
 
 @overflow(wrap)
-priv fn ms_between(now: i64, then: i64) -> i64 { now - then }
+/// Nothing is idle for less than no time, also when the clock went back.
+priv fn ms_between(now: i64, then: i64) -> i64 { if then > now { 0 } else { now - then } }
 
 /// XREADGROUP with `>`: visits new entries after the group's last delivered ID, advances the
 /// group, and (unless NOACK) adds each delivered entry to the consumer's PEL with delivery time

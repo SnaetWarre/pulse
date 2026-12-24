@@ -16,6 +16,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -3434,7 +3435,7 @@ def dump_restore_all_types(ctx):
         for k, (cmd, *rest) in look.items():
             v = c.command(cmd, prefix + k, *rest)[0]
             out[k] = (v, c.command("OBJECT", "ENCODING", prefix + k)[0])
-        out["groups"] = c.command("XPENDING", prefix + "x", "g", "-", "+", "10", "nobody")[0]
+        out["groups"] = c.command("XINFO", "GROUPS", prefix + "x")[0]
         out["pending"] = re.sub(rb":\d{2,}", b":n", c.command("XPENDING", prefix + "x", "g", "-", "+", "10")[0])
         return out
 
@@ -3482,6 +3483,87 @@ def dump_restore_all_types(ctx):
     with ctx.conn(srv) as c:
         after = state(c, "r:")
         ctx.check("restart", after == before and 90 <= _c_ttl(c, "r:str") <= 100, f"differ: {[k for k in after if after[k] != before[k]]}")
+
+
+@test(
+    "dump_restore_hostile",
+    checks=("nothing", "added", "length", "only_deleted", "read", "duration", "version_16_only", "version_17_only", "counters", "deleted", "huge_list", "still_there"),
+    pulse_only=True,
+    timeout=40,
+)
+def dump_restore_hostile(ctx):
+    top = 2**64 - 1
+
+    def size(v):
+        return bytes([v]) if v < 64 else b"\x81" + struct.pack(">Q", v)
+
+    def pack(items):
+        """A listpack of small numbers and short strings."""
+        out = []
+        for x in items:
+            if isinstance(x, bytes):
+                one = bytes([0x80 | len(x)]) + x
+            elif 0 <= x < 128:
+                one = bytes([x])
+            else:
+                one = b"\xf4" + struct.pack("<q", x)
+            out.append(one + bytes([len(one)]))
+        out = b"".join(out)
+        return struct.pack("<IH", len(out) + 7, min(len(items), 65535)) + out + b"\xff"
+
+    def stream(entries, length, last, added, groups=b"\x00", duration=100, counters=(0, 0)):
+        """Entries are (sequence, deleted) and all belong to millisecond 1."""
+        dead = sum(d for _, d in entries)
+        items = [len(entries) - dead, dead, 1, b"f", 0]
+        for seq, gone in entries:
+            items += [2 | gone, 0, seq - entries[0][0], b"v", 4]
+        node = pack(items)
+        body = b"\x1b\x01\x10" + struct.pack(">QQ", 1, entries[0][0]) + size(len(node)) + node
+        body += size(length) + size(1) + size(last) + size(1) + size(1) + b"\x00\x00" + size(added) + groups
+        return body + size(duration) + size(100) + b"\x00" + size(counters[0]) + size(counters[1])
+
+    def seal(body):
+        body += b"\x11\x00"
+        return body + crc64_jones(body).to_bytes(8, "little")
+
+    refused = {
+        "nothing": b"",
+        "added": stream([(1, 0), (2, 0)], 2, 2, 1),
+        "length": stream([(1, 0)], 2, 1, 5),
+        "only_deleted": stream([(1, 1)], 0, 1, 1),
+        "read": stream([(1, 0)], 1, 1, 1, groups=b"\x01\x01g\x01\x01\x02\x00\x00\x00"),
+        "duration": stream([(1, 0)], 1, 1, 1, duration=2**63 - 1),
+    }
+    srv = ctx.start_pulse()
+    with ctx.conn(srv) as c:
+        for name, body in refused.items():
+            raw = c.command("RESTORE", "k", "0", seal(body))[0]
+            ctx.check(name, raw == b"-ERR Bad data format\r\n", repr(raw))
+        # Versions 16 and 17 with nothing else, whose first byte reads as the type of a hash or sorted set.
+        for version in (16, 17):
+            raw = c.command("RESTORE", "k", "0", bytes([version]) + bytes(9))[0]
+            ctx.check(f"version_{version}_only", raw == b"-ERR Bad data format\r\n", repr(raw))
+        # Counters at their end go round.
+        expect_raw(c, ("RESTORE", "c", "0", seal(stream([(1, 0)], 1, 1, 1, counters=(top, top)))), b"+OK\r\n")
+        first = c.command("XADD", "c", "IDMP", "p", "i", "*", "f", "v")[0]
+        again = c.command("XADD", "c", "IDMP", "p", "i", "*", "f", "v")[0]
+        info = c.command("XINFO", "STREAM", "c")[0]
+        ok = first == again and b"$10\r\niids-added\r\n:0\r\n$15\r\niids-duplicates\r\n:0\r\n" in info
+        ctx.check("counters", ok, repr((first, again, info)))
+        # One live entry and many deleted ones took time that grew with the square of their number.
+        many = [(1, 0)] + [(i, 1) for i in range(2, 100_002)]
+        start = time.monotonic()
+        expect_raw(c, ("RESTORE", "d", "0", stream(many, 1, 100_001, 100_001) + b"\x11\x00" + bytes(8)), b"+OK\r\n")
+        took = time.monotonic() - start
+        ctx.check("deleted", took < 1.5, f"took {took:.2f} s")
+        # 450 kB that would become a list of 20 million items.
+        run = 150_000
+        total = 8 + 264 * run + 1
+        packed = b"\x07" + struct.pack("<IH", total, 65535) + b"\x00\x01" + b"\xe0\xff\x01" * run + b"\x00\xff"
+        body = b"\x12\x01\x02\xc3" + size(len(packed)) + size(total) + packed
+        raw = c.command("RESTORE", "l", "0", body + b"\x11\x00" + bytes(8))[0]
+        ctx.check("huge_list", raw == b"-ERR Bad data format\r\n", repr(raw))
+        ctx.check("still_there", c.command("PING")[0] == b"+PONG\r\n", "no reply")
 
 
 def crc64_jones(data):
