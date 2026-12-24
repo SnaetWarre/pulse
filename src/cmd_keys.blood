@@ -222,8 +222,8 @@ fn object_encoding(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
         ctx.config_u64(b"set-max-intset-entries"),
         ctx.config_u64(b"set-max-listpack-entries"),
         ctx.config_u64(b"set-max-listpack-value"),
-        ctx.config_u64(b"zset-max-listpack-entries"),
-        ctx.config_u64(b"zset-max-listpack-value"),
+        ctx.zset_max_entries,
+        ctx.zset_max_value,
     )
     if enc is .Some(e) {
         pulse.resp.bulk(mut out, e)

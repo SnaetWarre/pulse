@@ -448,69 +448,14 @@ fn cmd_hrandfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         pulse.resp.array(mut out, 0)
         return .Continue
     }
-    if count_i > 0i64 {
-        let want = count_i.to_u64()
-        let take = if want < n { want } else { n }
-        if withvalues && ses.resp < 3u8 { pulse.resp.array(mut out, take * 2u64) } else { pulse.resp.array(mut out, take) }
-        if take == n {
-            let i: u64 = 0
-            while i < n {
-                let (field, value) = ctx.db.hashes.at[f.id].map.at(i)
-                if withvalues && ses.resp >= 3u8 { pulse.resp.array(mut out, 2) }
-                pulse.resp.bulk(mut out, field)
-                if withvalues { pulse.resp.bulk(mut out, value) }
-                i += 1
-            }
-            return .Continue
-        }
-        if take <= n / 2u64 {
-            let picked: Vec<u64> = []
-            let seen: Vec<u8> = Vec.filled(n / 8u64 + 1u64, 0u8)
-            while picked.len() < take {
-                let idx = ctx.rand() % n
-                let bit = 1u8 << (idx % 8u64).to_u8()
-                if (seen[idx / 8u64] & bit) == 0u8 {
-                    seen[idx / 8u64] = seen[idx / 8u64] | bit
-                    picked.push(idx)
-                }
-            }
-            for j in 0..picked.len() {
-                let (field, value) = ctx.db.hashes.at[f.id].map.at(picked[j])
-                if withvalues && ses.resp >= 3u8 { pulse.resp.array(mut out, 2) }
-                pulse.resp.bulk(mut out, field)
-                if withvalues { pulse.resp.bulk(mut out, value) }
-            }
-        } else {
-            let order: Vec<u64> = Vec.with_capacity(n)
-            for i in 0..n { order.push(i) }
-            let i: u64 = 0
-            while i < take {
-                let j = i + ctx.rand() % (n - i)
-                let tmp = order[i]
-                order[i] = order[j]
-                order[j] = tmp
-                let (field, value) = ctx.db.hashes.at[f.id].map.at(order[i])
-                if withvalues && ses.resp >= 3u8 { pulse.resp.array(mut out, 2) }
-                pulse.resp.bulk(mut out, field)
-                if withvalues { pulse.resp.bulk(mut out, value) }
-                i += 1
-            }
-        }
-        return .Continue
-    }
-    let abs = count_i.unsigned_abs()
-    if abs > 10_000_000u64 {
-        return pulse.cmd.fail_with(mut out, "ERR value is out of range")
-    }
-    if withvalues && ses.resp < 3u8 { pulse.resp.array(mut out, abs * 2u64) } else { pulse.resp.array(mut out, abs) }
-    let i: u64 = 0
-    while i < abs {
-        let idx = ctx.rand() % n
-        let (field, value) = ctx.db.hashes.at[f.id].map.at(idx)
+    let picks = pulse.cmd.random_picks(mut ctx, n, count_i)
+    let .Some(idxs) = picks else { return pulse.cmd.fail_with(mut out, "ERR value is out of range") }
+    pulse.resp.array(mut out, if withvalues && ses.resp < 3u8 { idxs.len() * 2u64 } else { idxs.len() })
+    for i in idxs {
+        let (field, value) = ctx.db.hashes.at[f.id].map.at(i)
         if withvalues && ses.resp >= 3u8 { pulse.resp.array(mut out, 2) }
         pulse.resp.bulk(mut out, field)
         if withvalues { pulse.resp.bulk(mut out, value) }
-        i += 1
     }
     .Continue
 }
@@ -518,35 +463,13 @@ fn cmd_hrandfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
 // ---------------------------------------------------------------------------
 // HSCAN.
 
-fn parse_cursor(s: [u8]) -> Option<u64> {
-    if s.len() == 0u64 { return .None }
-    if pulse.cmd.parse_int(s) is .Some(v) {
-        if v < 0i64 { return .None }
-        return .Some(v.to_u64())
-    }
-    let neg = s[0] == '-'
-    let start: u64 = if neg || s[0] == '+' { 1u64 } else { 0u64 }
-    if start >= s.len() { return .None }
-    let acc: u64 = 0
-    for i in start..s.len() {
-        let c = s[i]
-        if c < 48u8 || c > 57u8 { return .None }
-        let d = (c - 48u8).to_u64()
-        let next: u64 = try { acc.checked_mul(10u64)? } catch { std.Overflow { .. } => return .None }
-        let sum: u64 = try { next.checked_add(d)? } catch { std.Overflow { .. } => return .None }
-        acc = sum
-    }
-    if neg { return .Some((std.u64.MAX - acc) + 1u64) }
-    .Some(acc)
-}
-
 fn scan_match(p: pulse.resp.Parser, buf: [u8], opts: ScanOpts, field: [u8]) -> bool {
     if !opts.has_match { return true }
     pulse.glob.matches(p.arg(buf, opts.match_idx), field, false)
 }
 
 fn cmd_hscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let .Some(cursor) = parse_cursor(p.arg(buf, 2)) else {
+    let .Some(cursor) = pulse.cmd.parse_cursor(p.arg(buf, 2)) else {
         return pulse.cmd.fail_with(mut out, "ERR invalid cursor")
     }
     let k = p.arg(buf, 1)

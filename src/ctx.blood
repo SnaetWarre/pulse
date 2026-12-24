@@ -144,6 +144,8 @@ pub struct Ctx {
     pub hash_lp_entries: u64 = 512
     pub hash_lp_value: u64 = 64
     pub list_lp_size: i64 = -2
+    pub zset_max_entries: u64 = 128
+    pub zset_max_value: u64 = 64
     /// State of `rand`.
     rng: u64 = 0
     pub db: pulse.db.Db
@@ -274,6 +276,8 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "proto-max-bulk-len") { ctx.max_bulk_len = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-entries") { ctx.hash_lp_entries = ctx.config_u64(name) }
     if eq_ci(name, "hash-max-listpack-value") { ctx.hash_lp_value = ctx.config_u64(name) }
+    if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
+    if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
     if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
     if ctx.notify_flags != 0u32 { ctx.has_hooks = true }

@@ -42,7 +42,7 @@ test "parse double reference rules" {
 
 test "format double reference" {
     eqf(format_double(0.1), "0.1")
-    eqf(format_double(-0.0), "0")
+    eqf(format_double(-0.0), "-0")
     eqf(format_double(1e23), "99999999999999990000000")
     eqf(format_double(1e18), "1000000000000000000")
     eqf(format_double(1e19), "1e+19")

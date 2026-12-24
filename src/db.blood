@@ -982,7 +982,7 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64, hash_entries: u64, hash_value:
     }
     if kind == .ZSet {
         let _ = (zset_lp_entries, zset_lp_value)
-        return .Some("btree")
+        return .Some(if db.zsets.at[db.entries[i].id].big { "btree" } else { "listpack" })
     }
     if kind == .Stream { return .Some("stream") }
     if kind == .Array { return .Some("array") }

@@ -454,3 +454,111 @@ pub fn exec(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8], now: i64, mut 
     give_back(mut ctx, mut db)
     act
 }
+
+// ---------------------------------------------------------------------------
+// Arguments that several families share.
+
+@derive(Copy, Eq)
+pub enum TimeoutParse { Bad, Negative, OutOfRange, Infinite, Ms(i64) }
+
+/// The timeout of a blocking command, in seconds with a fraction.
+pub fn parse_timeout(s: [u8]) -> TimeoutParse {
+    let text: str = try {
+        std.text.from_utf8_slice(s)?
+    } catch {
+        std.Malformed { .. } => return .Bad
+    }
+    let v: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => return .Bad,
+    }
+    if v != v { return .Bad }
+    if v < 0.0 { return .Negative }
+    if v == 0.0 { return .Infinite }
+    if v > 9_000_000_000.0 { return .OutOfRange }
+    let ms_f = v * 1000.0
+    if ms_f > 9_223_372_036_854_775_807.0 { return .OutOfRange }
+    let ms: i64 = if ms_f < 1.0 { 1i64 } else { ms_f.to_i64() }
+    .Ms(ms)
+}
+
+pub fn timeout_error(mut out: std.bytes.Bytes, t: TimeoutParse) {
+    if t == .Negative {
+        pulse.resp.error(mut out, "ERR timeout is negative")
+    } else if t == .OutOfRange {
+        pulse.resp.error(mut out, "ERR timeout is out of range")
+    } else {
+        pulse.resp.error(mut out, "ERR timeout is not a float or out of range")
+    }
+}
+
+/// When a wait with timeout `t` ends, 0 for never.
+pub fn deadline_of(t: TimeoutParse, now: i64) -> Option<i64> {
+    if t == .Infinite { return .Some(0i64) }
+    if t is .Ms(ms) {
+        let at = try { ms.checked_add(now)? } catch { std.Overflow { .. } => return .None }
+        return .Some(at)
+    }
+    .None
+}
+
+/// A SCAN cursor: an unsigned 64-bit number, read as strtoull does.
+pub fn parse_cursor(s: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || s[i] >= 9u8 && s[i] <= 13u8) { i += 1 }
+    let neg = i < s.len() && s[i] == '-'
+    if neg || i < s.len() && s[i] == '+' { i += 1 }
+    if i >= s.len() { return .None }
+    let v: u64 = 0
+    for c in s[i..s.len()] {
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+    }
+    // A plain negative number is refused; one that doesn't fit an i64 wraps around like strtoul.
+    if neg && parse_int(s) is .Some(_) { return .None }
+    .Some(if neg { 0u64.wrapping_sub(v) } else { v })
+}
+
+/// Positions of random elements of a collection of `n`: up to `count` different ones, or exactly
+/// `-count` when it is negative, repeats allowed. None when the reply would be absurdly long.
+pub fn random_picks(mut ctx: pulse.ctx.Ctx, n: u64, count: i64) -> Option<Vec<u64>> {
+    let want = count.unsigned_abs()
+    let picks: Vec<u64> = []
+    if count < 0i64 {
+        if want > 10_000_000u64 { return .None }
+        for _ in 0..want { picks.push(ctx.rand() % n) }
+        return .Some(picks)
+    }
+    if want >= n {
+        for i in 0..n { picks.push(i) }
+        return .Some(picks)
+    }
+    if want <= 32u64 {
+        while picks.len() < want {
+            let i = ctx.rand() % n
+            if !picks.contains(i) { picks.push(i) }
+        }
+        return .Some(picks)
+    }
+    // Mark the picks, or what is left out when that is less.
+    let marks = if want > n / 2u64 { n - want } else { want }
+    let seen: Vec<u8> = Vec.filled(n / 8u64 + 1u64, 0u8)
+    let marked: u64 = 0
+    while marked < marks {
+        let i = ctx.rand() % n
+        let bit = 1u8 << (i % 8u64).to_u8()
+        if seen[i / 8u64] & bit != 0u8 { continue }
+        seen[i / 8u64] = seen[i / 8u64] | bit
+        marked += 1u64
+        if marks == want { picks.push(i) }
+    }
+    if marks != want {
+        for i in 0..n {
+            if seen[i / 8u64] & (1u8 << (i % 8u64).to_u8()) == 0u8 { picks.push(i) }
+        }
+    }
+    .Some(picks)
+}

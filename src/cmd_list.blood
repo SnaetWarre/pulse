@@ -5,49 +5,6 @@ namespace pulse.cmd_list
 
 const MSG_LONG_RANGE: str = "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807"
 
-@derive(Copy, Eq)
-enum TimeoutParse { Bad, Negative, OutOfRange, Infinite, Ms(i64) }
-
-fn parse_timeout(s: [u8]) -> TimeoutParse {
-    let text: str = try {
-        std.text.from_utf8_slice(s)?
-    } catch {
-        std.Malformed { .. } => return .Bad
-    }
-    let v: f64 = try {
-        std.num.parse_f64(text)?
-    } catch {
-        std.Malformed { .. } => return .Bad,
-    }
-    if v != v { return .Bad }
-    if v < 0.0 { return .Negative }
-    if v == 0.0 { return .Infinite }
-    if v > 9_000_000_000.0 { return .OutOfRange }
-    let ms_f = v * 1000.0
-    if ms_f > 9_223_372_036_854_775_807.0 { return .OutOfRange }
-    let ms: i64 = if ms_f < 1.0 { 1i64 } else { ms_f.to_i64() }
-    .Ms(ms)
-}
-
-fn timeout_error(mut out: std.bytes.Bytes, t: TimeoutParse) {
-    if t == .Negative {
-        pulse.resp.error(mut out, "ERR timeout is negative")
-    } else if t == .OutOfRange {
-        pulse.resp.error(mut out, "ERR timeout is out of range")
-    } else {
-        pulse.resp.error(mut out, "ERR timeout is not a float or out of range")
-    }
-}
-
-fn deadline_of(t: TimeoutParse, now: i64) -> Option<i64> {
-    if t == .Infinite { return .Some(0i64) }
-    if t is .Ms(ms) {
-        let at = try { ms.checked_add(now)? } catch { std.Overflow { .. } => return .None }
-        return .Some(at)
-    }
-    .None
-}
-
 @inline(always)
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
     .Some(match id {
@@ -864,9 +821,9 @@ fn cmd_lmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 
 fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
-    let t = parse_timeout(p.arg(buf, argc - 1u64))
+    let t = pulse.cmd.parse_timeout(p.arg(buf, argc - 1u64))
     if t == .Bad || t == .Negative || t == .OutOfRange {
-        timeout_error(mut out, t)
+        pulse.cmd.timeout_error(mut out, t)
         return .Continue
     }
     let last_key = argc - 1u64
@@ -903,12 +860,12 @@ fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         keys.push(p.arg(buf, j).to_vec())
         j += 1
     }
-    let dl = deadline_of(t, now)
+    let dl = pulse.cmd.deadline_of(t, now)
     if dl is .Some(d) {
         ses.block_timeout_kind = 0
         ctx.block(mut ses, move keys, d)
     } else {
-        timeout_error(mut out, .OutOfRange)
+        pulse.cmd.timeout_error(mut out, .OutOfRange)
     }
     .Continue
 }
@@ -917,9 +874,9 @@ fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let from = parse_dir(p.arg(buf, 3))
     let to = parse_dir(p.arg(buf, 4))
     if from == 0u8 || to == 0u8 { return pulse.cmd.reply_syntax(mut out) }
-    let t = parse_timeout(p.arg(buf, 5))
+    let t = pulse.cmd.parse_timeout(p.arg(buf, 5))
     if t == .Bad || t == .Negative || t == .OutOfRange {
-        timeout_error(mut out, t)
+        pulse.cmd.timeout_error(mut out, t)
         return .Continue
     }
     let moved = do_lmove(mut ctx, p.arg(buf, 1), p.arg(buf, 2), from == 1u8, to == 1u8, now, mut out)?
@@ -930,20 +887,20 @@ fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     let keys: Vec<Vec<u8>> = []
     keys.push(p.arg(buf, 1).to_vec())
-    let dl = deadline_of(t, now)
+    let dl = pulse.cmd.deadline_of(t, now)
     if dl is .Some(d) {
         ses.block_timeout_kind = 0
         ctx.block(mut ses, move keys, d)
     } else {
-        timeout_error(mut out, .OutOfRange)
+        pulse.cmd.timeout_error(mut out, .OutOfRange)
     }
     .Continue
 }
 
 fn cmd_brpoplpush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let t = parse_timeout(p.arg(buf, 3))
+    let t = pulse.cmd.parse_timeout(p.arg(buf, 3))
     if t == .Bad || t == .Negative || t == .OutOfRange {
-        timeout_error(mut out, t)
+        pulse.cmd.timeout_error(mut out, t)
         return .Continue
     }
     let moved = do_lmove(mut ctx, p.arg(buf, 1), p.arg(buf, 2), false, true, now, mut out)?
@@ -954,12 +911,12 @@ fn cmd_brpoplpush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     }
     let keys: Vec<Vec<u8>> = []
     keys.push(p.arg(buf, 1).to_vec())
-    let dl = deadline_of(t, now)
+    let dl = pulse.cmd.deadline_of(t, now)
     if dl is .Some(d) {
         ses.block_timeout_kind = 0
         ctx.block(mut ses, move keys, d)
     } else {
-        timeout_error(mut out, .OutOfRange)
+        pulse.cmd.timeout_error(mut out, .OutOfRange)
     }
     .Continue
 }
@@ -987,9 +944,9 @@ fn cmd_blmovem(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let from = parse_dir(p.arg(buf, 3))
     let to = parse_dir(p.arg(buf, 4))
     if from == 0u8 || to == 0u8 { return pulse.cmd.reply_syntax(mut out) }
-    let t = parse_timeout(p.arg(buf, 5))
+    let t = pulse.cmd.parse_timeout(p.arg(buf, 5))
     if t == .Bad || t == .Negative || t == .OutOfRange {
-        timeout_error(mut out, t)
+        pulse.cmd.timeout_error(mut out, t)
         return .Continue
     }
     let pair = parse_movem_opts(p, buf, 6u64, p.argc())
@@ -1007,12 +964,12 @@ fn cmd_blmovem(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     }
     let keys: Vec<Vec<u8>> = []
     keys.push(p.arg(buf, 1).to_vec())
-    let dl = deadline_of(t, now)
+    let dl = pulse.cmd.deadline_of(t, now)
     if dl is .Some(d) {
         ses.block_timeout_kind = 0
         ctx.block(mut ses, move keys, d)
     } else {
-        timeout_error(mut out, .OutOfRange)
+        pulse.cmd.timeout_error(mut out, .OutOfRange)
     }
     .Continue
 }
@@ -1041,9 +998,9 @@ fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         count = c.to_u64()
         if argc > after_keys + 3u64 { return pulse.cmd.reply_syntax(mut out) }
     }
-    let t = parse_timeout(p.arg(buf, 1))
+    let t = pulse.cmd.parse_timeout(p.arg(buf, 1))
     if t == .Bad || t == .Negative || t == .OutOfRange {
-        timeout_error(mut out, t)
+        pulse.cmd.timeout_error(mut out, t)
         return .Continue
     }
     let tried = lmpop_try(mut ctx, p, buf, 3u64, numkeys, left == 1u8, count, now, mut out)?
@@ -1059,12 +1016,12 @@ fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         keys.push(p.arg(buf, 3u64 + j).to_vec())
         j += 1
     }
-    let dl = deadline_of(t, now)
+    let dl = pulse.cmd.deadline_of(t, now)
     if dl is .Some(d) {
         ses.block_timeout_kind = 0
         ctx.block(mut ses, move keys, d)
     } else {
-        timeout_error(mut out, .OutOfRange)
+        pulse.cmd.timeout_error(mut out, .OutOfRange)
     }
     .Continue
 }

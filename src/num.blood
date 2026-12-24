@@ -158,6 +158,21 @@ pub fn parse_double(d: [u8]) -> Option<f64> {
     .Some(v)
 }
 
+/// A score range bound, which Redis reads more loosely than a score: leading white space is
+/// skipped, nothing at all is 0, and a number too large or too small for a double is let through.
+pub fn parse_bound(s: [u8]) -> Option<f64> {
+    if s.len() == 0u64 { return .Some(0.0) }
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || s[i] >= 9u8 && s[i] <= 13u8) { i += 1 }
+    let d = s[i..s.len()]
+    if parse_double(d) is .Some(v) { return .Some(v) }
+    if d.len() == 0u64 { return .None }
+    for c in d {
+        if !is_digit(c) && c != '.' && c != '+' && c != '-' && c != 'e' && c != 'E' { return .None }
+    }
+    try { .Some(std.num.parse_f64_bytes(d)?) } catch { std.Malformed { .. } => .None }
+}
+
 priv fn is_alpha(c: u8) -> bool {
     (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
 }
@@ -385,7 +400,7 @@ priv fn push_double_int(mut out: str, x: f64) {
 }
 
 /// Appends the reference's `d2string` spelling of `x`: a `long long` in [-2^62, 2^62],
-/// otherwise fpconv-style Grisu2 digits with its fixed/scientific cutoffs. `-0.0` prints `0`.
+/// otherwise fpconv-style Grisu2 digits with its fixed/scientific cutoffs. `-0.0` prints `-0`.
 pub fn push_double(mut out: str, x: f64) {
     let bits = x.to_bits()
     let neg = (bits >> 63u64) != 0u64
@@ -402,7 +417,7 @@ pub fn push_double(mut out: str, x: f64) {
         return
     }
     if be == 0u32 && frac == 0u64 {
-        out.push("0")
+        out.push(if neg { "-0" } else { "0" })
         return
     }
     // Integer fast path: d2string prints exact integers in [-2^62, 2^62].
