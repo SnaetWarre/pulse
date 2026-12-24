@@ -127,6 +127,9 @@ pub fn start(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move wish: Trac
 pub fn stop(mut ctx: pulse.ctx.Ctx, slot: u64) {
     if !ctx.clients[slot].tracking.on { return }
     let old = std.mem.replace(mut ctx.clients[slot].tracking, Tracking {})
+    // Messages that `tell_own` still has to queue go where they would have.
+    ctx.clients[slot].tracking.to = old.to
+    ctx.clients[slot].tracking.to_slot = old.to_slot
     let sid = ctx.clients[slot].id
     ctx.track.clients -= 1
     for p in old.prefixes {
