@@ -141,7 +141,12 @@ priv fn signed(v: u64) -> i64 fails { pulse.rdb.Bad } {
 
 priv fn read_time(mut r: pulse.rdb.Rd) -> u64 fails { pulse.rdb.Bad } { std.bytes.load_u64_le(r.take(8)?, 0) }
 
-/// Adds one node of entries to the end.
+/// What a field and an entry take besides their bytes.
+priv const FIELD_COST: u64 = 16
+priv const ENTRY_COST: u64 = 24
+
+/// Adds one node of entries to the end, as one block. Names of the node are kept once, and fields go
+/// straight into the block, so it takes about as much memory as the node itself.
 @overflow(wrap)
 priv fn read_block(mut s: Stream, mut r: pulse.rdb.Rd) fails { pulse.rdb.Bad } {
     let bad = pulse.rdb.Bad {}
@@ -157,58 +162,83 @@ priv fn read_block(mut s: Stream, mut r: pulse.rdb.Rd) fails { pulse.rdb.Bad } {
     let dead = w.int(raw)?
     let count = w.int(raw)?
     if count < 0 || count.to_u64() > w.n { fail bad }
-    let names: Vec<Vec<u8>> = Vec.with_capacity(count.to_u64())
-    for _ in 0..count.to_u64() { names.push(w.next(mut text)?.bytes(raw, text).to_vec()) }
+    let b = Block { base, packed: 13 + packed_int(count) }
+    for _ in 0..count.to_u64() {
+        r.spend(FIELD_COST)?
+        let name = w.next(mut text)?.bytes(raw, text)
+        b.packed += packed_str(name)
+        let idx = b.find_or_add_name(name)
+        b.lead.push(idx.to_u32())
+    }
     if w.int(raw)? != 0 { fail bad }
     // The live entries before this node all have lower IDs.
     let newest: Option<Id> = if s.blocks.len() > 0 { .Some(s.blocks[s.blocks.len() - 1].last) } else { .None }
-    let b = Block {}
     let seen: (i64, i64) = (0, 0)
-    let led = false
-    let items: Vec<pulse.rdb.Item> = []
     while w.n > 0 {
+        r.spend(ENTRY_COST)?
         let flags = w.int(raw)?
         let id = Id { ms: base.ms + w.int(raw)?.to_u64(), seq: base.seq + w.int(raw)?.to_u64() }
         let (gone, same) = (flags & 1 != 0, flags & 2 != 0)
-        let n = if same { count } else { w.int(raw)? }
-        if n < 0 || n.to_u64() > w.n { fail bad }
-        text.clear()
-        items.clear()
-        for _ in 0..if same { n } else { 2 * n } { items.push(w.add(mut text)?) }
-        let _ = w.int(raw)?
-        let fields: Vec<FieldArg> = Vec.with_capacity(n.to_u64())
-        for i in 0..n.to_u64() {
-            fields.push(if same {
-                FieldArg { name: names[i], value: items[i].bytes(raw, text) }
-            } else {
-                FieldArg { name: items[2 * i].bytes(raw, text), value: items[2 * i + 1].bytes(raw, text) }
-            })
-        }
-        if gone { seen.1 += 1 } else { seen.0 += 1 }
-        if !gone {
+        let n = (if same { count } else { w.int(raw)? }).to_u64()
+        // A negative count is a huge one here.
+        if n > w.n { fail bad }
+        if gone { seen.1 += 1 } else {
+            seen.0 += 1
             if newest is .Some(last) && id <= last { fail bad }
             newest = .Some(id)
         }
         // XSETID can lower the last ID below that of a deleted entry, and then lower IDs follow it.
-        // IDs within a block have to rise.
-        if b.taken > 0 && id <= b.newest {
-            if gone { continue }
-            if b.alive > 0 { s.count += b.alive; s.blocks.push(std.mem.replace(mut b, Block {})) } else { b = Block {} }
-            led = false
+        // IDs within a block have to rise, so the deleted entry goes.
+        let held = b.ids.len()
+        if held > 0 && id <= b.ids[held - 1] {
+            if gone {
+                for _ in 0..if same { n } else { 2 * n } { let _ = w.next(mut text)? }
+                let _ = w.int(raw)?
+                continue
+            }
+            while held > 0 && b.ids[held - 1] >= id {
+                held -= 1
+                b.data.truncate((b.offsets[held] & OFFSET_MASK).to_u64())
+            }
+            b.ids.truncate(held)
+            b.offsets.truncate(held)
         }
-        let known = b.taken > 0 && if same && led { true } else { b.same_names(fields) }
-        if b.taken == 0 { led = same }
-        let (alive, last) = (b.alive, b.last)
-        b.append(id, fields, known)
-        if gone {
-            let slot = b.offsets.len() - 1
-            b.offsets[slot] = b.offsets[slot] | DEAD
-            b.alive = alive
-            b.last = last
+        let at = b.data.len()
+        if at > OFFSET_MASK.to_u64() { fail bad }
+        put_varint(mut b.data, n)
+        // Whether it has the names of the node, spelled out or not, and what spelling them out takes.
+        let repeats = same || n == b.lead.len()
+        let (names, values): (u64, u64) = (0, 0)
+        for i in 0..n {
+            r.spend(FIELD_COST)?
+            let idx = if same { b.lead[i].to_u64() } else {
+                let name = w.next(mut text)?.bytes(raw, text)
+                names += packed_str(name)
+                if i < b.lead.len() && name_slice(b.names, b.name_ends, b.lead[i].to_u64()).eq(name) { b.lead[i].to_u64() }
+                else { repeats = false; b.find_or_add_name(name) }
+            }
+            let value = w.next(mut text)?.bytes(raw, text)
+            values += packed_str(value)
+            put_varint(mut b.data, idx)
+            put_varint(mut b.data, value.len())
+            b.data.push_bytes(value)
+        }
+        let _ = w.int(raw)?
+        b.ids.push(id)
+        b.offsets.push(at.to_u32() | if gone { DEAD } else { 0 })
+        b.packed += 2 + packed_step(base.ms, id.ms) + packed_step(base.seq, id.seq) + values
+        b.packed += if repeats { packed_int(n.to_i64() + 3) } else { packed_int(n.to_i64()) + names + packed_int(2 * n.to_i64() + 4) }
+        b.taken += 1
+        b.newest = id
+        if !gone {
+            if b.alive == 0 { b.first = id }
+            b.last = id
+            b.alive += 1
         }
     }
     if seen.0 == 0 || seen.0 != alive || seen.1 != dead { fail bad }
-    if b.alive > 0 { s.count += b.alive; s.blocks.push(move b) }
+    s.count += b.alive
+    s.blocks.push(move b)
 }
 
 /// An owner that has not been read yet.

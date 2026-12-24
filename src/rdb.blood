@@ -57,8 +57,8 @@ pub struct Rd {
 /// one that owes its size to compression is refused.
 const ROOM: u64 = 1_073_741_824u64
 const ROOM_PER_BYTE: u64 = 64u64
-/// What an item takes besides its bytes.
-const ITEM_COST: u64 = 64u64
+/// What an item takes besides its bytes, with the copy that is made on the way.
+const ITEM_COST: u64 = 128u64
 
 /// Starts on a value.
 pub fn Rd.start(mut r: Rd) { r.room = ROOM + rd_remaining(r).saturating_mul(ROOM_PER_BYTE) }
@@ -684,21 +684,22 @@ priv fn ziplist_items(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
     let out: Vec<Vec<u8>> = Vec.with_capacity(16u64)
     let limit = raw.len() - 1u64
     let p: u64 = 10u64
+    let last: u64 = 10u64
     while p < limit {
-        if raw[p] == 0xffu8 {
-            if p != limit { fail Bad {} }
-            return out
-        }
-        // prevlen
-        let prev = raw[p]
-        if prev < 254u8 {
+        // Each item starts with the size of the one before it.
+        let before = p - last
+        last = p
+        let prev = raw[p].to_u64()
+        if prev < 254u64 {
             p += 1u64
-        } else if prev == 254u8 {
+        } else if prev == 254u64 {
             if p + 5u64 > limit { fail Bad {} }
+            prev = load_u32_le(raw, p + 1u64).to_u64()
             p += 5u64
         } else {
             fail Bad {}
         }
+        if prev != before { fail Bad {} }
         if p >= limit { fail Bad {} }
         r.item()?
         let enc = raw[p]
@@ -754,6 +755,10 @@ priv fn ziplist_items(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
             out.push(int_bytes(v))
         }
     }
+    // The header has the place of the last item, and their number if that fits.
+    if load_u32_le(raw, 4u64).to_u64() != last { fail Bad {} }
+    let count = load_u16_le(raw, 8u64).to_u64()
+    if count != 65535u64 && count != out.len() { fail Bad {} }
     out
 }
 

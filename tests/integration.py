@@ -3488,7 +3488,7 @@ def dump_restore_all_types(ctx):
 
 @test(
     "dump_restore_hostile",
-    checks=("nothing", "added", "length", "only_deleted", "read", "duration", "version_16_only", "version_17_only", "counters", "deleted", "huge_list", "still_there"),
+    checks=("nothing", "added", "length", "only_deleted", "read", "duration", "version_16_only", "version_17_only", "counters", "deleted", "huge_list", "name_kept_once", "name_compared_once", "one_block", "memory", "ziplist", "idle", "still_there"),
     pulse_only=True,
     timeout=40,
 )
@@ -3564,6 +3564,71 @@ def dump_restore_hostile(ctx):
         body = b"\x12\x01\x02\xc3" + size(len(packed)) + size(total) + packed
         raw = c.command("RESTORE", "l", "0", body + b"\x11\x00" + bytes(8))[0]
         ctx.check("huge_list", raw == b"-ERR Bad data format\r\n", repr(raw))
+        # 1,000 entries with one name of 1 MB, which compresses to 4 kB. The name was copied for each
+        # entry when the first entry has names of its own, and for each block when deleted entries
+        # with higher IDs start new ones. When the first entry spells the name out, each one compared it.
+        long = 1_000_000
+
+        def named(first, rest, count, dead):
+            name_head, name_tail = b"\xf0" + struct.pack("<I", long), bytes([0x3D, 0x84, 0xC5])
+            start = pack([count, dead, 1])[6:-1] + name_head
+            parts = [start, None, name_tail + pack([0])[6:-1]]
+            if first == "same":
+                parts += [pack([0, 0, 0, 1])[6:-1] + name_head, None, name_tail + pack([5, 6])[6:-1]]
+            else:
+                parts[-1] += pack(first)[6:-1]
+            parts[-1] += pack(rest)[6:-1] + b"\xff"
+            total = 6 + sum(long if x is None else len(x) for x in parts)
+            parts[0] = struct.pack("<IH", total, 65535) + parts[0]
+            lzf = b""
+            for x in parts:
+                if x is None:
+                    left = long - 1
+                    lzf += b"\x00n" + b"\xe0\xff\x00" * (left // 264)
+                    left %= 264
+                    while left:
+                        lzf += bytes([min(left, 32) - 1]) + b"n" * min(left, 32)
+                        left -= min(left, 32)
+                else:
+                    lzf += b"".join(bytes([len(x[i : i + 32]) - 1]) + x[i : i + 32] for i in range(0, len(x), 32))
+            body = b"\x1b\x01\x10" + struct.pack(">QQ", 1, 0) + b"\xc3" + size(len(lzf)) + size(total) + lzf
+            return body + size(count) + size(1) + size(99_999) + bytes(4) + size(count + dead) + b"\x00" + size(100) + size(100) + bytes(3) + b"\x11\x00" + bytes(8)
+
+        same = [x for i in range(1, 1001) for x in (2, 0, i, 5, 4)]
+        apart = [x for i in range(1, 1001) for x in (2, 0, i, 5, 4, 3, 0, i + 5000, 5, 4)]
+        own = [0, 0, 0, 33] + [x for i in range(33) for x in (b"k%d" % i, 5)] + [70]
+        # Forget the peak that the list above left.
+        with open(f"/proc/{srv.proc.pid}/clear_refs", "w") as f:
+            f.write("5")
+        for check, payload in (
+            ("name_kept_once", named(own, same, 1001, 0)),
+            ("name_compared_once", named("same", same, 1001, 0)),
+            ("one_block", named([], apart, 1000, 1000)),
+        ):
+            start = time.monotonic()
+            raw = c.command("RESTORE", check, "0", payload)[0]
+            took = time.monotonic() - start
+            last = c.command("XREVRANGE", check, "+", "-", "COUNT", "1")[0]
+            ok = raw == b"+OK\r\n" and b"$6\r\n1-1000\r\n" in last and b"n" * long in last and took < 0.5
+            ctx.check(check, ok, f"{raw!r} {len(last)} took {took:.2f} s")
+        with open(f"/proc/{srv.proc.pid}/status") as f:
+            peak = next(int(x.split()[1]) for x in f if x.startswith("VmHWM"))
+        ctx.check("memory", peak < 200_000, f"peak {peak} kB")
+        # The header of a ziplist says where the last item is and how many there are, and each item
+        # how long the one before it was.
+        good = struct.pack("<IIH", 17, 13, 2) + b"\x00\x01a\x03\x01b\xff"
+        good = struct.pack("<I", len(good)) + good[4:]
+        replies = []
+        for at, value in ((None, 0), (4, 10), (8, 3), (13, 2)):
+            z = bytearray(good)
+            if at is not None:
+                z[at] = value
+            replies.append(c.command("RESTORE", "zl", "0", seal(b"\x0a" + size(len(z)) + bytes(z)), "REPLACE")[0])
+        ctx.check("ziplist", replies == [b"+OK\r\n"] + [b"-ERR Bad data format\r\n"] * 3, repr(replies))
+        # The clock for idle times has 24 bits.
+        expect_raw(c, ("RESTORE", "zl", "0", seal(b"\x00\x01a"), "REPLACE", "IDLETIME", "20000000"), b"+OK\r\n")
+        idle = c.command("OBJECT", "IDLETIME", "zl")[0]
+        ctx.check("idle", idle in (b":3222784\r\n", b":3222785\r\n"), repr(idle))
         ctx.check("still_there", c.command("PING")[0] == b"+PONG\r\n", "no reply")
 
 

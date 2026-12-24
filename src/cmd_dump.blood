@@ -209,6 +209,8 @@ fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
         .List(items) => {
             let l = pulse.db.List {}
             for x in items { pulse.cmd_list.push_item(mut l, x.clone(), false, ctx.list_lp_size) }
+            // Redis turns only a single node into the compact form, and not the oldest form of all.
+            if kind == 10 || kind == 14 && nodes(payload)? > 1 { l.big = true }
             Ready.List(move l)
         },
         .Set(items) => {
@@ -219,18 +221,21 @@ fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
         .TimedSet(xs) => {
             let h = ReadyHash { map: pulse.dict.Dict.new(key), set: true, timed: true, big: kind == 35 }
             for x in xs { h.add(x.field, b"", x.expire_ms)? }
+            if kind == 34 { h.longest = 0 }
             Ready.Hash(move h)
         },
         .Hash(xs) => {
             let h = ReadyHash { map: pulse.dict.Dict.new(key), set: false, timed: kind == 24 || kind == 25 }
             for x in xs { h.add(x.field, x.value, x.expire_ms)? }
+            // However long an item is, it came in the compact form and stays in it.
+            if kind == 25 || kind == 13 { h.longest = 0 }
             Ready.Hash(move h)
         },
         .ZSet(xs) => {
             let z = pulse.db.empty_zset(key)
             // Only the compact form drops the sign of a zero, so decide on the form first.
             z.big = xs.len() > ctx.zset_max_entries
-            for x in xs { if x.member.len() > ctx.zset_max_value { z.big = true } }
+            if kind != 12 { for x in xs { if x.member.len() > ctx.zset_max_value { z.big = true } } }
             for x in xs { add_scored(mut z, x.member, x.score)? }
             Ready.ZSet(move z)
         },
@@ -245,6 +250,12 @@ fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
     }
     if empty { fail pulse.rdb.Bad {} }
     v
+}
+
+/// How many nodes a list has.
+fn nodes(payload: [u8]) -> u64 fails { pulse.rdb.Bad } {
+    let r = pulse.rdb.Rd { d: payload, i: 1 }
+    pulse.rdb.rd_len(mut r)?
 }
 
 fn add_scored(mut z: pulse.db.ZSet, member: [u8], score: f64) fails { pulse.rdb.Bad } {

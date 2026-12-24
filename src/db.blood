@@ -852,7 +852,9 @@ pub fn Db.set_access(mut db: Db, k: [u8], idle: Option<i64>, freq: Option<i64>, 
     let .Some(i) = Db.find(mut db, k, now) else { return }
     if db.lfu {
         db.entries[i].access = lfu_minutes(db) << 8 | (freq ?? LFU_NEW.to_i64()).to_u32()
-    } else if idle is .Some(secs) {
+    } else if idle is .Some(given) {
+        // Redis counts seconds in 24 bits.
+        let secs = given % 16_777_216
         let ticks = (secs.to_u64().saturating_mul(1000) / 1024).saturating_add(if secs % 128 == 0 { 0 } else { 1 })
         db.entries[i].access = if ticks >= db.clock.to_u64() { 0 } else { db.clock - ticks.to_u32() }
     }
