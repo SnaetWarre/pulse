@@ -1686,7 +1686,7 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                     continue
                 }
                 let idle: i64 = if p.dt == 0 { 9223372036854775807 } else { now - p.dt }
-                if p.dt != 0 && idle <= min_idle { continue }
+                if p.dt != 0 && idle < min_idle { continue }
                 let nc: i64 = if justid { p.count } else if p.count >= 9223372036854775807 { p.count } else { p.count + 1 }
                 if p.owner == 255 { queue_delete(mut nacked, p.id) }
                 mp_upsert(mut pend, MPend { id: p.id, owner: who, dt: now, count: nc })
