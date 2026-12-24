@@ -552,3 +552,31 @@ test "free nodes are reused across churn" {
     assert z.check_invariants()
     assert z.nodes.len() <= base_nodes + 24
 }
+
+test "a set that loses its members gives the memory back" {
+    let z = ZSet.new()
+    for i in 0..50000u64 { z.insert(i.to_f64(), "member-$i") }
+    let full = z.bytes_used()
+    // From both ends and the middle, one at a time and as ranges.
+    for i in 0..5000u64 {
+        assert z.pop_min() is .Some(_)
+        assert z.pop_max() is .Some(_)
+    }
+    let out = z.remove_range(100, 39900)
+    assert out.len() == 39800
+    assert z.check_invariants()
+    assert z.len() == 200
+    assert z.bytes_used() < full / 50
+    for i in 0..200u64 {
+        let n = if i < 100 { 5000 + i } else { 44800 + i }
+        assert z.rank(n.to_f64(), "member-$n") == .Some(i)
+    }
+    for i in 0..3000u64 { z.insert(0.5, "new-$i") }
+    assert z.check_invariants() && z.len() == 3200
+    // One at a time, down past the point where the arena moves.
+    for i in 0..3000u64 {
+        assert z.remove(0.5, "new-$i")
+        if i % 50 == 0 { assert z.check_invariants() }
+    }
+    assert z.check_invariants() && z.len() == 200
+}
