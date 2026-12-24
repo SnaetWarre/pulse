@@ -3436,7 +3436,8 @@ def dump_restore_all_types(ctx):
             v = c.command(cmd, prefix + k, *rest)[0]
             out[k] = (v, c.command("OBJECT", "ENCODING", prefix + k)[0])
         out["groups"] = c.command("XINFO", "GROUPS", prefix + "x")[0]
-        out["pending"] = re.sub(rb":\d{2,}", b":n", c.command("XPENDING", prefix + "x", "g", "-", "+", "10")[0])
+        # How long the consumer had the entry changes between two calls.
+        out["pending"] = re.sub(rb"(\r\nc\r\n):\d+", rb"\1:n", c.command("XPENDING", prefix + "x", "g", "-", "+", "10")[0])
         return out
 
     with ctx.conn(srv) as c:
