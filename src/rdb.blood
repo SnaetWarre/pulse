@@ -185,11 +185,11 @@ pub fn rd_len(mut r: Rd) -> u64 fails { Bad } {
     }
     if b == 0x80u8 {
         let s = r.take(4u64)?
-        return std.bytes.load_u32_be(s, 0u64).to_u64()
+        return load_u32_be(s, 0u64).to_u64()
     }
     if b == 0x81u8 {
         let s = r.take(8u64)?
-        return std.bytes.load_u64_be(s, 0u64)
+        return load_u64_be(s, 0u64)
     }
     fail Bad {}
 }
@@ -203,10 +203,10 @@ pub fn push_len(mut out: Vec<u8>, v: u64) {
         out.push_byte((v & 255u64).to_u8())
     } else if v <= 0xffff_ffffu64 {
         out.push_byte(0x80u8)
-        out.push_u32_be(v.to_u32())
+        push_u32_be(mut out, v.to_u32())
     } else {
         out.push_byte(0x81u8)
-        out.push_u64_be(v)
+        push_u64_be(mut out, v)
     }
 }
 
@@ -227,17 +227,18 @@ pub fn rd_string(mut r: Rd) -> Vec<u8> fails { Bad } {
         }
         if code == 1u8 {
             let v = r.take(2u64)?
-            let x = std.bytes.load_u16_le(v, 0u64).to_i16().to_i64()
+            let x = load_u16_le(v, 0u64).to_i16().to_i64()
             return int_bytes(x)
         }
         if code == 2u8 {
             let v = r.take(4u64)?
-            let x = std.bytes.load_u32_le(v, 0u64).to_i32().to_i64()
+            let x = load_u32_le(v, 0u64).to_i32().to_i64()
             return int_bytes(x)
         }
         if code == 3u8 {
             let clen = rd_len(mut r)?
             let ulen = rd_len(mut r)?
+            if clen > rd_remaining(r) { fail Bad {} }
             if ulen == 0u64 {
                 // The reference RDB loader treats a zero-length LZF string as
                 // empty without decoding the payload bytes.
@@ -383,8 +384,8 @@ pub struct Walk {
 /// Checks the frame of a listpack. `Walk.next` checks each item, and that `n` is right.
 pub fn Walk.open(d: [u8]) -> Walk fails { Bad } {
     let len = d.len()
-    if len < 7u64 || std.bytes.load_u32_le(d, 0u64).to_u64() != len || d[len - 1u64] != 0xffu8 { fail Bad {} }
-    let n = std.bytes.load_u16_le(d, 4u64).to_u64()
+    if len < 7u64 || load_u32_le(d, 0u64).to_u64() != len || d[len - 1u64] != 0xffu8 { fail Bad {} }
+    let n = load_u16_le(d, 4u64).to_u64()
     // The count is left out when it doesn't fit.
     if n == 65535u64 {
         n = 0u64
@@ -458,7 +459,7 @@ priv fn Walk.step(mut w: Walk) -> Item fails { Bad } {
     } else if b == 0xf0u8 {
         head = 5u64
         if i + 5u64 > limit { fail Bad {} }
-        body = std.bytes.load_u32_le(w.d, i + 1u64).to_u64()
+        body = load_u32_le(w.d, i + 1u64).to_u64()
     } else if b <= 0xf4u8 {
         let size: u64 = if b == 0xf4u8 { 8u64 } else { (b - 0xefu8).to_u64() }
         head = 1u64 + size
@@ -587,7 +588,7 @@ pub fn lp_push_bytes(mut lb: LpBuilder, s: [u8]) {
         lb.b.push_bytes(s)
     } else {
         lb.b.push_byte(0xf0u8)
-        lb.b.push_u32_le(n.to_u32())
+        push_u32_le(mut lb.b, n.to_u32().to_u64())
         lb.b.push_bytes(s)
     }
     lp_append_backlen(mut lb, lb.b.len() - start)
@@ -612,8 +613,8 @@ pub fn lp_finish(mut lb: LpBuilder) -> Vec<u8> {
 
 priv fn read_intset(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
     if raw.len() < 8u64 { fail Bad {} }
-    let enc = std.bytes.load_u32_le(raw, 0u64).to_u64()
-    let len = std.bytes.load_u32_le(raw, 4u64).to_u64()
+    let enc = load_u32_le(raw, 0u64).to_u64()
+    let len = load_u32_le(raw, 4u64).to_u64()
     if enc != 2u64 && enc != 4u64 && enc != 8u64 { fail Bad {} }
     if len == 0u64 || (raw.len() - 8u64) % enc != 0u64 || len != (raw.len() - 8u64) / enc { fail Bad {} }
     r.spend(len * ITEM_COST)?
@@ -623,11 +624,11 @@ priv fn read_intset(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
     while i < len {
         let v: i64 = 0i64
         if enc == 2u64 {
-            v = std.bytes.load_u16_le(raw, p).to_i16().to_i64()
+            v = load_u16_le(raw, p).to_i16().to_i64()
         } else if enc == 4u64 {
-            v = std.bytes.load_u32_le(raw, p).to_i32().to_i64()
+            v = load_u32_le(raw, p).to_i32().to_i64()
         } else {
-            v = std.bytes.load_u64_le(raw, p).to_i64()
+            v = load_u64_le(raw, p).to_i64()
         }
         out.push(int_bytes(v))
         p += enc
@@ -642,7 +643,7 @@ priv fn zipmap_len(raw: [u8], p: u64) -> (u64, u64) fails { Bad } {
     if b < 254u8 { return (b.to_u64(), p + 1u64) }
     if b == 254u8 {
         if p + 5u64 > raw.len() { fail Bad {} }
-        return (std.bytes.load_u32_le(raw, p + 1u64).to_u64(), p + 5u64)
+        return (load_u32_le(raw, p + 1u64).to_u64(), p + 5u64)
     }
     fail Bad {}
 }
@@ -677,7 +678,7 @@ priv fn read_zipmap(raw: [u8], mut r: Rd) -> Vec<HashField> fails { Bad } {
 
 priv fn ziplist_items(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
     if raw.len() < 11u64 { fail Bad {} }
-    let total = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    let total = load_u32_le(raw, 0u64).to_u64()
     if total != raw.len() { fail Bad {} }
     if raw[raw.len() - 1u64] != 0xffu8 { fail Bad {} }
     let out: Vec<Vec<u8>> = Vec.with_capacity(16u64)
@@ -693,7 +694,7 @@ priv fn ziplist_items(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
             p += 1u64
         } else if prev == 254u64 {
             if p + 5u64 > limit { fail Bad {} }
-            prev = std.bytes.load_u32_le(raw, p + 1u64).to_u64()
+            prev = load_u32_le(raw, p + 1u64).to_u64()
             p += 5u64
         } else {
             fail Bad {}
@@ -713,7 +714,7 @@ priv fn ziplist_items(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
                 p += 2u64
             } else if enc == 0x80u8 {
                 if p + 5u64 > limit { fail Bad {} }
-                ln = std.bytes.load_u32_be(raw, p + 1u64).to_u64()
+                ln = load_u32_be(raw, p + 1u64).to_u64()
                 p += 5u64
             } else {
                 fail Bad {}
@@ -725,19 +726,19 @@ priv fn ziplist_items(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
             let v: i64 = 0i64
             if enc == 0xc0u8 {
                 if p + 3u64 > limit { fail Bad {} }
-                v = std.bytes.load_u16_le(raw, p + 1u64).to_i16().to_i64()
+                v = load_u16_le(raw, p + 1u64).to_i16().to_i64()
                 p += 3u64
             } else if enc == 0xd0u8 {
                 if p + 5u64 > limit { fail Bad {} }
-                v = std.bytes.load_u32_le(raw, p + 1u64).to_i32().to_i64()
+                v = load_u32_le(raw, p + 1u64).to_i32().to_i64()
                 p += 5u64
             } else if enc == 0xe0u8 {
                 if p + 9u64 > limit { fail Bad {} }
-                v = std.bytes.load_u64_le(raw, p + 1u64).to_i64()
+                v = load_u64_le(raw, p + 1u64).to_i64()
                 p += 9u64
             } else if enc == 0xf0u8 {
                 if p + 4u64 > limit { fail Bad {} }
-                let x = std.bytes.load_u24_le(raw, p + 1u64).to_i64()
+                let x = load_u24_le(raw, p + 1u64).to_i64()
                 if (x & 0x800000i64) != 0i64 { x = x - 0x1000000i64 }
                 v = x
                 p += 4u64
@@ -755,15 +756,15 @@ priv fn ziplist_items(raw: [u8], mut r: Rd) -> Vec<Vec<u8>> fails { Bad } {
         }
     }
     // The header has the place of the last item, and their number if that fits.
-    if std.bytes.load_u32_le(raw, 4u64).to_u64() != last { fail Bad {} }
-    let count = std.bytes.load_u16_le(raw, 8u64).to_u64()
+    if load_u32_le(raw, 4u64).to_u64() != last { fail Bad {} }
+    let count = load_u16_le(raw, 8u64).to_u64()
     if count != 65535u64 && count != out.len() { fail Bad {} }
     out
 }
 
 pub fn rd_id16(mut r: Rd) -> (u64, u64) fails { Bad } {
     let s = r.take(16u64)?
-    (std.bytes.load_u64_be(s, 0u64), std.bytes.load_u64_be(s, 8u64))
+    (load_u64_be(s, 0u64), load_u64_be(s, 8u64))
 }
 
 /// Reads a value. A stream gets `key` for its own lookups.
@@ -793,7 +794,13 @@ priv fn read_value(mut r: Rd, typ: u8, key: std.crypto.SipKey) -> Value fails { 
         while i < n {
             let m = rd_string(mut r)?
             let sp = r.u8()?
-            let sc = parse_score_bytes(r.take(if sp < 253u8 { sp.to_u64() } else { 0u64 })?, sp)?
+            let sc: f64 = 0.0f64
+            if sp == 253u8 || sp == 254u8 || sp == 255u8 {
+                sc = parse_score_bytes([], sp)?
+            } else {
+                let sb = r.take(sp.to_u64())?
+                sc = parse_score_bytes(sb, sp)?
+            }
             v.push(ZEntry { member: m, score: sc })
             i += 1u64
         }
@@ -820,7 +827,7 @@ priv fn read_value(mut r: Rd, typ: u8, key: std.crypto.SipKey) -> Value fails { 
         while i < n {
             let m = rd_string(mut r)?
             let d = r.take(8u64)?
-            let sc = std.f64.from_bits(std.bytes.load_u64_le(d, 0u64))
+            let sc = std.f64.from_bits(load_u64_le(d, 0u64))
             v.push(ZEntry { member: m, score: sc })
             i += 1u64
         }
@@ -937,7 +944,7 @@ priv fn read_value(mut r: Rd, typ: u8, key: std.crypto.SipKey) -> Value fails { 
     }
     if typ == 24u8 || typ == 35u8 {
         let values = typ == 24u8
-        let first = std.bytes.load_u64_le(r.take(8u64)?, 0u64)
+        let first = load_u64_le(r.take(8u64)?, 0u64)
         let n = rd_len(mut r)?
         if n > rd_remaining(r) { fail Bad {} }
         let v: Vec<HashField> = Vec.with_capacity(if n < 1024u64 { n } else { 1024u64 })
@@ -1064,7 +1071,7 @@ priv fn first_expiry(hs: Vec<HashField>) -> i64 {
 
 pub fn write_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool) {
     let first = first_expiry(hs)
-    out.push_u64_le(first.to_u64())
+    push_u64_le(mut out, first.to_u64())
     push_len(mut out, hs.len())
     for h in hs {
         push_len(mut out, if h.expire_ms > 0i64 { (h.expire_ms - first + 1i64).to_u64() } else { 0u64 })
@@ -1087,7 +1094,7 @@ priv fn write_hash(mut out: Vec<u8>, hs: Vec<HashField>) {
 
 /// Fields with an expiry in one listpack, the first to expire in front.
 pub fn write_compact_timed(mut out: Vec<u8>, hs: Vec<HashField>, values: bool) {
-    out.push_u64_le(first_expiry(hs).to_u64())
+    push_u64_le(mut out, first_expiry(hs).to_u64())
     let order: Vec<(i64, u64)> = []
     for i in 0u64..hs.len() {
         let at = hs[i].expire_ms
@@ -1123,7 +1130,7 @@ pub fn seal(mut out: Vec<u8>) {
     out.push_byte((RDB_VERSION & 255u32).to_u8())
     out.push_byte((RDB_VERSION >> 8u32).to_u8())
     let crc = pulse.crc.crc64(out)
-    out.push_u64_le(crc)
+    push_u64_le(mut out, crc)
 }
 
 pub fn value_type(v: Value) -> u8 {
@@ -1132,7 +1139,14 @@ pub fn value_type(v: Value) -> u8 {
         .List(_) => 18u8,
         .Set(_) => 2u8,
         .TimedSet(_) => 35u8,
-        .Hash(hs) => if first_expiry(hs) != 0i64 { 24u8 } else { 4u8 },
+        .Hash(hs) => {
+            let i: u64 = 0u64
+            while i < hs.len() {
+                if hs[i].expire_ms > 0i64 { return 24u8 }
+                i += 1u64
+            }
+            4u8
+        },
         .ZSet(_) => 5u8,
         .Stream(_) => pulse.stream.DUMP_TYPE,
     }
@@ -1158,7 +1172,7 @@ pub fn write_value_body(mut out: Vec<u8>, v: Value) {
             let i: u64 = 0u64
             while i < entries.len() {
                 write_string(mut out, entries[i].member)
-                out.push_u64_le(entries[i].score.to_bits())
+                push_u64_le(mut out, entries[i].score.to_bits())
                 i += 1u64
             }
         },
@@ -1187,7 +1201,7 @@ pub fn sealed(data: [u8]) -> bool {
     let version = data[n - 10u64].to_u32() | data[n - 9u64].to_u32() << 8u32
     if version > RDB_VERSION { return false }
     // Redis writes no checksum when it is told not to.
-    let sum = std.bytes.load_u64_le(data, n - 8u64)
+    let sum = load_u64_le(data, n - 8u64)
     sum == 0u64 || sum == pulse.crc.crc64(data[0u64..n - 8u64])
 }
 

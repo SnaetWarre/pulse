@@ -467,6 +467,10 @@ pub fn bulk(mut out: std.bytes.Bytes, data: [u8]) {
 @inline(always)
 pub fn null_bulk(mut out: std.bytes.Bytes) { out.push_bytes(b"$-1\r\n") }
 
+/// `*-1\r\n`
+@inline(always)
+priv fn null_array(mut out: std.bytes.Bytes) { out.push_bytes(b"*-1\r\n") }
+
 /// `*n\r\n`; the caller then writes `n` replies.
 @inline(always)
 pub fn array(mut out: std.bytes.Bytes, n: u64) {
@@ -504,7 +508,9 @@ pub fn map(mut out: std.bytes.Bytes, resp: u8, pairs: u64) {
         push_dec(mut out, pairs)
         out.push_u16_le(0x0a0du16)
     } else {
-        array(mut out, pairs * 2u64)
+        out.push_byte(42u8)
+        push_dec(mut out, pairs * 2u64)
+        out.push_u16_le(0x0a0du16)
     }
 }
 

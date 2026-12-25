@@ -152,6 +152,7 @@ def build():
         cmd("AROP", "n", "0", "10", "MATCH"),
         cmd("AROP", "n", "abc", "10", "SUM"),
         cmd("AROP", "n", "0", "10"),
+        cmd("AROP"),
     ]))
 
     cases.append(C("argrep", "argrep", [
@@ -171,6 +172,7 @@ def build():
         cmd("ARGREP", "a", "0", "10", "MATCH"),
         cmd("ARGREP", "a", "0", "10"),
         cmd("ARGREP", "a"),
+        cmd("ARGREP"),
     ]))
 
     cases.append(C("array-wrongtypes-limits", "arlen", [
