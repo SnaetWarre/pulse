@@ -760,14 +760,14 @@ fn cmd_xdelex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 
 fn cmd_xackdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     // The type comes before the syntax here, unlike in most commands.
-    let _ = ctx.db.look(p.arg(buf, 1), .Stream, now)?
+    let found = ctx.db.look(p.arg(buf, 1), .Stream, now)?
     let .Some(info) = parse_delex_header(mut out, p, buf, 3u64) else { return .Continue }
     let refs = info.0
     let numids = info.1
     let first = info.2
     let k = p.arg(buf, 1)
     let g = p.arg(buf, 2)
-    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+    let .Some(f) = found else {
         pulse.resp.array(mut out, numids)
         for _ in 0..numids { pulse.resp.integer(mut out, -1i64) }
         return .Continue
@@ -1266,6 +1266,7 @@ fn cmd_xclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 fn cmd_xautoclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     let k = p.arg(buf, 1)
+    let _ = ctx.db.visit(k, now)
     let g = p.arg(buf, 2)
     let c = p.arg(buf, 3)
     let .Some(min_idle) = pulse.cmd.parse_int(p.arg(buf, 4)) else {
@@ -1292,7 +1293,7 @@ fn cmd_xautoclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
             return pulse.cmd.reply_syntax(mut out)
         }
     }
-    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_nogroup_key(mut out, k, g) }
+    let .Some(f) = ctx.db.look_again(k, .Stream, now)? else { return reply_nogroup_key(mut out, k, g) }
     if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_key(mut out, k, g) }
     let do_log = ctx.db.journaling && !ctx.replay
     let new_consumer = !ctx.db.streams.at[f.id].group_has_consumer(g, c)
@@ -1586,7 +1587,7 @@ fn cmd_xread(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         for i in 0..p.argc() { args.push(p.arg(buf, i).to_vec()) }
         for j in 0..a.n {
             if sel_of(p.arg(buf, ids + j)).kind != .Dollar { continue }
-            let last = if ctx.db.look(p.arg(buf, a.keys + j), .Stream, now)? is .Some(f) { ctx.db.streams.at[f.id].last_id() } else { pulse.stream.Id.min() }
+            let last = if ctx.db.look_again(p.arg(buf, a.keys + j), .Stream, now)? is .Some(f) { ctx.db.streams.at[f.id].last_id() } else { pulse.stream.Id.min() }
             let b = std.bytes.Bytes.with_capacity(42u64)
             last.write(mut b)
             args[ids + j] = b.into_vec()

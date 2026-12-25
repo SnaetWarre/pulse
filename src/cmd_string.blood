@@ -460,10 +460,8 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 @inline(always)
 fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) {
-        ctx.keyspace_hits += 1
         pulse.resp.bulk(mut out, v)
     } else {
-        ctx.keyspace_misses += 1
         pulse.resp.null_bulk_resp(mut out, ses.resp)
     }
     .Continue
@@ -543,7 +541,9 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
         }
         expire_ms = ms
     }
-    let kind = ctx.db.kind_of(k, now)
+    let kind: Option<pulse.db.Kind> = if want_get {
+        ctx.db.read_kind(k, now)
+    } else if ctx.db.look_any(k, now) is .Some((kd, _)) { .Some(kd) } else { .None }
     let exists = kind is .Some(_)
     let old_exp: i64 = ctx.db.expiry(k, now) ?? 0
     let old: Option<Vec<u8>> = if exists {
@@ -624,7 +624,7 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
 
 fn setnx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 1)
-    if ctx.db.find(k, now) is .Some(_) {
+    if ctx.db.visit(k, now) is .Some(_) {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
@@ -795,10 +795,8 @@ fn mget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser
             pulse.db.WrongType { .. } => Option.None,
         }
         if got is .Some(v) {
-            ctx.keyspace_hits += 1
             pulse.resp.bulk(mut out, v)
         } else {
-            ctx.keyspace_misses += 1
             pulse.resp.null_bulk_resp(mut out, ses.resp)
         }
         i += 1u64
@@ -826,7 +824,7 @@ fn msetnx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     if (argc - 1u64) % 2u64 != 0u64 { return pulse.cmd.reply_arity(mut out, "msetnx") }
     let i: u64 = 1u64
     while i < argc {
-        if ctx.db.find(p.arg(buf, i), now) is .Some(_) {
+        if ctx.db.visit(p.arg(buf, i), now) is .Some(_) {
             pulse.resp.integer(mut out, 0)
             return .Continue
         }
@@ -903,7 +901,7 @@ fn msetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     let j: u64 = 0
     while j < numkeys {
         let k = p.arg(buf, 2u64 + j * 2u64)
-        let exists = ctx.db.find(k, now) is .Some(_)
+        let exists = ctx.db.visit(k, now) is .Some(_)
         if cond == COND_NX && exists { pulse.resp.integer(mut out, 0); return .Continue }
         if cond == COND_XX && !exists { pulse.resp.integer(mut out, 0); return .Continue }
         j += 1u64
@@ -1092,6 +1090,13 @@ struct MatchRun {
 
 fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
+    let k1 = p.arg(buf, 1)
+    let k2 = p.arg(buf, 2)
+    let (is1, is2) = (ctx.db.look_any(k1, now), ctx.db.look_any(k2, now))
+    ctx.db.reads = 0
+    if is1 is .Some((kd, _)) && kd != .Str || is2 is .Some((kd, _)) && kd != .Str {
+        return pulse.cmd.fail_with(mut out, "ERR The specified keys must contain string values")
+    }
     let want_len = false
     let want_idx = false
     let with_matchlen = false
@@ -1121,14 +1126,6 @@ fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
     }
     if want_len && want_idx {
         return pulse.cmd.fail_with(mut out, "ERR If you want both the length and indexes, please just use IDX.")
-    }
-    let k1 = p.arg(buf, 1)
-    let k2 = p.arg(buf, 2)
-    if ctx.db.kind_of(k1, now) is .Some(kd) && kd != .Str {
-        return pulse.cmd.fail_with(mut out, "ERR The specified keys must contain string values")
-    }
-    if ctx.db.kind_of(k2, now) is .Some(kd) && kd != .Str {
-        return pulse.cmd.fail_with(mut out, "ERR The specified keys must contain string values")
     }
     let a: Vec<u8> = if ctx.db.get(k1, now)? is .Some(v) { v.to_vec() } else { [] }
     let b: Vec<u8> = if ctx.db.get(k2, now)? is .Some(v) { v.to_vec() } else { [] }
@@ -1233,7 +1230,9 @@ fn delex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     let argc = p.argc()
     if argc != 2u64 && argc != 4u64 { return pulse.cmd.reply_arity(mut out, "delex") }
     let k = p.arg(buf, 1)
-    let kind = ctx.db.kind_of(k, now)
+    let kind: Option<pulse.db.Kind> = if argc == 4 {
+        ctx.db.read_kind(k, now)
+    } else if ctx.db.look_any(k, now) is .Some((kd, _)) { .Some(kd) } else { .None }
     if kind is .None {
         pulse.resp.integer(mut out, 0)
         return .Continue
@@ -1422,6 +1421,7 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     }
     if enx && exp_kind == EXP_NONE { return pulse.cmd.fail_with(mut out, "ERR ENX flag requires an expiration") }
     let k = p.arg(buf, 1)
+    let _ = ctx.db.visit(k, now)
     let old_kind = ctx.db.kind_of(k, now)
     let old_bytes: Option<Vec<u8>> = if old_kind is .Some(.Str) {
         if ctx.db.get(k, now)? is .Some(v) { .Some(v.to_vec()) } else { .None }

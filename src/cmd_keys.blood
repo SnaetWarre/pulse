@@ -67,7 +67,7 @@ fn cmd_del(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
 fn cmd_exists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let count: i64 = 0
     for i in 1..p.argc() {
-        if ctx.db.find(p.arg(buf, i), now) is .Some(_) { count += 1 }
+        if ctx.db.peek(p.arg(buf, i), now) is .Some(_) { count += 1 }
     }
     pulse.resp.integer(mut out, count)
     .Continue
@@ -550,7 +550,9 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
 
 /// The TTL family: in units of `unit` ms, and the time itself rather than what is left with `at`.
 fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, unit: i64, at: bool) -> pulse.cmd.Action {
-    let reply: i64 = match ctx.db.expiry(p.arg(buf, 1), now) {
+    let k = p.arg(buf, 1)
+    let _ = ctx.db.peek(k, now)
+    let reply: i64 = match ctx.db.expiry(k, now) {
         .None => -2,
         .Some(ms) => if ms == 0 {
             -1
@@ -567,6 +569,7 @@ fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
 
 fn cmd_persist(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 1)
+    let _ = ctx.db.visit(k, now)
     let had = (ctx.db.expiry(k, now) ?? 0) != 0
     if had {
         let _ = ctx.db.set_expiry(k, 0, now)
@@ -624,6 +627,7 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let past = expire_ms <= now
     if ctx.replay && (!at || past) { return pulse.cmd.reply_syntax(mut out) }
     let k = p.arg(buf, 1)
+    let _ = ctx.db.visit(k, now)
     let .Some(old) = ctx.db.expiry(k, now) else {
         pulse.resp.integer(mut out, 0)
         return .Continue
@@ -699,8 +703,10 @@ fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 }
 
 fn cmd_type(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.db.kind_of(p.arg(buf, 1), now) is .Some(k) {
-        pulse.resp.simple(mut out, pulse.db.kind_name(k))
+    let k = p.arg(buf, 1)
+    let _ = ctx.db.peek(k, now)
+    if ctx.db.kind_of(k, now) is .Some(kind) {
+        pulse.resp.simple(mut out, pulse.db.kind_name(kind))
     } else {
         pulse.resp.simple(mut out, "none")
     }
@@ -722,7 +728,7 @@ fn object_encoding(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 }
 
 fn object_refcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.db.find(p.arg(buf, 2), now) is .Some(_) {
+    if ctx.db.inspect(p.arg(buf, 2), now) is .Some(_) {
         pulse.resp.integer(mut out, 1)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
@@ -732,7 +738,7 @@ fn object_refcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 
 fn object_idletime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 2)
-    if ctx.db.find(k, now) is .None {
+    if ctx.db.inspect(k, now) is .None {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
@@ -746,7 +752,7 @@ fn object_idletime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 
 fn object_freq(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 2)
-    if ctx.db.find(k, now) is .None {
+    if ctx.db.inspect(k, now) is .None {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }

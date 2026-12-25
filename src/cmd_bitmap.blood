@@ -436,6 +436,7 @@ fn bitop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         }
         i += 1u64
     }
+    ctx.db.reads = 0
     if max == 0u64 {
         if ctx.db.remove(dst, now) {
             ctx.changed(dst)
@@ -728,6 +729,7 @@ fn bitfield(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let k = p.arg(buf, 1)
     let reads_only = true
     for op in ops { if op.kind != 1u8 { reads_only = false } }
+    ctx.db.reads = if reads_only { 1 } else { 0 }
     if reads_only {
         let view: [u8] = ctx.db.get(k, now)? ?? []
         pulse.resp.array(mut out, ops.len())

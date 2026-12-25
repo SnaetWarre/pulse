@@ -302,6 +302,7 @@ fn run_apart(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     // Each command inside an EXEC sees to this itself.
     let quiet = ses.no_touch && id != pulse.table.C_TOUCH && id != pulse.table.C_EXEC
     if quiet { ctx.db.set_quiet(true) }
+    ctx.db.reads = reads(id)
     let act = run_command(mut ctx, mut ses, p, buf, now, mut out, id)
     if quiet { ctx.db.set_quiet(false) }
     if ses.tracking { pulse.track.remember(mut ctx, ses, p, buf, id) }
@@ -322,6 +323,20 @@ fn copy_args(p: pulse.resp.Parser, buf: [u8]) -> Vec<Vec<u8>> {
     let args: Vec<Vec<u8>> = Vec.with_capacity(p.argc())
     for i in 0..p.argc() { args.push(p.arg(buf, i).to_vec()) }
     args
+}
+
+/// 1 for a command that counts as a hit or a miss of the keys it uses, else 0: see `Db.reads`.
+pub fn reads(id: u64) -> u64 {
+    if pulse.table.FLAGS[id] & pulse.table.FLAG_READONLY != 0 { return 1 }
+    match id {
+        pulse.table.C_GETEX | pulse.table.C_GETDEL | pulse.table.C_GETSET | pulse.table.C_BITOP
+            | pulse.table.C_COPY | pulse.table.C_SORT | pulse.table.C_SDIFFSTORE | pulse.table.C_SINTERSTORE
+            | pulse.table.C_SUNIONSTORE | pulse.table.C_ZDIFFSTORE | pulse.table.C_ZINTERSTORE | pulse.table.C_ZUNIONSTORE
+            | pulse.table.C_ZRANGESTORE | pulse.table.C_GEOSEARCHSTORE | pulse.table.C_GEORADIUS | pulse.table.C_GEORADIUSBYMEMBER
+            | pulse.table.C_PFMERGE | pulse.table.C_XACK | pulse.table.C_XACKDEL | pulse.table.C_XCLAIM
+            | pulse.table.C_XAUTOCLAIM | pulse.table.C_XREADGROUP | pulse.table.C_BLESS_GET => 1,
+        _ => 0,
+    }
 }
 
 /// Commands that run at once inside MULTI.
