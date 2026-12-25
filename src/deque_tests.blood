@@ -1,0 +1,133 @@
+namespace pulse.deque
+
+/// Checks every way to read `d` against `want`, and what must hold for its blocks.
+priv fn same(d: Deque, want: Vec<Vec<u8>>) -> bool {
+    if d.len() != want.len() { return false }
+    let c = d.seek(0)
+    for x in want { if d.next(mut c) is .Some(v) { if !v.eq(x) { return false } } else { return false } }
+    if d.next(mut c) is .Some(_) { return false }
+    c = d.seek(d.len())
+    for i in 0..want.len() {
+        if d.prev(mut c) is .Some(v) { if !v.eq(want[want.len() - 1 - i]) { return false } } else { return false }
+    }
+    if d.prev(mut c) is .Some(_) { return false }
+    for i in 0..want.len() { if d.get(i) is .Some(v) { if !v.eq(want[i]) { return false } } else { return false } }
+    if d.get(want.len()) is .Some(_) { return false }
+    let total: u64 = 0
+    for k in d.head..d.blocks.len() {
+        if d.blocks[k].n == 0 || d.blocks[k].first != d.blocks[d.head].first + total.to_i64() { return false }
+        total += d.blocks[k].n.to_u64()
+    }
+    total == want.len()
+}
+
+/// An item: mostly short, sometimes of a length where the form or the block changes.
+priv fn some_item(mut r: u64) -> Vec<u8> {
+    let n = match draw(mut r, 40) {
+        0 => 0,
+        1 => 253 + draw(mut r, 5),
+        2 => 2030 + draw(mut r, 30),
+        3 => draw(mut r, 9000),
+        _ => draw(mut r, 30),
+    }
+    let v: Vec<u8> = []
+    v.resize_u8(n, 'a' + draw(mut r, 4).to_u8())
+    v
+}
+
+priv fn draw(mut r: u64, below: u64) -> u64 {
+    r ^= r << 13
+    r ^= r >> 7
+    r ^= r << 17
+    (r >> 16) % below
+}
+
+test "random changes give the same list as a plain vector" (seed: u64) {
+    let r = seed | 1
+    for round in 0u64..6 {
+        let d = Deque.new()
+        let want: Vec<Vec<u8>> = []
+        // Rounds differ in how much they grow and at which end.
+        for step in 0u64..1500 {
+            let x = some_item(mut r)
+            let n = want.len()
+            let what = draw(mut r, 100)
+            if what < 30 + round * 5 {
+                d.push_back(x)
+                want.push(move x)
+            } else if what < 60 {
+                d.push_front(x)
+                want.insert(0, move x) ?? ()
+            } else if what < 75 {
+                let front = draw(mut r, 2) == 0
+                let got = d.pop(front)
+                if n == 0 { assert got is .None } else {
+                    let old = if front { want.try_remove(0) } else { want.try_pop() }
+                    assert (got ?? []).view_of().eq(old ?? [])
+                }
+            } else if what < 85 {
+                let i = draw(mut r, n + 1)
+                assert d.set(i, x) == (i < n)
+                if i < n { want[i] = move x }
+            } else if what < 96 {
+                let i = draw(mut r, n + 1)
+                d.insert(i, x)
+                want.insert(i, move x) ?? ()
+            } else if what == 96 {
+                let back = draw(mut r, 2) == 0
+                let most = draw(mut r, 5) + 1
+                let gone: u64 = 0
+                for j in 0..n {
+                    let i = if back { n - 1 - j } else { j - gone }
+                    if gone < most && want[i].view_of().eq(x) { let _ = want.try_remove(i); gone += 1 }
+                }
+                assert d.remove_all(x, most, back) == gone
+            } else if what == 97 && step % 5 == 0 {
+                let front = draw(mut r, 2) == 0
+                let k = draw(mut r, n + 2)
+                d.trim(k, front)
+                for _ in 0..k { let _ = if front { want.try_remove(0) } else { want.try_pop() } }
+            }
+            if step % 50 == 0 { assert same(d, want) }
+        }
+        assert same(d, want)
+        let copy = d.clone()
+        d.trim(d.len(), true)
+        assert d.len() == 0 && same(copy, want)
+    }
+}
+
+test "a queue keeps its memory small" {
+    let d = Deque.new()
+    for i in 0u64..100_000 {
+        d.push_back(b"some item")
+        if i >= 1000 { d.drop_end(true) }
+    }
+    assert d.len() == 1000
+    let held: u64 = 0
+    for b in d.blocks { held += b.data.cap() }
+    assert held < 20_000 && d.blocks.len() < 64
+    let one = Deque.new()
+    for _ in 0u64..10_000 {
+        one.push_front(b"x")
+        one.push_front(b"y")
+        one.drop_end(false)
+        one.drop_end(false)
+        one.push_back(b"z")
+        one.drop_end(true)
+    }
+    assert one.len() == 0
+}
+
+test "removing equal items takes them from the end asked for" {
+    let d = Deque.new()
+    for i in 0u64..900 { if i % 3 == 0 { d.push_back(b"x") } else { d.push_back(b"other") } }
+    assert d.remove_all(b"x", 2, true) == 2
+    assert d.get(894) is .Some(v) && v.eq(b"other")
+    assert d.get(0) is .Some(v) && v.eq(b"x")
+    assert d.remove_all(b"x", std.u64.MAX, false) == 298
+    assert d.remove_all(b"x", std.u64.MAX, false) == 0
+    assert d.len() == 600
+    assert d.remove_all(b"other", std.u64.MAX, true) == 600
+    assert d.len() == 0
+}

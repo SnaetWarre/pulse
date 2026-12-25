@@ -7,7 +7,7 @@ pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Array, Json }
 
 /// A list. `big` reports whether the raw item bytes no longer fit one compact listpack.
 pub struct List {
-    pub items: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    pub items: pulse.deque.Deque = pulse.deque.Deque.new()
     pub big: bool = false
     /// Sum of the lengths of all items, so compact encoding needs no scan.
     pub bytes: u64 = 0
@@ -893,22 +893,21 @@ pub fn Db.set_expiry(mut db: Db, k: [u8], expire_ms: i64, now: i64) -> bool {
 /// Adds `item` at the head (`front`) or tail, creating the list, and returns the new length.
 pub fn Db.push(mut db: Db, k: [u8], item: [u8], front: bool, now: i64) -> u64 fails { WrongType } {
     let f = Db.make(mut db, k, .List, now)?
-    let n = item.len()
-    if front { db.lists.at[f.id].items.push_front(copy_bytes(item)) } else { db.lists.at[f.id].items.push_back(copy_bytes(item)) }
-    db.lists.at[f.id].bytes += n
+    if front { db.lists.at[f.id].items.push_front(item) } else { db.lists.at[f.id].items.push_back(item) }
+    db.lists.at[f.id].bytes += item.len()
     db.lists.at[f.id].items.len()
 }
 
 /// Takes the item at the head (`front`) or tail. The key goes when its list empties.
 pub fn Db.pop(mut db: Db, k: [u8], front: bool, now: i64) -> Option<Vec<u8>> fails { WrongType } {
     let .Some(f) = Db.look(mut db, k, .List, now)? else { return .None }
-    let item = if front { db.lists.at[f.id].items.pop_front() } else { db.lists.at[f.id].items.pop_back() }
+    let item = db.lists.at[f.id].items.pop(front)
     if item is .Some(v) { db.lists.at[f.id].bytes -= v.len() }
     if db.lists.at[f.id].items.len() == 0 { Db.drop_found(mut db, f) }
     item
 }
 
-pub fn Db.list(mut db: Db, k: [u8], now: i64) -> Option<view std.VecDeque<Vec<u8>>> from { db } fails { WrongType } {
+pub fn Db.list(mut db: Db, k: [u8], now: i64) -> Option<view pulse.deque.Deque> from { db } fails { WrongType } {
     let .Some(f) = Db.look(mut db, k, .List, now)? else { return .None }
     let all = db.lists.at.view_of()
     .Some(all[f.id].items)

@@ -426,13 +426,17 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let items: Vec<SortItem> = []
     let (from, to) = if nosort { (start, end) } else if alpha && start == end { (0u64, 0u64) } else { (0u64, n) }
     items.reserve(to - from)
+    let walk = if kind == .List && id != NO_VALUE { ctx.db.lists.at[id].items.seek(if nosort && desc { n - from } else { from }) } else { pulse.deque.Deque.new().seek(0) }
     for j in from..to {
         let e = if nosort && desc { n - 1 - j } else { j }
         let at = text.len()
         match kind {
             .Set => text.push_bytes(ctx.db.hashes.at[id].map.at(e).0),
             .ZSet => if ctx.db.zsets.at[id].order.at(e) is .Some(pair) { text.push_bytes(pair.1) },
-            _ => if ctx.db.lists.at[id].items.get(e) is .Some(item) { text.push_bytes(item.view_of()) },
+            _ => {
+                let item = if desc && nosort { ctx.db.lists.at[id].items.prev(mut walk) } else { ctx.db.lists.at[id].items.next(mut walk) }
+                if item is .Some(v) { text.push_bytes(v) }
+            },
         }
         items.push(SortItem { rank: 0, at, len: text.len() - at })
     }
@@ -531,7 +535,7 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     if stored.len() > 0 {
         let f = ctx.db.replace(dest, .List)
         let cfg = ctx.list_lp_size
-        for v in move stored { pulse.cmd_list.list_push_owned(mut ctx, f.id, move v, false, cfg) }
+        for v in stored { pulse.cmd_list.list_push_copy(mut ctx, f.id, v, false, cfg) }
         ctx.changed(dest)
         ctx.event(pulse.ctx.EV_LIST, "sortstore", dest)
     } else if ctx.db.remove(dest, now) {

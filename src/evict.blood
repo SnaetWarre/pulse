@@ -69,8 +69,7 @@ fn counted(db: Db, kind: Kind, id: u32) -> u64 {
 fn value_size(db: Db, kind: Kind, id: u32) -> u64 {
     match kind {
         .Str | .Array | .Json => 0,
-        .List => std.mem.size_of<List>() + pulse.dict.block_size(db.lists.at[id].items.capacity() * std.mem.size_of<Vec<u8>>())
-            + pulse.dict.strings_size(db.lists.at[id].items.len(), db.lists.at[id].bytes),
+        .List => std.mem.size_of<List>() + db.lists.at[id].items.size(db.lists.at[id].bytes),
         .Hash | .Set => std.mem.size_of<Hash>() + pulse.dict.block_size(db.hashes.at[id].key.cap()) + db.hashes.at[id].map.size(),
         .ZSet => std.mem.size_of<ZSet>() + db.zsets.at[id].scores.size() + db.zsets.at[id].order.size(),
         .Stream => std.mem.size_of<pulse.stream.Stream>() + db.streams.at[id].size(),

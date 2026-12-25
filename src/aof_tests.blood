@@ -154,7 +154,7 @@ priv fn list_is(mut db: pulse.db.Db, key: [u8], now: i64, a: [u8], b: [u8], c: [
                 if d.get(0) is .Some(v0) {
                     if d.get(1) is .Some(v1) {
                         if d.get(2) is .Some(v2) {
-                            v0.view_of().eq(a) && v1.view_of().eq(b) && v2.view_of().eq(c)
+                            v0.eq(a) && v1.eq(b) && v2.eq(c)
                         } else { false }
                     } else { false }
                 } else { false }
@@ -170,7 +170,7 @@ priv fn list_one_is(mut db: pulse.db.Db, key: [u8], want: [u8], now: i64) {
     let ok: bool = try {
         if pulse.db.Db.list(mut db, key, now)? is .Some(d) {
             if d.len() == 1 {
-                if d.get(0) is .Some(v) { v.view_of().eq(want) } else { false }
+                if d.get(0) is .Some(v) { v.eq(want) } else { false }
             } else { false }
         } else { false }
     } catch {
