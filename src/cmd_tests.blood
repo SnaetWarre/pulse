@@ -933,3 +933,19 @@ test "command getkeys with wrong key counts" {
     expect(mut db, rq(["COMMAND", "GETKEYS", "EVAL", "s", "1", "a"]), 10, b"*1\r\n$1\r\na\r\n")
     expect(mut db, rq(["COMMAND", "GETKEYS", "ZUNION", "2", "a", "b"]), 10, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
 }
+
+test "a scattered order visits every entry once and reaches all parts early" {
+    for n in [0u64, 1, 15, 16, 17, 31, 32, 33, 48, 100, 256, 1000, 4097, 10_000, 99_999] {
+        let order = Scatter.over(n)
+        let seen: Vec<u8> = Vec.zeroed_u8(n)
+        let tenths: Vec<u8> = Vec.zeroed_u8(10)
+        for i in 0..n {
+            let at = order.at(i)
+            assert at < n
+            assert seen[at] == 0
+            seen[at] = 1
+            if i < 40 * 16 { tenths[at * 10 / n] = 1 }
+        }
+        if n >= 1000 { for x in tenths { assert x == 1 } }
+    }
+}

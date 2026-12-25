@@ -1762,9 +1762,10 @@ fn cmd_zintercard(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     let sources = distinct(given, 0)
     sources.sort_by(|a: Source, b: Source| -> std.Ordering { a.len.cmp(b.len) })
     let count: u64 = 0
+    let order = pulse.cmd.Scatter.over(if limit == std.u64.MAX { 0u64 } else { sources[0].len })
     for i in 0..sources[0].len {
         if count >= limit { break }
-        let (m, _) = source_at(ctx, sources[0], i)
+        let (m, _) = source_at(ctx, sources[0], order.at(i))
         let everywhere = true
         for j in 1..sources.len() {
             if source_get(ctx, sources[j], m) is .None { everywhere = false; break }
