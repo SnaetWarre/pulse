@@ -8,6 +8,8 @@ What we learned building Pulse. Read this before writing code here. Don't guess 
 - Blood needs Clang 16+ (`$BLOOD_CC` or `clang` on `PATH`) and an x86-64-v3 CPU. We used Clang 18.1.3 on Ubuntu 24.04.
 - Look things up offline: `blood guide list`, `blood guide std`, `blood show std.sys.Net` (definition and docs), `blood map --sig 'std.VecDeque*'` (signatures by name).
 - Run one `blood` command at a time per checkout. A second one cancels the first (`superseded`), so use separate clones to run them in parallel.
+- Keep one checkout and its `.blood` folder, and build with `--lto thin`, also for a quick try. After an edit that takes 2 s, against 7 s in a fresh copy. `--release` without LTO takes 4 s and 17 s, uses three times the CPU time in a fresh copy, and is not the build we ship.
+- Don't start unit tests next to other heavy work. The model checks take up to 14 s each in a debug build, and Blood ends a test after 30 s. A debug run, a release run and a build at the same time, on a machine that was already busy, made two of them time out.
 - After an edit: `blood test`. Before a commit: `blood check && blood lint && blood test && blood build pulse.main --lto thin -o pulse`.
 
 ## Networking and concurrency work
@@ -69,7 +71,7 @@ A single-threaded echo server on `std.sys.Net` and `std.sys.Poll` (epoll) served
 - Count instructions with callgrind and `--dump-line=yes` to see which line costs what. Between two runs of the same binary CPU time varies by up to 5% here, instructions by less than 1%.
 - `.clone()` works on every type without a linear part, nested ones included. `@derive(Clone)` is refused.
 - A `match` pattern can be a `const` only if it is a literal, so `table.blood` writes out its numbers.
-- Build with `--lto thin`. Without it the compiler works on parts of the program, and `@inline(always)` functions that call each other share a small budget in each part. New code can push `Bytes.push_u16_le` or `pop_item` out of a hot command that way: it cost `LPOP` 70 of 1,030 instructions. `--lto full` saves 1 to 3% more instructions, and takes 4 minutes instead of 47 seconds. `--pgo generate` did not link here.
+- Build with `--lto thin`. Without it the compiler works on parts of the program, and `@inline(always)` functions that call each other share a small budget in each part. New code can push `Bytes.push_u16_le` or `pop_item` out of a hot command that way: it cost `LPOP` 70 of 1,030 instructions. `--lto full` saves 1 to 3% more instructions, and took five times as long when we compared them. `--pgo generate` did not link here.
 - `std.sys.Uring.open` returns `.None` on Linux 6.8 with Blood 0.0.20. Blood 0.0.21 fixes it.
 
 ## io_uring
