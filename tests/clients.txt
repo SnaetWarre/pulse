@@ -694,12 +694,13 @@ a CLIENT PAUSE 0 ALL
 b GET k
 sleep 900
 
-# What expires in a pause is announced after it.
+# What expires in a pause is announced after it, by Redis up to 100 ms later.
 s PSUBSCRIBE __key*
 a CONFIG SET notify-keyspace-events KEA
 a< SET k 1 PX 100;CLIENT PAUSE 60000 WRITE
 sleep 200
 a GET k
+=150
 a CLIENT UNPAUSE
 a CONFIG SET notify-keyspace-events ""
 
@@ -708,6 +709,7 @@ a CONFIG SET notify-keyspace-events KEA
 a< HSET h f 1 g 2;HPEXPIRE h 100 FIELDS 1 f;CLIENT PAUSE 60000 WRITE
 sleep 200
 a HGET h f
+=150
 a CLIENT UNPAUSE
 a CONFIG SET notify-keyspace-events ""
 
