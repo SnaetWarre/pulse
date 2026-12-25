@@ -369,6 +369,8 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let argc = p.argc()
     let by: Option<Pattern> = .None
     let gets: Vec<Pattern> = []
+    // Other keys than its own can be read with it.
+    let reads_all = ctx.users.is_free(ses.user) || if ctx.users.all[ses.user] is .Some(u) { u.reads_all() } else { false }
     let (desc, alpha, nosort) = (false, false, false)
     let (offset, count) = (0i64, -1i64)
     // The argument that names the destination, 0 without STORE.
@@ -392,9 +394,11 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         } else if left >= 1 && pulse.cmd.name_is(o, "BY") {
             i += 1
             let pat = pattern_of(p.arg(buf, i))
+            if !reads_all { return pulse.cmd.fail_with(mut out, "ERR BY option of SORT denied due to insufficient ACL permissions.") }
             if pat.star == pat.text.len() { nosort = true } else { by = .Some(pat) }
         } else if left >= 1 && pulse.cmd.name_is(o, "GET") {
             i += 1
+            if !reads_all { return pulse.cmd.fail_with(mut out, "ERR GET option of SORT denied due to insufficient ACL permissions.") }
             gets.push(pattern_of(p.arg(buf, i)))
         } else {
             return pulse.cmd.reply_syntax(mut out)

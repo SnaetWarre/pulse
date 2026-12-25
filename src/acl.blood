@@ -1,0 +1,584 @@
+/// Users: their passwords, and which commands, keys and channels each may use.
+namespace pulse.acl
+
+/// What a command does with a key, as the rules `%R~` and `%W~` see it.
+pub const READS: u8 = 1
+pub const WRITES: u8 = 2
+
+/// A pattern of keys, and what it allows with them.
+pub struct KeyRule {
+    pub access: u8
+    pub text: Vec<u8>
+}
+
+/// A rule about commands as the user is shown it, such as `+get` or `-@write`.
+struct CommandRule {
+    plus: bool
+    name: str
+}
+
+/// A command that is allowed with one first argument only, such as `+select|0`.
+struct FirstArg {
+    id: u64
+    text: Vec<u8>
+}
+
+/// One set of permissions. A user has its own, and one more for each selector in parentheses. A command
+/// runs when any of them allows all of it.
+pub struct Permits {
+    /// One bit for each command and subcommand.
+    allowed: Vec<u64> = std.Vec.filled(WORDS, 0u64)
+    first_args: Vec<FirstArg> = []
+    /// The last of `+@all` and `-@all`, and the rules since.
+    all: bool = false
+    rules: Vec<CommandRule> = []
+    pub all_keys: bool = false
+    pub keys: Vec<KeyRule> = []
+    pub all_channels: bool = false
+    pub channels: Vec<Vec<u8>> = []
+}
+
+const WORDS: u64 = (pulse.table.TOTAL_COUNT + 63) / 64
+
+pub struct User {
+    pub name: Vec<u8> = []
+    pub on: bool = false
+    /// Any password will do.
+    pub nopass: bool = false
+    pub skip_sanitize: bool = false
+    /// SHA-256 of each password, in hexadecimal digits.
+    pub passwords: Vec<Vec<u8>> = []
+    /// Its own permissions, then its selectors.
+    pub permits: Vec<Permits> = [Permits {}]
+    /// It may do everything, so there is nothing to check.
+    pub free: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Reason { Command, Key, Channel, Auth }
+
+/// Why a command can't run, and which argument is to blame.
+@derive(Copy)
+pub struct Refusal {
+    pub why: Reason
+    pub at: u64
+}
+
+/// One line of ACL LOG.
+pub struct Entry {
+    pub id: u64
+    pub count: u64 = 1
+    pub why: Reason
+    /// `toplevel` or `multi`.
+    pub context: str
+    pub object: Vec<u8>
+    pub user: Vec<u8>
+    pub created_ms: i64
+    pub updated_ms: i64
+    pub client: Vec<u8>
+}
+
+/// Every user, and who was refused what.
+pub struct Users {
+    /// The first is `default`. A place without a user is `.None`, so that the others keep theirs.
+    pub all: Vec<Option<User>> = [.Some(first_user())]
+    /// The newest is last.
+    pub log: Vec<Entry> = []
+    pub next_entry: u64 = 0
+    /// How many commands were refused, by `Reason`.
+    pub refused: [u64; 4] = [0; 4]
+}
+
+fn first_user() -> User {
+    let u = User { name: b"default".to_vec(), on: true, nopass: true }
+    u.permits[0].all_commands(true)
+    u.permits[0].all_keys = true
+    u.permits[0].all_channels = true
+    u.free = true
+    u
+}
+
+/// The place of the user called `name`.
+pub fn Users.find(users: Users, name: [u8]) -> Option<u64> {
+    for i in 0..users.all.len() {
+        if users.all[i] is .Some(u) && u.name.view_of().eq(name) { return .Some(i) }
+    }
+    .None
+}
+
+/// A copy of the user in place `at`, to change and `put` back.
+pub fn Users.duplicate(users: Users, at: u64) -> User { if users.all[at] is .Some(u) { u.clone() } else { User {} } }
+
+/// Takes in a new or changed user. `reuse` allows the place of a deleted one, whose clients must all
+/// be gone by then.
+pub fn Users.put(mut users: Users, move u: User, reuse: bool) {
+    if users.find(u.name.view_of()) is .Some(at) {
+        users.all[at] = .Some(move u)
+        return
+    }
+    if reuse {
+        for i in 1..users.all.len() {
+            if users.all[i] is .None {
+                users.all[i] = .Some(move u)
+                return
+            }
+        }
+    }
+    users.all.push(.Some(move u))
+}
+
+/// Whether the user in place `at` may do everything.
+@inline(always)
+pub fn Users.is_free(users: Users, at: u64) -> bool { if users.all[at] is .Some(u) { u.free } else { false } }
+
+/// Whether a new client is logged in at once.
+pub fn Users.open(users: Users) -> bool { if users.all[0] is .Some(u) { u.on && u.nopass } else { false } }
+
+/// Whether `password` is one of the user in place `at`, who is on.
+pub fn Users.accepts(users: Users, at: u64, password: [u8]) -> bool {
+    let .Some(u) = users.all[at] else { return false }
+    if !u.on { return false }
+    if u.nopass { return true }
+    let hash = hash_of(password)
+    let found = false
+    // Every password is compared, so that the time doesn't tell which one was close.
+    for one in u.passwords { if std.crypto.ct_eq(one.view_of(), hash.view_of()) { found = true } }
+    found
+}
+
+fn hash_of(password: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    push_hex(mut b, std.crypto.sha256(password))
+    b.into_vec()
+}
+
+pub fn push_hex(mut b: std.bytes.Bytes, bytes: [u8]) {
+    let digits = b"0123456789abcdef"
+    for x in bytes {
+        b.push_byte(digits[(x >> 4).to_u64()])
+        b.push_byte(digits[(x & 15).to_u64()])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+
+/// Why a rule was not accepted.
+pub const SYNTAX: str = "Syntax error"
+const UNKNOWN: str = "Unknown command or category name in ACL"
+const BAD_HASH: str = "The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters"
+const NO_PASSWORD: str = "The password you are trying to remove from the user does not exist"
+const NO_SUB_ARG: str = "Allowing first-arg of a subcommand is not supported"
+const AFTER_ALL_KEYS: str = "Adding a pattern after the * pattern (or the 'allkeys' flag) is not valid and does not have any effect. Try 'resetkeys' to start with an empty list of patterns"
+const AFTER_ALL_CHANNELS: str = "Adding a pattern after the * pattern (or the 'allchannels' flag) is not valid and does not have any effect. Try 'resetchannels' to start with an empty list of channels"
+
+fn Permits.may(p: Permits, id: u64) -> bool { p.allowed[id / 64] >> (id % 64) & 1 != 0 }
+
+/// Allows or forbids one command, without its subcommands.
+fn Permits.set(mut p: Permits, id: u64, on: bool) {
+    let bit = 1u64 << (id % 64)
+    if on { p.allowed[id / 64] = p.allowed[id / 64] | bit } else { p.allowed[id / 64] = p.allowed[id / 64] & ~bit }
+    p.first_args.retain(|a: FirstArg| -> bool { a.id != id })
+}
+
+fn Permits.all_commands(mut p: Permits, on: bool) {
+    p.allowed = std.Vec.filled(WORDS, if on { std.u64.MAX } else { 0u64 })
+    p.first_args.clear()
+    p.rules.clear()
+    p.all = on
+}
+
+/// Notes a rule, which takes the place of earlier ones about the same command or its subcommands.
+fn Permits.note(mut p: Permits, plus: bool, name: str) {
+    let below = "$name|"
+    p.rules.retain(|r: CommandRule| -> bool { r.name != name && !r.name.starts_with(below) })
+    p.rules.push(CommandRule { plus, name: name.clone() })
+}
+
+fn lower(text: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    for c in text { b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    b.to_str() ?? ""
+}
+
+/// The category called `name`, without the `@`.
+pub fn category(name: [u8]) -> Option<u64> {
+    for i in 0..pulse.table.ACL_NAMES.len {
+        let known = std.bytes.of_str(pulse.table.ACL_NAMES[i])
+        if pulse.ctx.eq_ci(name, pulse.ctx.bytes_to_str(known[1..known.len()])) { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes `+name` or `-name`.
+fn Permits.command_rule(mut p: Permits, plus: bool, name: [u8]) -> Option<str> {
+    if pulse.ctx.eq_ci(name, "@all") {
+        p.all_commands(plus)
+        return .None
+    }
+    if name.len() > 0 && name[0] == '@' {
+        let bit = category(name[1..name.len()]) ?? return .Some(UNKNOWN)
+        for id in 0..pulse.table.TOTAL_COUNT { if pulse.table.COMMANDS[id].acl >> bit.to_u32() & 1 != 0 { p.set(id, plus) } }
+        p.note(plus, lower(name))
+        return .None
+    }
+    let bar = std.bytes.find_byte(name, 0, name.len(), '|')
+    let top = pulse.table.lookup(name[0..bar]) ?? return .Some(UNKNOWN)
+    if bar == name.len() {
+        p.set(top, plus)
+        let c = pulse.table.COMMANDS[top]
+        for i in 0..c.sub_count.to_u64() { p.set(c.sub_first.to_u64() + i, plus) }
+        p.note(plus, lower(name))
+        return .None
+    }
+    let rest = name[bar + 1..name.len()]
+    if rest.len() == 0 { return .Some(SYNTAX) }
+    let deeper = std.bytes.find_byte(rest, 0, rest.len(), '|') < rest.len()
+    if pulse.table.SUBS[top] != 0 {
+        if deeper { return .Some(if plus { NO_SUB_ARG } else { UNKNOWN }) }
+        p.set(pulse.table.lookup_sub(top, rest) ?? return .Some(UNKNOWN), plus)
+    } else {
+        if !plus || deeper { return .Some(UNKNOWN) }
+        let small = lower(rest)
+        let view: [u8] = std.bytes.of_str(small)
+        let text: Vec<u8> = view.to_vec()
+        for a in p.first_args { if a.id == top && a.text == text { return .None } }
+        p.first_args.push(FirstArg { id: top, text })
+    }
+    p.note(plus, lower(name))
+    .None
+}
+
+/// Takes a rule about commands, keys or channels, which may also stand in a selector.
+fn Permits.rule(mut p: Permits, rule: [u8]) -> Option<str> {
+    if pulse.ctx.eq_ci(rule, "allcommands") { p.all_commands(true); return .None }
+    if pulse.ctx.eq_ci(rule, "nocommands") { p.all_commands(false); return .None }
+    if pulse.ctx.eq_ci(rule, "allkeys") || rule.eq(b"~*") {
+        p.all_keys = true
+        p.keys.clear()
+        return .None
+    }
+    if pulse.ctx.eq_ci(rule, "resetkeys") {
+        p.all_keys = false
+        p.keys.clear()
+        return .None
+    }
+    if pulse.ctx.eq_ci(rule, "allchannels") || rule.eq(b"&*") {
+        p.all_channels = true
+        p.channels.clear()
+        return .None
+    }
+    if pulse.ctx.eq_ci(rule, "resetchannels") {
+        p.all_channels = false
+        p.channels.clear()
+        return .None
+    }
+    if rule.len() == 0 { return .Some(SYNTAX) }
+    match rule[0] {
+        '+' => p.command_rule(true, rule[1..rule.len()]),
+        '-' => p.command_rule(false, rule[1..rule.len()]),
+        '~' => p.key_rule(READS | WRITES, rule[1..rule.len()]),
+        '%' => {
+            let access: u8 = 0
+            let i: u64 = 1
+            while i < rule.len() && rule[i] != '~' {
+                match rule[i] {
+                    'R' | 'r' => access = access | READS,
+                    'W' | 'w' => access = access | WRITES,
+                    _ => return .Some(SYNTAX),
+                }
+                i += 1
+            }
+            if access == 0 || i == rule.len() { return .Some(SYNTAX) }
+            p.key_rule(access, rule[i + 1..rule.len()])
+        },
+        '&' => {
+            let text = rule[1..rule.len()]
+            if has_space(text) { return .Some(SYNTAX) }
+            if p.all_channels { return .Some(AFTER_ALL_CHANNELS) }
+            for c in p.channels { if c.view_of().eq(text) { return .None } }
+            p.channels.push(text.to_vec())
+            .None
+        },
+        _ => .Some(SYNTAX),
+    }
+}
+
+fn has_space(text: [u8]) -> bool {
+    for c in text { if c == 0 || c == ' ' || c >= 9 && c <= 13 { return true } }
+    false
+}
+
+fn Permits.key_rule(mut p: Permits, access: u8, text: [u8]) -> Option<str> {
+    if has_space(text) { return .Some(SYNTAX) }
+    if p.all_keys { return .Some(AFTER_ALL_KEYS) }
+    for i in 0..p.keys.len() {
+        if p.keys[i].text.view_of().eq(text) {
+            p.keys[i].access = p.keys[i].access | access
+            return .None
+        }
+    }
+    p.keys.push(KeyRule { access, text: text.to_vec() })
+    .None
+}
+
+/// Changes a user as one rule of ACL SETUSER says, or tells what is wrong with it. `open_channels` is
+/// what `acl-pubsub-default` says.
+pub fn User.rule(mut u: User, rule: [u8], open_channels: bool) -> Option<str> {
+    if pulse.ctx.eq_ci(rule, "on") { u.on = true; return .None }
+    if pulse.ctx.eq_ci(rule, "off") { u.on = false; return .None }
+    if pulse.ctx.eq_ci(rule, "nopass") { u.nopass = true; u.passwords.clear(); return .None }
+    if pulse.ctx.eq_ci(rule, "resetpass") { u.nopass = false; u.passwords.clear(); return .None }
+    if pulse.ctx.eq_ci(rule, "skip-sanitize-payload") { u.skip_sanitize = true; return .None }
+    if pulse.ctx.eq_ci(rule, "sanitize-payload") { u.skip_sanitize = false; return .None }
+    if pulse.ctx.eq_ci(rule, "clearselectors") { u.permits.truncate(1); return .None }
+    if pulse.ctx.eq_ci(rule, "reset") {
+        let name = std.mem.replace(mut u.name, [])
+        u = fresh(name.view_of(), open_channels)
+        return .None
+    }
+    if rule.len() == 0 { return .Some(SYNTAX) }
+    let rest = rule[1..rule.len()]
+    match rule[0] {
+        '>' => { u.add_password(hash_of(rest)); .None },
+        '#' => {
+            if !is_hash(rest) { return .Some(BAD_HASH) }
+            u.add_password(rest.to_vec())
+            .None
+        },
+        '<' => u.drop_password(hash_of(rest)),
+        '!' => if is_hash(rest) { u.drop_password(rest.to_vec()) } else { .Some(BAD_HASH) },
+        '(' => {
+            if rule[rule.len() - 1] != ')' { return .Some(SYNTAX) }
+            let p = Permits { all_channels: open_channels }
+            let inside = rule[1..rule.len() - 1]
+            let from: u64 = 0
+            while from < inside.len() {
+                let end = std.bytes.find_byte(inside, from, inside.len(), ' ')
+                if end > from { if p.rule(inside[from..end]) is .Some(why) { return .Some(why) } }
+                from = end + 1
+            }
+            u.permits.push(move p)
+            .None
+        },
+        _ => u.permits[0].rule(rule),
+    }
+}
+
+/// A user that exists and may do nothing.
+pub fn fresh(name: [u8], open_channels: bool) -> User {
+    User { name: name.to_vec(), permits: [Permits { all_channels: open_channels }] }
+}
+
+fn is_hash(text: [u8]) -> bool {
+    if text.len() != 64 { return false }
+    for c in text { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false } }
+    true
+}
+
+fn User.add_password(mut u: User, hash: Vec<u8>) {
+    u.nopass = false
+    for one in u.passwords { if one == hash { return } }
+    u.passwords.push(hash.clone())
+}
+
+fn User.drop_password(mut u: User, hash: Vec<u8>) -> Option<str> {
+    let n = u.passwords.len()
+    u.passwords.retain(|one: Vec<u8>| -> bool { one != hash })
+    if u.passwords.len() == n { .Some(NO_PASSWORD) } else { .None }
+}
+
+/// Puts words that belong to one selector together, such as `(+get` and `~a)`. Fails with the word that
+/// opens one that never closes.
+pub fn joined(words: Vec<Vec<u8>>) -> Vec<Vec<u8>> fails { Unmatched } {
+    let r: Vec<Vec<u8>> = []
+    let open: Option<Vec<u8>> = .None
+    let start: Vec<u8> = []
+    for w in words {
+        let v = w.view_of()
+        let whole = if open is .Some(sofar) {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(sofar.view_of())
+            b.push_byte(' ')
+            b.push_bytes(v)
+            b.into_vec()
+        } else {
+            if v.len() == 0 || v[0] != '(' { r.push(w.clone()); continue }
+            start = w.clone()
+            w.clone()
+        }
+        if whole.view_of()[whole.len() - 1] == ')' {
+            r.push(whole)
+            open = .None
+        } else { open = .Some(whole) }
+    }
+    if open is .Some(_) { fail Unmatched { word: start } }
+    r
+}
+
+pub struct Unmatched { pub word: Vec<u8> }
+
+/// Works out `free` again after a change.
+pub fn User.settle(mut u: User) {
+    let p = u.permits[0]
+    let free = p.all && p.all_keys && p.all_channels
+    for id in 0..pulse.table.TOTAL_COUNT { if !p.may(id) { free = false } }
+    u.free = free
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+
+/// What the arguments of a command from `start` on touch: each key with what happens to it, each channel.
+pub struct Wants {
+    pub keys: Vec<(u64, u8)> = []
+    pub channels: Vec<u64> = []
+    /// The channels are patterns.
+    pub patterns: bool = false
+}
+
+pub fn wants(p: pulse.resp.Parser, buf: [u8], start: u64, id: u64) -> Wants {
+    let w = Wants {}
+    match id {
+        pulse.table.C_PUBLISH | pulse.table.C_SPUBLISH => w.channels.push(start + 1),
+        pulse.table.C_SUBSCRIBE | pulse.table.C_SSUBSCRIBE | pulse.table.C_PSUBSCRIBE => {
+            for i in start + 1..p.argc() { w.channels.push(i) }
+            w.patterns = id == pulse.table.C_PSUBSCRIBE
+        },
+        _ => for (at, flags) in pulse.cmd_server.keys_used(p, buf, start, id) {
+            let access: u8 = 0
+            if flags & pulse.table.KS_ACCESS != 0 { access = READS }
+            if flags & (pulse.table.KS_INSERT | pulse.table.KS_DELETE | pulse.table.KS_UPDATE) != 0 { access = access | WRITES }
+            w.keys.push((at, access))
+        },
+    }
+    w
+}
+
+fn Permits.key_allowed(p: Permits, key: [u8], access: u8) -> bool {
+    if p.all_keys { return true }
+    for k in p.keys {
+        // `%R~*` doesn't match an empty key, unlike `KEYS *`.
+        let fits = if key.len() == 0 { k.text.len() == 0 } else { pulse.glob.matches(k.text.view_of(), key, false) }
+        if fits && k.access & access == access { return true }
+    }
+    false
+}
+
+/// Whether a subscription to `name` is allowed. A pattern has to be one of the user's own.
+pub fn Permits.channel_allowed(p: Permits, name: [u8], pattern: bool) -> bool {
+    if p.all_channels { return true }
+    for c in p.channels {
+        if if pattern { c.view_of().eq(name) } else { pulse.glob.matches(c.view_of(), name, false) } { return true }
+    }
+    false
+}
+
+fn Permits.check(p: Permits, req: pulse.resp.Parser, buf: [u8], start: u64, id: u64, w: Wants) -> Option<Refusal> {
+    if !p.may(id) && pulse.table.FLAGS[id] & pulse.table.FLAG_NO_AUTH == 0 {
+        let first = false
+        if req.argc() > start + 1 {
+            for a in p.first_args { if a.id == id && pulse.ctx.eq_ci(req.arg(buf, start + 1), pulse.ctx.bytes_to_str(a.text.view_of())) { first = true } }
+        }
+        if !first { return .Some(Refusal { why: .Command, at: start }) }
+    }
+    for (at, access) in w.keys { if !p.key_allowed(req.arg(buf, at), access) { return .Some(Refusal { why: .Key, at }) } }
+    for at in w.channels { if !p.channel_allowed(req.arg(buf, at), w.patterns) { return .Some(Refusal { why: .Channel, at }) } }
+    .None
+}
+
+/// Why the user may not run command `id`, whose name is argument `start`, if so.
+pub fn User.refuses(u: User, req: pulse.resp.Parser, buf: [u8], start: u64, id: u64) -> Option<Refusal> {
+    if u.free { return .None }
+    let w = wants(req, buf, start, id)
+    let worst: Option<Refusal> = .None
+    for p in u.permits {
+        let r = p.check(req, buf, start, id, w) ?? return .None
+        // The permissions that got furthest say what is missing.
+        let further = if worst is .Some(o) { o.why == .Command && r.why != .Command || o.why == r.why && r.at > o.at } else { true }
+        if further { worst = .Some(r) }
+    }
+    worst
+}
+
+/// Whether the user may read every key.
+pub fn User.reads_all(u: User) -> bool {
+    for p in u.permits {
+        if p.all_keys { return true }
+        for k in p.keys { if k.access & READS != 0 && k.text.view_of().eq(b"*") { return true } }
+    }
+    false
+}
+
+/// Whether some permissions of the user allow a subscription.
+pub fn User.may_hear(u: User, name: [u8], pattern: bool) -> bool {
+    for p in u.permits { if p.channel_allowed(name, pattern) { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Texts
+
+fn Permits.push_commands(p: Permits, mut b: std.bytes.Bytes) {
+    b.push_str(if p.all { "+@all" } else { "-@all" })
+    for r in p.rules { b.push_str(if r.plus { " +" } else { " -" }); b.push_str(r.name) }
+}
+
+fn Permits.push_keys(p: Permits, mut b: std.bytes.Bytes) {
+    if p.all_keys { b.push_str("~*") }
+    for i in 0..p.keys.len() {
+        if i > 0 { b.push_byte(' ') }
+        b.push_str(if p.keys[i].access == READS { "%R~" } else if p.keys[i].access == WRITES { "%W~" } else { "~" })
+        b.push_bytes(p.keys[i].text.view_of())
+    }
+}
+
+fn Permits.push_channels(p: Permits, mut b: std.bytes.Bytes) {
+    if p.all_channels { b.push_str("&*") }
+    for i in 0..p.channels.len() {
+        if i > 0 { b.push_byte(' ') }
+        b.push_byte('&')
+        b.push_bytes(p.channels[i].view_of())
+    }
+}
+
+/// All of it as rules, for ACL LIST.
+fn Permits.push_all(p: Permits, mut b: std.bytes.Bytes) {
+    if p.all_keys || p.keys.len() > 0 { p.push_keys(mut b); b.push_byte(' ') }
+    if !p.all_channels { b.push_str("resetchannels ") }
+    if p.all_channels || p.channels.len() > 0 { p.push_channels(mut b); b.push_byte(' ') }
+    p.push_commands(mut b)
+}
+
+/// The user as a line of a configuration file.
+pub fn User.push_line(u: User, mut b: std.bytes.Bytes) {
+    b.push_str("user ")
+    b.push_bytes(u.name.view_of())
+    b.push_str(if u.on { " on" } else { " off" })
+    if u.nopass { b.push_str(" nopass") }
+    b.push_str(if u.skip_sanitize { " skip-sanitize-payload" } else { " sanitize-payload" })
+    for one in u.passwords { b.push_str(" #"); b.push_bytes(one.view_of()) }
+    b.push_byte(' ')
+    u.permits[0].push_all(mut b)
+    for i in 1..u.permits.len() {
+        b.push_str(" (")
+        u.permits[i].push_all(mut b)
+        b.push_byte(')')
+    }
+}
+
+/// The three fields that GETUSER shows of a set of permissions.
+pub fn Permits.reply(p: Permits, mut out: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.new()
+    pulse.resp.bulk(mut out, "commands")
+    p.push_commands(mut b)
+    pulse.resp.bulk(mut out, b.view_of())
+    b.clear()
+    pulse.resp.bulk(mut out, "keys")
+    p.push_keys(mut b)
+    pulse.resp.bulk(mut out, b.view_of())
+    b.clear()
+    pulse.resp.bulk(mut out, "channels")
+    p.push_channels(mut b)
+    pulse.resp.bulk(mut out, b.view_of())
+}

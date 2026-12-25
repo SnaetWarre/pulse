@@ -109,7 +109,7 @@ const HELLO_NOAUTH: str = "NOAUTH HELLO must be called with the client already a
 fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc == 1u64 {
-        if ctx.password_set && !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
+        if ctx.must_log_in(ses) { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
         reply_hello(mut ctx, mut ses, mut out)
         return .Continue
     }
@@ -161,13 +161,10 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
             return .Continue
         }
     }
-    if have_auth {
-        if !pulse.cmd_acl.may_log_in(ctx, new_user.view_of(), new_pass.view_of()) {
-            return pulse.cmd.fail_with(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
-        }
-        ses.authenticated = true
+    if have_auth && !pulse.cmd_acl.log_in(mut ctx, mut ses, new_user.view_of(), new_pass.view_of(), p.arg(buf, 0)) {
+        return pulse.cmd.fail_with(mut out, pulse.cmd_acl.WRONG_PASSWORD)
     }
-    if ctx.password_set && !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
+    if ctx.must_log_in(ses) { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
     if new_name is .Some(n) { ctx.clients[ses.slot].name = n.clone() }
     ses.resp = proto_i.to_u8()
     ctx.clients[ses.slot].resp = ses.resp
@@ -177,7 +174,7 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 }
 
 /// One line of CLIENT LIST.
-fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64) {
+pub fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64) {
     let c = ctx.clients[slot]
     let t = c.traffic
     b.push_str("id="); b.push_u64(c.id)
@@ -214,7 +211,9 @@ fn client_line(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, slot: u64) {
     b.push_str(" oll=0 omem=0 omem-shared=0 omem-unshared=0 tot-mem="); b.push_u64(t.input_cap + t.output_cap)
     b.push_str(if t.output > 0 { " events=rw cmd=" } else { " events=r cmd=" })
     b.push_str(if c.last_cmd == pulse.ctx.NO_COMMAND { "NULL" } else { pulse.table.COMMANDS[c.last_cmd].name })
-    b.push_str(" user=default redir="); b.push_i64(redirected(c.tracking))
+    b.push_str(" user=")
+    if ctx.users.all[c.user] is .Some(u) { b.push_bytes(u.name.view_of()) }
+    b.push_str(" redir="); b.push_i64(redirected(c.tracking))
     b.push_str(" resp="); b.push_u64(c.resp.to_u64())
     b.push_str(" lib-name="); pulse.cmd.push_cstr(mut b, c.lib_name.view_of())
     b.push_str(" lib-ver="); pulse.cmd.push_cstr(mut b, c.lib_version.view_of())
@@ -330,11 +329,13 @@ struct KillFilter {
     laddr: Option<Vec<u8>> = .None
     of_type: Option<ClientType> = .None
     max_age: i64 = 0
+    /// Its place in `Ctx.users`.
+    user: Option<u64> = .None
     skip_me: bool = true
 }
 
 /// Reads the filters of CLIENT KILL, or replies with an error.
-fn parse_kill(p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> Option<KillFilter> {
+fn parse_kill(ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> Option<KillFilter> {
     let f = KillFilter {}
     let i: u64 = 2
     while i < p.argc() {
@@ -357,7 +358,8 @@ fn parse_kill(p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> Opti
         } else if ok && pulse.cmd.name_is(opt, "LADDR") {
             f.laddr = .Some(v.to_vec())
         } else if ok && pulse.cmd.name_is(opt, "USER") {
-            if !v.eq(b"default") {
+            f.user = ctx.users.find(v)
+            if f.user is .None {
                 let b = std.bytes.Bytes.new()
                 b.push_str("ERR No such user '")
                 pulse.cmd.push_cstr(mut b, v)
@@ -379,7 +381,7 @@ fn parse_kill(p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> Opti
 fn client_kill(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let old_form = p.argc() == 3
     let f = if old_form { KillFilter { addr: .Some(p.arg(buf, 2).to_vec()), skip_me: false } } else {
-        parse_kill(p, buf, mut out) ?? return .Continue
+        parse_kill(ctx, p, buf, mut out) ?? return .Continue
     }
     let killed: u64 = 0
     let me = false
@@ -388,6 +390,7 @@ fn client_kill(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         if c.id == 0 || f.id != 0 && c.id != f.id || f.max_age != 0 && (ctx.now_ms - c.created_ms) / 1000 < f.max_age { continue }
         if f.addr is .Some(a) && !pulse.ctx.bytes_eq_str(a.view_of(), c.addr) { continue }
         if f.laddr is .Some(a) && !pulse.ctx.bytes_eq_str(a.view_of(), c.laddr) { continue }
+        if f.user is .Some(u) && c.user != u { continue }
         if f.of_type is .Some(t) && type_of(ctx, i) != t { continue }
         if c.id == ses.id {
             if f.skip_me { continue }
@@ -688,7 +691,8 @@ fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     ctx.stop_monitor(ses.id)
     ses.reply_mode = 0
     ses.skip_replies = 0
-    ses.authenticated = !ctx.password_set
+    ctx.log_in(mut ses, 0)
+    ses.authenticated = ctx.users.open()
     for kind in [pulse.ctx.CHANNEL, pulse.ctx.PATTERN, pulse.ctx.SHARD] { let _ = ctx.unsubscribe_all(ses.slot, kind) }
     ses.restricted_pubsub = false
     pulse.resp.simple(mut out, "RESET")

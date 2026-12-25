@@ -1,0 +1,142 @@
+namespace pulse.acl
+
+/// A new user after these rules, or why one was refused.
+priv fn made(rules: [str]) -> Result<User, str> {
+    let words: Vec<Vec<u8>> = []
+    for r in rules {
+        let v: [u8] = std.bytes.of_str(r)
+        words.push(v.to_vec())
+    }
+    let u = fresh(b"u", false)
+    for r in try { joined(words)? } catch { Unmatched { .. } => return .Err("unmatched") } {
+        if u.rule(r.view_of(), false) is .Some(why) { return .Err(why) }
+    }
+    u.settle()
+    .Ok(move u)
+}
+
+priv fn line(rules: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    match made(rules) {
+        .Ok(u) => u.push_line(mut b),
+        .Err(why) => b.push_str(why),
+    }
+    b.to_str() ?? ""
+}
+
+/// What a user with these rules is refused for in the command `words`: `Command`, `Key`, `Channel`, or nothing.
+priv fn refused(rules: [str], words: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('*')
+    b.push_u64(words.len())
+    b.push_str("\r\n")
+    for w in words {
+        b.push_byte('$')
+        b.push_u64(w.len())
+        b.push_str("\r\n")
+        b.push_str(w)
+        b.push_str("\r\n")
+    }
+    let p = pulse.resp.Parser.new()
+    if p.next(b.view_of()) is .Ready {} else { return "unread" }
+    let id = pulse.cmd_server.resolve_command(p, b.view_of(), 0) ?? return "unknown"
+    let .Ok(u) = made(rules) else { return "bad rule" }
+    let r = if u.refuses(p, b.view_of(), 0, id) is .Some(r) {
+        match r.why { .Command => "command", .Key => "key", .Channel => "channel", .Auth => "auth" }
+    } else { "" }
+    p.finish()
+    r
+}
+
+test "a user is shown as the rules that make it" {
+    assert line([]) == "user u off sanitize-payload resetchannels -@all"
+    assert line(["on", "nopass", "allkeys", "allchannels", "+@all"]) == "user u on nopass sanitize-payload ~* &* +@all"
+    assert line(["~a", "%R~b", "%W~b", "%W~c", "&x"]) == "user u off sanitize-payload ~a ~b %W~c resetchannels &x -@all"
+    assert line(["+get", "+config|get", "+config", "-GET"]) == "user u off sanitize-payload resetchannels -@all +config -get"
+    assert line(["+@read", "+@all", "-@write"]) == "user u off sanitize-payload resetchannels +@all -@write"
+    assert line(["(+get", "~a)", "(", ")"]) == "user u off sanitize-payload resetchannels -@all (~a resetchannels -@all +get) (resetchannels -@all)"
+}
+
+test "wrong rules are refused" {
+    assert line(["+nope"]) == UNKNOWN
+    assert line(["+@nope"]) == UNKNOWN
+    assert line(["-select|0"]) == UNKNOWN
+    assert line(["+config|get|x"]) == NO_SUB_ARG
+    assert line(["%~a"]) == SYNTAX
+    assert line(["%X~a"]) == SYNTAX
+    assert line(["nope"]) == SYNTAX
+    assert line([""]) == SYNTAX
+    assert line(["(+get"]) == "unmatched"
+    assert line(["#abc"]) == BAD_HASH
+    assert line(["<x"]) == NO_PASSWORD
+    assert line(["~*", "~a"]) == AFTER_ALL_KEYS
+    assert line(["&*", "&a"]) == AFTER_ALL_CHANNELS
+    // Spelled this way it is a pattern like any other.
+    assert line(["%RW~*", "~a"]) == "user u off sanitize-payload ~* ~a resetchannels -@all"
+}
+
+test "commands, keys and channels are checked" {
+    let rules = ["+@all", "-@dangerous", "+sort", "+config|get", "~a*", "%R~r*", "%W~w*", "&c*"]
+    assert refused(rules, ["GET", "a"]) == ""
+    assert refused(rules, ["GET", "b"]) == "key"
+    assert refused(rules, ["GET", ""]) == "key"
+    assert refused(rules, ["GET", "r"]) == ""
+    assert refused(rules, ["SET", "r", "1"]) == "key"
+    assert refused(rules, ["SET", "w", "1"]) == ""
+    assert refused(rules, ["SET", "w", "1", "GET"]) == "key"
+    assert refused(rules, ["COPY", "r", "w"]) == ""
+    assert refused(rules, ["COPY", "w", "r"]) == "key"
+    assert refused(rules, ["SORT", "a", "STORE", "b"]) == "key"
+    assert refused(rules, ["FLUSHALL"]) == "command"
+    assert refused(rules, ["CONFIG", "GET", "x"]) == ""
+    assert refused(rules, ["CONFIG", "SET", "x", "y"]) == "command"
+    assert refused(rules, ["PUBLISH", "c1", "x"]) == ""
+    assert refused(rules, ["PUBLISH", "d", "x"]) == "channel"
+    assert refused(rules, ["PSUBSCRIBE", "c*"]) == ""
+    assert refused(rules, ["PSUBSCRIBE", "c1"]) == "channel"
+    assert refused(["+select|0"], ["SELECT", "0"]) == ""
+    assert refused(["+select|0"], ["SELECT", "1"]) == "command"
+    // One set of permissions has to allow all of a command.
+    assert refused(["+get", "~a", "(+set ~b)"], ["SET", "b", "1"]) == ""
+    assert refused(["+get", "~a", "(+set ~b)"], ["SET", "a", "1"]) == "key"
+    assert refused(["+@all", "allkeys"], ["AUTH", "x"]) == ""
+}
+
+test "a user who may do everything is not checked" {
+    let .Ok(u) = made(["+@all", "~*", "&*"]) else { assert false; return }
+    assert u.free
+    for less in ["-get", "resetkeys", "resetchannels", "-@all"] {
+        let .Ok(v) = made(["+@all", "~*", "&*", less.clone()]) else { assert false; return }
+        assert !v.free
+    }
+}
+
+test "passwords" {
+    let users = Users {}
+    assert users.open()
+    assert users.accepts(0, b"anything")
+    let .Ok(u) = made(["on", ">one", ">two", ">one"]) else { assert false; return }
+    assert u.passwords.len() == 2
+    users.put(move u, true)
+    let at = users.find(b"u") ?? 0
+    assert at == 1
+    assert users.accepts(at, b"one")
+    assert users.accepts(at, b"two")
+    assert !users.accepts(at, b"three")
+    assert !users.accepts(at, b"")
+    let .Ok(off) = made([">one"]) else { assert false; return }
+    users.put(move off, true)
+    assert !users.accepts(at, b"one")
+}
+
+test "the place of a deleted user is used again only when that is safe" {
+    let users = Users {}
+    users.put(fresh(b"a", false), true)
+    users.put(fresh(b"b", false), true)
+    users.all[1] = .None
+    users.put(fresh(b"c", false), false)
+    assert users.find(b"c") == .Some(3)
+    users.put(fresh(b"d", false), true)
+    assert users.find(b"d") == .Some(1)
+    assert users.find(b"a") == .None
+}

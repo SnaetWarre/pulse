@@ -77,7 +77,7 @@ jobs:
         run: >
           python3 tests/compat/run.py --pulse ./pulse --score --expected tests/compat/expected_failures.txt
           --family strings,bitmaps,lists,blocking,hashes,sets,zsets,streams,geo,hyperloglog
-          --family keys,transactions,pubsub,client,server,cluster,command,config
+          --family keys,transactions,pubsub,client,server,cluster,command,config,acl
 
   codecs:
     needs: redis

@@ -83,6 +83,8 @@ pub struct Client {
     pub name: Vec<u8> = []
     pub lib_name: Vec<u8> = []
     pub lib_version: Vec<u8> = []
+    /// Its place in `Ctx.users`.
+    pub user: u64 = 0
     pub created_ms: i64 = 0
     pub active_ms: i64 = 0
     /// The names it subscribed to, by kind. Empty until its first subscription.
@@ -245,6 +247,8 @@ pub struct Session {
     /// What a command under CLIENT REPLY OFF or SKIP sends all the same.
     pub loud: std.bytes.Bytes = std.bytes.Bytes.new()
     pub authenticated: bool = true
+    /// Its place in `Ctx.users`.
+    pub user: u64 = 0
     pub restricted_pubsub: bool = false
     /// Blocking state.
     pub blocked: bool = false
@@ -299,7 +303,6 @@ pub struct Ctx {
     // Hot fields first, packed into the first cache line with the active database's hot header.
     pub prop_default: bool = false
     pub has_override: bool = false
-    pub password_set: bool = false
     pub notify_flags: u32 = 0
     pub replay: bool = false
     pub commands_processed: u64 = 0
@@ -387,7 +390,10 @@ pub struct Ctx {
     pub aof_path: str = ""
     pub loading: bool = false
     pub shutdown: bool = false
-    pub requirepass: str = ""
+    pub users: pulse.acl.Users = pulse.acl.Users {}
+    /// What ACL GENPASS makes passwords from: random bytes that never leave the server, and a count.
+    pub secret: [u8; 32] = [0; 32]
+    pub secrets_made: u64 = 0
     /// What Pulse used before there were any keys or clients, and the most since.
     pub startup_bytes: u64 = 0
     /// There is more to evict than there was time for. The event loop doesn't wait then.
@@ -541,7 +547,12 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
     if name.len() > 7 && (eq_ci(name[0..7], "slowlog") || eq_ci(name[0..7], "latency")) { pulse.stats.configure(mut ctx) }
     if eq_ci(name, "tracking-table-max-keys") { ctx.track.max_keys = ctx.config_u64(name) }
-    if eq_ci(name, "requirepass") { ctx.requirepass = value.clone(); ctx.password_set = value.len > 0 }
+    if eq_ci(name, "requirepass") && ctx.users.all[0] is .Some(_) {
+        let u = ctx.users.duplicate(0)
+        let _ = u.rule(std.bytes.of_str(if value.len > 0 { "resetpass" } else { "nopass" }), false)
+        if value.len > 0 { let _ = u.rule(std.bytes.of_str(">$value"), false) }
+        ctx.users.all[0] = .Some(move u)
+    }
     if ctx.notify_flags != 0u32 { ctx.db.hooked = true }
 }
 
@@ -596,7 +607,18 @@ pub fn Ctx.new_session(mut ctx: Ctx, fd: i32, move addr: str, move laddr: str) -
     let client = Client { id, fd, addr: move addr, laddr: move laddr, created_ms: ctx.now_ms, active_ms: ctx.now_ms }
     let slot = ctx.free_clients.try_pop() ?? ctx.clients.len()
     if slot == ctx.clients.len() { ctx.clients.push(move client) } else { ctx.clients[slot] = move client }
-    Session { id, slot, fd, authenticated: !ctx.password_set }
+    Session { id, slot, fd, authenticated: ctx.users.open() }
+}
+
+/// Whether a client has to log in before it may do anything.
+@inline(always)
+pub fn Ctx.must_log_in(ctx: Ctx, ses: Session) -> bool { !ses.authenticated && !ctx.users.open() }
+
+/// Logs a client in as the user in place `at`.
+pub fn Ctx.log_in(mut ctx: Ctx, mut ses: Session, at: u64) {
+    ses.authenticated = true
+    ses.user = at
+    ctx.clients[ses.slot].user = at
 }
 
 /// Everyone connected.
@@ -939,6 +961,11 @@ pub fn Ctx.unsubscribe_all(mut ctx: Ctx, slot: u64, kind: u64) -> Vec<Vec<u8>> {
 /// How many names of a kind the client in `slot` subscribed to.
 pub fn Ctx.sub_count(ctx: Ctx, slot: u64, kind: u64) -> u64 {
     if ctx.clients[slot].subs.len() == 0 { 0 } else { ctx.clients[slot].subs[kind].len() }
+}
+
+/// The names of a kind that the client in `slot` subscribed to.
+pub fn Ctx.sub_names(ctx: Ctx, slot: u64, kind: u64) -> Vec<Vec<u8>> {
+    if ctx.clients[slot].subs.len() == 0 { [] } else { ctx.clients[slot].subs[kind].keys_view().to_vec() }
 }
 
 /// Whether the client in `slot` has any subscription.

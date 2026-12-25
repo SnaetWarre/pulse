@@ -164,6 +164,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     ctx.db.other += ctx.startup_bytes
     ctx.run_id = ctx.new_run_id()
     ctx.replid = ctx.new_run_id()
+    let random = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    for i in 0..pulse.cmd.least(random.len(), 32) { ctx.secret[i] = random[i] }
     let laddr = make_laddr(ctx.host, port)
     ctx.config_file = if cfg.file.len == 0 || cfg.file.starts_with("/") { cfg.file.clone() } else { "${ctx.process.dir}/${cfg.file}" }
     let _ = ctx.config_set(b"dir", ctx.process.dir.clone())
@@ -173,6 +175,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let _ = ctx.config_set(b"bind", ctx.host.clone())
     let _ = ctx.config_set(b"port", "$port")
     let _ = ctx.config_set(b"databases", "${cfg.databases}")
+    pulse.cmd_acl.add_declared(mut ctx, cfg.users)
     let idle = pulse.config.idle(cfg)
     if idle.len > 0 { std.sys.Stdio.eprintln("pulse: these settings have no effect yet: $idle") }
 
@@ -525,7 +528,7 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
         let step = if plain {
             c.parser.next(c.inbox.view_of())
         } else {
-            c.guest = ctx.password_set && !c.session.authenticated
+            c.guest = ctx.must_log_in(c.session)
             c.parser.next_for(c.inbox.view_of(), c.guest)
         }
         match step {
@@ -719,7 +722,7 @@ priv const PROTECTED: str = "-DENIED Redis is running in protected mode because 
 /// Why a client that just connected can't stay, or nothing.
 priv fn refusal(mut ctx: pulse.ctx.Ctx, fd: i32, clients: u64) -> Option<str> needs { std.os.Libc } {
     let full = clients >= ctx.max_clients
-    if !full && (ctx.password_set || sock_text(fd, false, "").starts_with("127.") || (ctx.config_get(b"protected-mode") ?? "yes") == "no") { return .None }
+    if !full && (!ctx.users.open() || sock_text(fd, false, "").starts_with("127.") || (ctx.config_get(b"protected-mode") ?? "yes") == "no") { return .None }
     ctx.refused += 1
     .Some(if full { "-ERR max number of clients reached\r\n" } else { PROTECTED })
 }
