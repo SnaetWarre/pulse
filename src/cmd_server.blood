@@ -298,9 +298,12 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
     if cmd_idx == pulse.table.C_MIGRATE && vargc > 3 {
         // It has one key, or none there and any number behind KEYS.
         let i = start + 6
-        while i < p.argc() && !pulse.cmd.name_is(p.arg(buf, i), "KEYS") { i += 1 }
+        while i + 1 < p.argc() && !pulse.cmd.name_is(p.arg(buf, i), "KEYS") {
+            // A password can be the word KEYS.
+            i += if pulse.cmd.name_is(p.arg(buf, i), "AUTH") { 2 } else if pulse.cmd.name_is(p.arg(buf, i), "AUTH2") { 3 } else { 1 }
+        }
         let moved = pulse.table.KS_RW | pulse.table.KS_ACCESS | pulse.table.KS_DELETE
-        if i >= p.argc() { push_key(mut keys, start + 3, moved); return true }
+        if i + 1 >= p.argc() { push_key(mut keys, start + 3, moved); return true }
         for j in i + 1..p.argc() { push_key(mut keys, j, moved) }
         return p.arg(buf, start + 3).len() == 0
     }

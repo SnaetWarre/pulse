@@ -96,6 +96,9 @@ def build():
         cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "k", "0", "10"),
         cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "k", "0", "10", "KEYS", "a", "b"),
         cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "AUTH", "KEYS", "KEYS", "a"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "AUTH2", "u", "KEYS", "KEYS", "a"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "AUTH", "KEYS"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "KEYS"),
     ]))
 
     cases.append(C("command-list-category", "command|list", [

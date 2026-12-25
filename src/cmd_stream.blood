@@ -377,10 +377,13 @@ fn cmd_xadd(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         if pulse.cmd.name_is(t, "NOMKSTREAM") {
             nomk = true
             i += 1u64
-        } else if parse_ref_token(t) is .Some(r) {
+        } else if pulse.cmd.name_is(t, "KEEPREF") || pulse.cmd.name_is(t, "DELREF") || pulse.cmd.name_is(t, "ACKED") {
+            // Calling parse_ref_token here makes XADD 3% slower.
             if ref_set { at_id = true } else {
                 ref_set = true
-                refs = r
+                if pulse.cmd.name_is(t, "DELREF") { refs = .DelRef }
+                else if pulse.cmd.name_is(t, "ACKED") { refs = .Acked }
+                else { refs = .KeepRef }
                 i += 1u64
             }
         } else if pulse.cmd.name_is(t, "IDMPAUTO") {
