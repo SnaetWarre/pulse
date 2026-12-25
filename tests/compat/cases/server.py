@@ -67,8 +67,13 @@ def build():
         cmd("SWAPDB"),
     ], cleanup=(("FLUSHALL",),)))
 
+    cases.append(C("info-keysizes", "info", [
+        cmd("SET", "k", "abcd"), cmd("RPUSH", "l", "a"),
+        cmd("INFO", "keysizes"),
+    ]))
     cases.append(C("info", "info", [
         # Else it counts what other cases ran on this server, also commands that only one side has.
+        cmd("FLUSHALL"),
         cmd("CONFIG", "RESETSTAT"),
         cmd("INFO", cmp=shape("INFO contains process counters and timings")),
         cmd("INFO", "server", cmp=shape("INFO contains process counters and paths")),

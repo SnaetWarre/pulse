@@ -619,8 +619,8 @@ def _auto_cases_for_command(name, doc, tokens, fam):
     basic_steps = []
     cleanup = []
     if name == "info":
-        # Else it counts the errors of other cases that ran on this server.
-        basic_steps.append(cmd("CONFIG", "RESETSTAT"))
+        # Else it shows the errors and the keys in other databases of cases that ran before.
+        basic_steps += [cmd("FLUSHALL"), cmd("CONFIG", "RESETSTAT")]
     min_cmp = DYNAMIC_BASIC.get(name)
     basic_steps.append(cmd(*_to_args(render(f"{name}b0")), cmp=min_cmp))
     if has_tokens_or_args:

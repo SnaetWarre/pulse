@@ -2,3 +2,4 @@
 # Each must fail in every RESP version. Take a line out when its case passes.
 keys/migrate-errors
 server/lolwut
+server/info-keysizes
