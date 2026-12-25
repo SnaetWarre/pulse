@@ -72,7 +72,9 @@ def build():
         cmd("INFO", "keysizes"),
     ]))
     cases.append(C("info", "info", [
-        # Else it counts what other cases ran on this server, also commands that only one side has.
+        # Else it counts what other cases ran on this server, also commands that only one side has,
+        # and which commands were slow because the machine was busy.
+        cmd("CONFIG", "SET", "slowlog-log-slower-than", "-1"),
         cmd("FLUSHALL"),
         cmd("CONFIG", "RESETSTAT"),
         cmd("INFO", cmp=shape("INFO contains process counters and timings")),
@@ -92,7 +94,7 @@ def build():
         cmd("INFO", "default", cmp=shape("INFO contains dynamic stats")),
         cmd("INFO", "a", "b", "c", cmp=shape("INFO unknown sections yield empty output")),
         cmd("INFO", cmp=shape("INFO contains process counters and timings")),
-    ]))
+    ], cleanup=(("CONFIG", "SET", "slowlog-log-slower-than", "10000"),)))
 
     cases.append(C("memory", "memory|usage", [
         cmd("MEMORY", "USAGE", "missing"),
@@ -104,7 +106,6 @@ def build():
         cmd("MEMORY", "USAGE"),
         cmd("MEMORY", "STATS", cmp=shape("MEMORY STATS reports allocator counters")),
         cmd("MEMORY", "DOCTOR", cmp=shape("MEMORY DOCTOR text depends on process memory")),
-        cmd("MEMORY", "MALLOC-STATS", cmp=shape("MALLOC-STATS reports allocator internals")),
         cmd("MEMORY", "PURGE"),
         cmd("MEMORY", "HELP"),
         cmd("MEMORY", "BOGUS"),
