@@ -629,7 +629,11 @@ pub fn deadline(s: [u8], now: i64, mut out: std.bytes.Bytes) -> Option<i64> {
         pulse.resp.error(mut out, "ERR timeout is not a float or out of range")
         return .None
     }
-    let ms = secs.thousandfold()
+    deadline_in(secs.thousandfold(), now, mut out)
+}
+
+/// The same for a timeout in milliseconds.
+pub fn deadline_in(ms: i64, now: i64, mut out: std.bytes.Bytes) -> Option<i64> {
     if ms < 0 {
         pulse.resp.error(mut out, "ERR timeout is negative")
         return .None

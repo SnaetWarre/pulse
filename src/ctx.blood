@@ -380,6 +380,8 @@ pub struct Ctx {
     /// `epoll` or `io_uring`.
     pub network: str = "epoll"
     pub aof_on: bool = false
+    /// Whether the append-only file must be on disk before the next replies go out.
+    pub sync_first: bool = false
     pub aof_path: str = ""
     pub loading: bool = false
     pub shutdown: bool = false

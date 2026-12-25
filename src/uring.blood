@@ -142,7 +142,8 @@ priv fn serve_uring(
         if ctx.shutdown { stopped = true }
         if aof.is_some() {
             append_aof(mut aof, mut ctx)?
-            if now_ns >= next_sync {
+            if now_ns >= next_sync || ctx.sync_first {
+                ctx.sync_first = false
                 sync_aof(mut aof)?
                 next_sync = advance(next_sync, now_ns, SYNC_NS)
             }

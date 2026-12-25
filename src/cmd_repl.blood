@@ -1,6 +1,101 @@
-/// Replication commands. None exists yet.
+/// Replication commands, for a primary that has no replicas. Pulse can't be a replica or have one yet.
 namespace pulse.cmd_repl
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
-    .None
+    .Some(match id {
+        pulse.table.C_ROLE => role(mut out),
+        pulse.table.C_WAIT => wait(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_WAITAOF => waitaof(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_REPLICAOF | pulse.table.C_SLAVEOF => replicaof(p, buf, mut out),
+        pulse.table.C_FAILOVER => failover(p, buf, mut out),
+        _ => return .None,
+    })
+}
+
+fn role(mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    pulse.resp.array(mut out, 3)
+    pulse.resp.bulk(mut out, "master")
+    pulse.resp.integer(mut out, 0)
+    pulse.resp.array(mut out, 0)
+    .Continue
+}
+
+/// When a wait of `arg` milliseconds ends, 0 for never. None after an error reply.
+fn deadline(arg: [u8], now: i64, mut out: std.bytes.Bytes) -> Option<i64> {
+    let .Some(ms) = pulse.cmd.parse_int(arg) else {
+        pulse.resp.error(mut out, "ERR timeout is not an integer or out of range")
+        return .None
+    }
+    pulse.cmd.deadline_in(ms, now, mut out)
+}
+
+fn wait(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let .Some(replicas) = pulse.cmd.parse_int(p.arg(buf, 1)) else { return pulse.cmd.reply_not_integer(mut out) }
+    let .Some(at) = deadline(p.arg(buf, 2), now, mut out) else { return .Continue }
+    if replicas > 0 && !ses.in_exec { ctx.block(mut ses, [], .None, at) } else { nobody(mut ctx, false, mut out) }
+    .Continue
+}
+
+fn waitaof(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let .Some(local) = pulse.cmd.parse_int(p.arg(buf, 1)) else { return pulse.cmd.reply_not_integer(mut out) }
+    if local < 0 || local > 1 { return pulse.cmd.fail_with(mut out, "ERR value is out of range, value must between 0 and 1") }
+    let replicas = pulse.cmd.parse_int(p.arg(buf, 2)) ?? -1i64
+    if replicas < 0 { return pulse.cmd.fail_with(mut out, "ERR value is out of range, must be positive") }
+    let .Some(at) = deadline(p.arg(buf, 3), now, mut out) else { return .Continue }
+    if local == 1 && !ctx.aof_on {
+        return pulse.cmd.fail_with(mut out, "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.")
+    }
+    if replicas > 0 && !ses.in_exec { ctx.block(mut ses, [], .None, at) } else { nobody(mut ctx, true, mut out) }
+    .Continue
+}
+
+/// The reply of WAIT, or of WAITAOF: no replica has anything. The server syncs its own file before it sends this.
+fn nobody(mut ctx: pulse.ctx.Ctx, file: bool, mut out: std.bytes.Bytes) {
+    if file {
+        pulse.resp.array(mut out, 2)
+        pulse.resp.integer(mut out, if ctx.aof_on { 1 } else { 0 })
+        ctx.sync_first = ctx.aof_on
+    }
+    pulse.resp.integer(mut out, 0)
+}
+
+/// What a client gets whose time ran out while it waited in command `id`.
+pub fn time_up(mut ctx: pulse.ctx.Ctx, id: u64, resp: u8, mut out: std.bytes.Bytes) {
+    if id == pulse.table.C_WAIT || id == pulse.table.C_WAITAOF { nobody(mut ctx, id == pulse.table.C_WAITAOF, mut out) }
+    else { pulse.resp.null_array_resp(mut out, resp) }
+}
+
+fn replicaof(p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if pulse.cmd.name_is(p.arg(buf, 1), "NO") && pulse.cmd.name_is(p.arg(buf, 2), "ONE") {
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    let port = pulse.cmd.parse_int(p.arg(buf, 2)) ?? -1i64
+    if port < 0 || port > 65535 { return pulse.cmd.fail_with(mut out, "ERR Invalid master port") }
+    pulse.cmd.fail_with(mut out, "ERR Pulse can't be a replica yet")
+}
+
+fn failover(p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() == 2 && pulse.cmd.name_is(p.arg(buf, 1), "ABORT") { return pulse.cmd.fail_with(mut out, "ERR No failover in progress.") }
+    let to = false
+    let timeout: Option<i64> = .None
+    let force = false
+    let i: u64 = 1
+    while i < p.argc() {
+        let word = p.arg(buf, i)
+        if pulse.cmd.name_is(word, "TO") && !to && i + 2 < p.argc() {
+            if pulse.cmd.parse_int(p.arg(buf, i + 2)) is .None { return pulse.cmd.reply_not_integer(mut out) }
+            to = true
+            i += 3
+        } else if pulse.cmd.name_is(word, "TIMEOUT") && timeout is .None && i + 1 < p.argc() {
+            let .Some(ms) = pulse.cmd.parse_int(p.arg(buf, i + 1)) else { return pulse.cmd.reply_not_integer(mut out) }
+            if ms <= 0 { return pulse.cmd.fail_with(mut out, "ERR FAILOVER timeout must be greater than 0") }
+            timeout = .Some(ms)
+            i += 2
+        } else if pulse.cmd.name_is(word, "FORCE") && !force {
+            force = true
+            i += 1
+        } else { return pulse.cmd.reply_syntax(mut out) }
+    }
+    pulse.cmd.fail_with(mut out, "ERR FAILOVER requires connected replicas.")
 }
