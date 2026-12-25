@@ -1321,3 +1321,19 @@ C BLMOVE a dst LEFT RIGHT 0
 Z< MULTI ; LPUSH a A ; LPUSH b B ; CLIENT PAUSE 200 WRITE ; EXEC
 sleep 500
 Z LRANGE dst 0 -1
+
+# Without replicas, a wait for one ends when its time is up or when another client ends it.
+A SET k v
+A WAIT 0 0
+A WAIT 1 0
+B CLIENT UNBLOCK @ida
+A< WAIT 1 0 ; PING
+B CLIENT UNBLOCK @ida ERROR
+A< WAIT 1 100 ; PING
+sleep 200
+A WAITAOF 0 1 0
+B CLIENT UNBLOCK @ida
+A< WAITAOF 0 1 100 ; PING
+sleep 200
+A< MULTI ; SET k v ; WAIT 1 0 ; WAITAOF 0 1 0 ; EXEC
+A WAITAOF 1 0 0
