@@ -1,14 +1,4 @@
 # Cases where Pulse is known to answer differently from Redis, with --expected.
 # Each must fail in every RESP version. Take a line out when its case passes.
 keys/migrate-errors
-server/info
-server/info/basic
 server/lolwut
-server/memory
-server/memory|doctor/basic
-server/memory|help/basic
-server/memory|malloc-stats/basic
-server/memory|purge/basic
-server/memory|stats/basic
-server/memory|usage/basic
-server/memory|usage/errors

@@ -10,6 +10,7 @@ Run against a Pulse binary:
 import argparse
 import concurrent.futures
 import math
+import multiprocessing.connection
 import os
 import random
 import re
@@ -29,6 +30,8 @@ PULSE_BIN = None
 # "io_uring" or "epoll": what Pulse must use. None lets it choose.
 NETWORK = None
 EXCLUDED_PORTS = set(range(6379, 6391))
+# Which of how many tests at once this is. Each picks other ports. Linux gives out odd ones, so halve them first.
+PORT_SHARE = (0, 1)
 MAX_REQUEST = 64 * 1024 * 1024
 MAX_ARGS = 1024 * 1024
 RSS_MARGIN = 24 * 1024 * 1024
@@ -39,20 +42,22 @@ RSS_MARGIN = 24 * 1024 * 1024
 
 
 class Test:
-    def __init__(self, name, fn, checks, pulse_only, timeout):
+    def __init__(self, name, fn, checks, pulse_only, timeout, alone):
         self.name = name
         self.fn = fn
         self.checks = tuple(checks)
         self.pulse_only = pulse_only
         self.timeout = timeout
+        self.alone = alone
 
 
 TESTS = []
 
 
-def test(name, checks, pulse_only=False, timeout=60):
+def test(name, checks, pulse_only=False, timeout=60, alone=False):
+    """`alone` is for a test that fails when something takes too long: no other test runs next to it."""
     def deco(fn):
-        TESTS.append(Test(name, fn, checks, pulse_only, timeout))
+        TESTS.append(Test(name, fn, checks, pulse_only, timeout, alone))
         return fn
     return deco
 
@@ -131,7 +136,7 @@ def free_port():
             port = s.getsockname()[1]
         finally:
             s.close()
-        if port not in EXCLUDED_PORTS:
+        if port not in EXCLUDED_PORTS and port // 2 % PORT_SHARE[1] == PORT_SHARE[0]:
             return port
     raise RuntimeError("could not find a free port")
 
@@ -146,7 +151,7 @@ def make_listener():
         except OSError:
             s.close()
             raise
-        if port not in EXCLUDED_PORTS:
+        if port not in EXCLUDED_PORTS and port // 2 % PORT_SHARE[1] == PORT_SHARE[0]:
             s.settimeout(1.0)
             s.listen(8)
             return s, port
@@ -3263,6 +3268,7 @@ def expiry_on_access(ctx):
     "expiry_sweep",
     checks=("initial_count", "dbsize_zero", "within_deadline"),
     timeout=20,
+    alone=True,
 )
 def expiry_sweep(ctx):
     srv = ctx.start_target()
@@ -3604,6 +3610,7 @@ def aof_sigkill_restart(ctx):
     checks=("expired_gone", "alive_kept", "dbsize_one"),
     pulse_only=True,
     timeout=40,
+    alone=True,
 )
 def aof_expire_while_down(ctx):
     path = os.path.join(ctx.tmpdir, "expire-down.aof")
@@ -3790,6 +3797,7 @@ def aof_second_server_fails(ctx):
     checks=("exit_zero", "within_two_seconds", "clients_closed"),
     pulse_only=True,
     timeout=20,
+    alone=True,
 )
 def lifecycle_sigint(ctx):
     srv = ctx.start_pulse()
@@ -3815,6 +3823,7 @@ def lifecycle_sigint(ctx):
     checks=("exit_zero", "within_two_seconds", "clients_closed"),
     pulse_only=True,
     timeout=20,
+    alone=True,
 )
 def lifecycle_sigterm(ctx):
     srv = ctx.start_pulse()
@@ -3920,6 +3929,7 @@ def lifecycle_port_zero(ctx):
     checks=("cpu_under_limit", "alive"),
     pulse_only=True,
     timeout=20,
+    alone=True,
 )
 def lifecycle_idle_cpu(ctx):
     srv = ctx.start_pulse()
@@ -4004,6 +4014,50 @@ def run_one(test_obj):
     if stray:
         return False, f"unfinished threads: {stray}"
     return True, ""
+
+
+def run_tests(tests, jobs):
+    """Yields the result of each test, in order. Up to `jobs` run at once.
+
+    Each has a process of its own, because run_one stops every server and looks at every thread in its process.
+    """
+    global PORT_SHARE
+    fork = multiprocessing.get_context("fork")
+    running, results, started = {}, {}, 0
+
+    def child(test, pipe):
+        os.setpgid(0, 0)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        pipe.send(run_one(test))
+
+    try:
+        for i in range(len(tests)):
+            while i not in results:
+                while started < len(tests) and len(running) < (1 if tests[started].alone else jobs):
+                    PORT_SHARE = (min(set(range(jobs)) - {share for _, _, share in running.values()}), jobs)
+                    ours, theirs = fork.Pipe(duplex=False)
+                    process = fork.Process(target=child, args=(tests[started], theirs))
+                    process.start()
+                    theirs.close()
+                    running[ours] = (started, process, PORT_SHARE[0])
+                    started += 1
+                for pipe in multiprocessing.connection.wait(running):
+                    number, process, _ = running[pipe]
+                    try:
+                        results[number] = pipe.recv()
+                    except EOFError:
+                        results[number] = (False, "the process of the test ended early")
+                    process.join()
+                    pipe.close()
+                    del running[pipe]
+            yield results.pop(i)
+    finally:
+        for _, process, _ in running.values():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                process.kill()
+            process.join()
 
 
 def cleanup_tmp(tmpdir, ctx):
@@ -4144,6 +4198,7 @@ def set_member_expiry_aof_replay(ctx):
     "set_union_many_keys",
     checks=("union", "card", "store", "expiry", "many keys"),
     timeout=30,
+    alone=True,
 )
 def set_union_many_keys(ctx):
     srv = ctx.start_target()
@@ -4368,6 +4423,7 @@ def geo_edges(ctx):
     "hyperloglog_odd_values",
     checks=("large_value", "cut_value", "infinite_count"),
     timeout=30,
+    alone=True,
 )
 def hyperloglog_odd_values(ctx):
     head = b"HYLL\x01" + bytes(10) + b"\x80"
@@ -4497,6 +4553,7 @@ def dump_restore_all_types(ctx):
     checks=("nothing", "added", "length", "only_deleted", "read", "duration", "version_16_only", "version_17_only", "counters", "deleted", "huge_list", "name_kept_once", "name_compared_once", "one_block", "memory", "same_node_id", "trim", "ziplist", "idle", "still_there"),
     pulse_only=True,
     timeout=40,
+    alone=True,
 )
 def dump_restore_hostile(ctx):
     top = 2**64 - 1
@@ -4671,10 +4728,13 @@ def main():
     ap.add_argument("--network", choices=("io_uring", "epoll"), help="fail unless Pulse uses this")
     ap.add_argument("--only", metavar="TEXT", help="run only tests whose name contains this")
     ap.add_argument("--shard", metavar="I/N", default="1/1", help="run only part I of N, counted from 1")
+    ap.add_argument("--jobs", type=int, default=min(8, len(os.sched_getaffinity(0))), help="how many tests run at once (default: %(default)s)")
     ns = ap.parse_args()
     shard, shards = map(int, ns.shard.split("/"))
     if not 1 <= shard <= shards:
         ap.error("--shard needs 1 <= I <= N")
+    if ns.jobs < 1:
+        ap.error("--jobs must be at least 1")
 
     global NETWORK
     NETWORK = ns.network
@@ -4690,15 +4750,17 @@ def main():
         sys.exit(2)
 
     passed = failed = skipped = 0
+    tests = sorted((t for t in TESTS[shard - 1::shards] if not ns.only or ns.only in t.name), key=lambda t: t.alone)
+    results = run_tests([t for t in tests if PULSE_BIN or not t.pulse_only], ns.jobs)
+    # A plain kill has to end the servers too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
-        for t in TESTS[shard - 1::shards]:
-            if ns.only and ns.only not in t.name:
-                continue
+        for t in tests:
             if t.pulse_only and PULSE_BIN is None:
                 print(f"SKIP {t.name} (pulse only)")
                 skipped += 1
                 continue
-            ok, msg = run_one(t)
+            ok, msg = next(results)
             if ok:
                 print(f"PASS {t.name}")
                 passed += 1
@@ -4709,7 +4771,7 @@ def main():
                 print(f"FAIL {t.name}: {one_line}")
                 failed += 1
     finally:
-        cleanup_servers()
+        results.close()
     print(f"{passed + failed + skipped} tests: {passed} passed, {failed} failed, {skipped} skipped")
     if failed:
         sys.exit(1)
