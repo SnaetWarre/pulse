@@ -978,7 +978,7 @@ def differential_commands(ctx):
         add("case", "GeT", "casekey")
         add("case", "ExIsTs", "CASEKEY")
         add("case", "TtL", "casekey")
-        add("case", "PeRsIsTe", "casekey")
+        add("case", "PeRsIsT", "casekey")
         add("case", "LpUsH", "CaseList", "A", "B")
         add("case", "RpUsH", "caselist", "C")
         add("case", "LrAnGe", "CASELIST", "0", "-1")
@@ -2030,8 +2030,8 @@ def startup_settings(ctx):
 @test("memory", checks=("limit", "evicted", "replies", "stats", "aof"), timeout=60)
 def memory(ctx):
     """maxmemory, eviction and MEMORY, compared with Redis but for the numbers."""
-    aof = os.path.join(ctx.tmpdir, "memory.aof")
-    servers = [ctx.start_target(["--aof", aof] if PULSE_BIN else []), ctx.start_redis()]
+    with_aof = ["--aof", os.path.join(ctx.tmpdir, "memory.aof")] if PULSE_BIN else ["--appendonly", "yes", "--dir", ctx.tmpdir]
+    servers = [ctx.start_target(with_aof), ctx.start_redis()]
     conns = [ctx.conn(srv) for srv in servers]
     others = [ctx.conn(srv) for srv in servers]
     lines = [ctx.conn(srv) for srv in servers]
@@ -2149,17 +2149,17 @@ def memory(ctx):
             left = int(c.command("DBSIZE")[1][1])
             ctx.check("limit", size / 4 < left < size, f"{left} keys left of {size}")
             ctx.check("limit", c.command("SET", "one", "more")[0] == b"+OK\r\n", "SET after that")
-        if PULSE_BIN:
-            conns[0].command("CONFIG", "SET", "maxmemory", "0")
-            keys = sorted(conns[0].command("KEYS", "*")[0].split(b"\r\n"))
-            servers[0].stop()
-            again = ctx.conn(ctx.start_target(["--aof", aof]))
-            # Loading allocates more than the keys take, as the log has those that went.
-            after = info(again, "used_memory")
-            ctx.check("aof", after < used + 500_000, f"used {after} after a restart, {used} before")
-            again.command("SELECT", "3")
-            ctx.check("aof", sorted(again.command("KEYS", "*")[0].split(b"\r\n")) == keys, "the same keys after a restart")
-            again.close()
+        conns[0].command("CONFIG", "SET", "maxmemory", "0")
+        keys = sorted(conns[0].command("KEYS", "*")[0].split(b"\r\n"))
+        used = info(conns[0], "used_memory")
+        servers[0].stop()
+        again = ctx.conn(ctx.start_target(with_aof))
+        # Loading allocates more than the keys take, as the log has those that went.
+        after = info(again, "used_memory")
+        ctx.check("aof", after < used + 500_000, f"used {after} after a restart, {used} before")
+        again.command("SELECT", "3")
+        ctx.check("aof", sorted(again.command("KEYS", "*")[0].split(b"\r\n")) == keys, "the same keys after a restart")
+        again.close()
     finally:
         for c in conns + others + lines:
             c.close()
@@ -2953,7 +2953,9 @@ def malformed_huge_multibulk(ctx):
     ]
     for name, payload, shut in cases:
         status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
-        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        # Redis takes what is over the limit of Pulse, and closes as the rest never comes.
+        fine = ("error",) if PULSE_BIN and name == "over_pulse_limit" else ("error", "closed")
+        ctx.check(name, status in fine, f"status={status} data={data[:160]!r}")
         if not ping_ok(srv.host, srv.port):
             raise AssertionError(f"PING failed after {name}")
     ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after huge multibulk")
@@ -3015,7 +3017,8 @@ def malformed_oversized_bulk(ctx):
     ]
     for name, payload, shut in cases:
         status, data = malformed_case(srv.host, srv.port, payload, shutdown_write=shut)
-        ctx.check(name, status in ("error", "closed"), f"status={status} data={data[:160]!r}")
+        fine = ("error",) if PULSE_BIN and name == "over_pulse_limit" else ("error", "closed")
+        ctx.check(name, status in fine, f"status={status} data={data[:160]!r}")
         if not ping_ok(srv.host, srv.port):
             raise AssertionError(f"PING failed after {name}")
     ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after oversized bulk")
@@ -3132,8 +3135,12 @@ def malformed_huge_bulk_rss(ctx):
     s.settimeout(2.0)
     try:
         s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        header = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100000000\r\n"
+        if PULSE_BIN:
+            status, data = malformed_case(srv.host, srv.port, header)
+            ctx.check("rss_bounded", status == "error", f"status={status} data={data[:160]!r}")
         try:
-            s.sendall(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$100000000\r\n")
+            s.sendall(header)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         chunk = b"x" * 65536
@@ -4392,7 +4399,7 @@ def set_union_many_keys(ctx):
     timeout=30,
 )
 def sort_repeated_long_weight(ctx):
-    srv = ctx.start_pulse()
+    srv = ctx.start_target()
 
     def peak_kb():
         with open(f"/proc/{srv.proc.pid}/status", "r", encoding="ascii") as f:

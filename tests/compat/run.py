@@ -284,9 +284,7 @@ def main(argv=None):
 
     if args.fuzz is not None:
         import fuzz as fuzz_mod
-        return fuzz_mod.run_fuzz(
-            args, cases, all_names, family_commands,
-            target_cfg, ref_cfg, families)
+        return fuzz_mod.run_fuzz(args, target_cfg, ref_cfg, families)
 
     selected = select_cases(cases, families, args.only)
     if not selected:

@@ -1,5 +1,5 @@
 /// Benchmark for pulse.zset. Run with:
-///   blood run --release bench/zset_bench.blood -- [sizes...]
+///   bench/run.sh [sizes...]
 namespace pulse.bench
 
 priv fn member16(i: u64) -> [u8; 16] {
@@ -86,6 +86,7 @@ priv fn run_size(n: u64) needs { std.sys.Stdio } {
     print_line("at", t1 - t0, q, used, n)
 
     // walk 100 steps with a cursor, from a few starting ranks
+    let walked: u64 = 0
     let walks: u64 = if n <= 100 { 20000 } else if n <= 10000 { 50000 } else { 100000 }
     let acc3: u64 = 0
     t0 = std.perf.now_ns()
@@ -93,6 +94,7 @@ priv fn run_size(n: u64) needs { std.sys.Stdio } {
     while k < walks {
         let start: u64 = perm(k % n, n)
         if start + 100 <= n {
+            walked += 100
             let c = z.cursor_at(start) ?? pulse.zset.Cursor { node: 0, idx: 0, small: false, valid: false }
             let s: u64 = 0
             while s < 100 {
@@ -105,7 +107,7 @@ priv fn run_size(n: u64) needs { std.sys.Stdio } {
     }
     t1 = std.perf.now_ns()
     let _ = acc3.black_box()
-    print_line("walk/step", t1 - t0, walks * 100, used, n)
+    if walked > 0 { print_line("walk/step", t1 - t0, walked, used, n) }
 
     // update by +1 (order-preserving fast path)
     let u: u64 = if n <= 100 { 100000 } else if n <= 10000 { 100000 } else { 200000 }
@@ -118,8 +120,7 @@ priv fn run_size(n: u64) needs { std.sys.Stdio } {
         let old: f64 = score_of(idx)
         let ok = z.update(old, old + 1.0, m)
         acc4 += if ok { 1u64 } else { 0u64 }
-        // restore so repeated updates stay in the same order; measure both update calls?
-        // Instead update once per distinct index when u <= n, otherwise alternate old/new.
+        // With more updates than members, each one is undone, so that the next finds the old score.
         if u > n {
             let _ = z.update(old + 1.0, old, m)
         }
