@@ -2593,6 +2593,7 @@ def aof_wait_for_disk(ctx):
                 except ConnectionError:
                     pass
                 ctx.check("synced", b":1\r\n" not in got, f"{what}: {got!r}")
+            srv.proc.wait(timeout=10)
 
 
 @test("aof_databases_and_fields", checks=("database", "fields"), pulse_only=True, timeout=60)
