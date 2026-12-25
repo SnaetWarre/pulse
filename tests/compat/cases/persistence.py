@@ -118,7 +118,9 @@ def build():
         cmd("BACKUP", "CLEANUP", "extra"),
         cmd("BACKUP", "LIST", "extra"),
         cmd("BACKUP", "STATUS", "extra"),
+        cmd("BACKUP", "HELP"),
         cmd("BACKUP", "BOGUS"),
+        cmd("BACKUP"),
     ], cleanup=(("BACKUP", "ABORT"), ("BACKUP", "CLEANUP"))))
 
     cases.append(C("aof-restart", "save", [],

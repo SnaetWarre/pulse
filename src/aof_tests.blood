@@ -510,6 +510,7 @@ test "AOF replay of SET with a past PXAT keeps the later INCR value" {
             expiry_is(mut db2, b"k", now, 0)
             let reply2 = exec_all(mut db2, req2(b"INCR", b"k"), now)
             assert reply2.view_of().eq(b":2\r\n")
+            assert !reply2.view_of().eq(b":1\r\n")
         }
     }
 }
