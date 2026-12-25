@@ -4805,8 +4805,9 @@ def dump_restore_hostile(ctx):
         ctx.check("counters", ok, repr((first, again, info)))
         # One live entry and many deleted ones took time that grew with the square of their number.
         many = [(1, 0)] + [(i, 1) for i in range(2, 100_002)]
+        dump = stream(many, 1, 100_001, 100_001) + b"\x11\x00" + bytes(8)
         start = time.monotonic()
-        expect_raw(c, ("RESTORE", "d", "0", stream(many, 1, 100_001, 100_001) + b"\x11\x00" + bytes(8)), b"+OK\r\n")
+        expect_raw(c, ("RESTORE", "d", "0", dump), b"+OK\r\n")
         took = time.monotonic() - start
         ctx.check("deleted", took < 1.5, f"took {took:.2f} s")
         # 450 kB that would become a list of 20 million items.
