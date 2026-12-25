@@ -1,6 +1,7 @@
 import hashlib
 
-from harness import make_case, cmd, unordered, shape
+from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
+                     silent, unordered, near, shape, member_of)
 
 FAMILY = "scripting"
 SHA42 = hashlib.sha1(b"return 42").hexdigest()

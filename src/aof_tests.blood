@@ -5,35 +5,59 @@ priv fn new_db() -> pulse.db.Db {
     pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
 }
 
-priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> { pulse.cmd.rqb(args) }
+priv fn encode(args: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a)
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
 
 priv fn req1(a: [u8]) -> Vec<u8> {
     let args: Vec<Vec<u8>> = [a.to_vec()]
-    rqb(args)
+    encode(args)
 }
 
 priv fn req2(a: [u8], b: [u8]) -> Vec<u8> {
     let args: Vec<Vec<u8>> = [a.to_vec(), b.to_vec()]
-    rqb(args)
+    encode(args)
 }
 
 priv fn req3(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
     let args: Vec<Vec<u8>> = [a.to_vec(), b.to_vec(), c.to_vec()]
-    rqb(args)
+    encode(args)
 }
 
 priv fn req4(a: [u8], b: [u8], c: [u8], d: [u8]) -> Vec<u8> {
     let args: Vec<Vec<u8>> = [a.to_vec(), b.to_vec(), c.to_vec(), d.to_vec()]
-    rqb(args)
+    encode(args)
 }
 
 priv fn req5(a: [u8], b: [u8], c: [u8], d: [u8], e: [u8]) -> Vec<u8> {
     let args: Vec<Vec<u8>> = [a.to_vec(), b.to_vec(), c.to_vec(), d.to_vec(), e.to_vec()]
-    rqb(args)
+    encode(args)
+}
+
+priv fn add_bulk(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_byte('$')
+    out.push_u64(data.len())
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
 }
 
 priv fn add_set(mut out: std.bytes.Bytes, key: [u8], value: [u8]) {
-    out.push_bytes(req3(b"SET", key, value).view_of())
+    out.push_bytes(b"*3\r\n")
+    add_bulk(mut out, b"SET")
+    add_bulk(mut out, key)
+    add_bulk(mut out, value)
 }
 
 priv fn exec_all(mut db: pulse.db.Db, wire: [u8], now: i64) -> Vec<u8> {
@@ -56,8 +80,15 @@ priv fn exec_all(mut db: pulse.db.Db, wire: [u8], now: i64) -> Vec<u8> {
 }
 
 priv fn get_is(mut db: pulse.db.Db, key: [u8], want: [u8], now: i64) {
-    let got = db.get(key, now) ?? .None
-    assert got is .Some(v) && v.eq(want)
+    let ok: bool = try {
+        match pulse.db.Db.get(mut db, key, now)? {
+            .Some(v) => v.eq(want),
+            .None => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
 }
 
 priv fn get_none(mut db: pulse.db.Db, key: [u8], now: i64) {
@@ -81,8 +112,15 @@ priv fn expiry_is(mut db: pulse.db.Db, key: [u8], now: i64, want: i64) {
 }
 
 priv fn hget_is(mut db: pulse.db.Db, key: [u8], field: [u8], want: [u8], now: i64) {
-    let got = db.hget(key, field, now) ?? .None
-    assert got is .Some(v) && v.eq(want)
+    let ok: bool = try {
+        match pulse.db.Db.hget(mut db, key, field, now)? {
+            .Some(v) => v.eq(want),
+            .None => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
 }
 
 priv fn hget_none(mut db: pulse.db.Db, key: [u8], field: [u8], now: i64) {
@@ -98,21 +136,47 @@ priv fn hget_none(mut db: pulse.db.Db, key: [u8], field: [u8], now: i64) {
 }
 
 priv fn hash_len_is(mut db: pulse.db.Db, key: [u8], want: u64, now: i64) {
-    let got = db.hash(key, now) ?? .None
-    assert got is .Some(h) && h.len() == want
+    let ok: bool = try {
+        match pulse.db.Db.hash(mut db, key, now)? {
+            .Some(h) => h.len() == want,
+            .None => false,
+        }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
 }
 
 priv fn list_is(mut db: pulse.db.Db, key: [u8], now: i64, a: [u8], b: [u8], c: [u8]) {
-    let got = db.list(key, now) ?? .None
-    assert got is .Some(d) && d.len() == 3
-        && d.get(0) is .Some(v0) && v0.eq(a)
-        && d.get(1) is .Some(v1) && v1.eq(b)
-        && d.get(2) is .Some(v2) && v2.eq(c)
+    let ok: bool = try {
+        if pulse.db.Db.list(mut db, key, now)? is .Some(d) {
+            if d.len() == 3 {
+                if d.get(0) is .Some(v0) {
+                    if d.get(1) is .Some(v1) {
+                        if d.get(2) is .Some(v2) {
+                            v0.eq(a) && v1.eq(b) && v2.eq(c)
+                        } else { false }
+                    } else { false }
+                } else { false }
+            } else { false }
+        } else { false }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
 }
 
 priv fn list_one_is(mut db: pulse.db.Db, key: [u8], want: [u8], now: i64) {
-    let got = db.list(key, now) ?? .None
-    assert got is .Some(d) && d.len() == 1 && d.get(0) is .Some(v) && v.eq(want)
+    let ok: bool = try {
+        if pulse.db.Db.list(mut db, key, now)? is .Some(d) {
+            if d.len() == 1 {
+                if d.get(0) is .Some(v) { v.eq(want) } else { false }
+            } else { false }
+        } else { false }
+    } catch {
+        pulse.db.WrongType { .. } => false,
+    }
+    assert ok
 }
 
 priv fn list_none(mut db: pulse.db.Db, key: [u8], now: i64) {
@@ -429,7 +493,11 @@ test "AOF.append writes a large journal and releases its buffer past 1 MiB" {
         let big_len: u64 = 1_048_576 + 1024
         let value = Vec.new<u8>()
         value.resize_u8(big_len, 'C')
-        let wire = req3(b"SET", b"big", value.view_of())
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(b"*3\r\n")
+        add_bulk(mut wire, b"SET")
+        add_bulk(mut wire, b"big")
+        add_bulk(mut wire, value.view_of())
         let db = new_db()
         {
             let (aof, dropped) = Aof.open(path, mut db)?
