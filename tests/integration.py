@@ -2561,6 +2561,25 @@ def unread_replies_with_events(ctx):
         ctx.check("replies", all(c.read_reply_raw()[0] == want for _ in range(n)))
 
 
+@test("aof_wait_for_disk", checks=("reply", "synced", "timeout"), pulse_only=True, timeout=60)
+def aof_wait_for_disk(ctx):
+    srv = ctx.start_pulse(aof=os.path.join(ctx.tmpdir, "wait.aof"))
+    done = b"*2\r\n:1\r\n:0\r\n"
+    with ctx.conn(srv) as c:
+        c.command("SET", "k", "v")
+        # Without WAITAOF the file is synced once a second.
+        start = time.time()
+        replies = [c.command(*args)[0] for _ in range(20) for args in (("SET", "k", "v"), ("WAITAOF", "1", "0", "0"))]
+        ctx.check("synced", time.time() - start < 5, "20 waits took too long")
+        ctx.check("reply", replies == [b"+OK\r\n", done] * 20, repr(replies))
+        c.send(resp("MULTI") + resp("SET", "k", "w") + resp("WAITAOF", "1", "1", "0") + resp("EXEC"))
+        raw = [c.read_reply_raw()[0] for _ in range(4)][3]
+        ctx.check("reply", raw == b"*2\r\n+OK\r\n" + done, repr(raw))
+        start = time.time()
+        raw = c.command("WAITAOF", "1", "1", "200")[0]
+        ctx.check("timeout", raw == done and time.time() - start >= 0.19, f"{raw!r} after {time.time() - start}")
+
+
 @test("aof_databases_and_fields", checks=("database", "fields"), pulse_only=True, timeout=60)
 def aof_databases_and_fields(ctx):
     path = os.path.join(ctx.tmpdir, "dbs.aof")

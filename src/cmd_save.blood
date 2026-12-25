@@ -1,6 +1,13 @@
-/// Persistence commands. None exists yet.
+/// Persistence commands. There are no snapshots yet.
 namespace pulse.cmd_save
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
-    .None
+    .Some(match id {
+        // Without a snapshot this is when the server started, as in Redis.
+        pulse.table.C_LASTSAVE => {
+            pulse.resp.integer(mut out, ctx.start_ms / 1000)
+            .Continue
+        },
+        _ => return .None,
+    })
 }
