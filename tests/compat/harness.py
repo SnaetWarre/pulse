@@ -692,6 +692,10 @@ def close(conn="main"):
     return Step("close", (), conn)
 
 
+def silent(*args, conn="main"):
+    return Step("silent", tuple(args), conn)
+
+
 @dataclass
 class Case:
     id: str
@@ -1126,7 +1130,7 @@ class Worker:
                         pair[0].close()
                         pair[1].close()
                     history.append(f"close {st.conn}")
-                elif st.kind in ("cmd", "send", "read"):
+                elif st.kind in ("cmd", "send", "read", "silent"):
                     pair = clients.get(st.conn)
                     if pair is None:
                         raise CaseFailure(
@@ -1152,7 +1156,7 @@ class Worker:
                         continue
                     req = resp(*st.args)
                     line = f"{st.conn} {_display_cmd(st.args)}"
-                    if st.kind == "cmd":
+                    if st.kind in ("cmd", "silent"):
                         history.append(line)
                         timeout = st.timeout or 1.5
                         try:
@@ -1180,7 +1184,8 @@ class Worker:
                             raise CaseFailure(
                                 f"reference reply failed: {type(e).__name__}: {e}",
                                 history=history, fault_side="reference")
-                        self._compare_step(st, raw_t, raw_r, history)
+                        if st.kind == "cmd":
+                            self._compare_step(st, raw_t, raw_r, history)
                     else:  # send
                         history.append(line + "  (no reply yet)")
                         try:
