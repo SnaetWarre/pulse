@@ -111,17 +111,20 @@ priv const LFU_NEW: u32 = 5
 priv const INDEX: u64 = 0xff_ffff_ffff
 priv const TAG: u64 = 0xffff_ff00_0000_0000
 
-/// What expired: a key, or fields of a hash or members of a set.
+/// What became of a key: it expired, or fields of a hash or members of a set did, or nobody found it,
+/// or it is new, or has a new value, or one of another type.
 @derive(Copy, Eq)
-pub enum Expired { Key, Field, Member, Missed }
+pub enum Expired { Key, Field, Member, Missed, New, Over, Retyped }
 
-/// Something that expired, or was missed, waiting for a context to tell clients about it.
+/// Something that happened to a key, waiting for a context to tell clients about it.
 pub struct PendingExpire {
     pub db: u64
     pub key: Vec<u8> = []
     pub what: Expired
     /// Whether the key went with its last field or member.
     pub emptied: bool = false
+    /// The fields or members that expired.
+    pub fields: Vec<Vec<u8>> = []
 }
 
 @derive(Copy)
@@ -210,6 +213,8 @@ pub struct Db {
     pub active: u64 = 0
     /// The time in units of 1024 ms, which `set_clock` keeps current.
     clock: u32 = 0
+    /// The same in milliseconds.
+    at_ms: i64 = 0
     /// When the append-only file was loaded: `now` is 0 meanwhile.
     pub loaded_ms: i64 = 0
     /// Whether anybody may watch keys, wait for them or subscribe to their events.
@@ -232,6 +237,8 @@ pub struct Db {
     pub misses: u64 = 0
     /// Whether clients want to know of misses.
     pub tell_misses: bool = false
+    /// Whether clients want to know of new keys and replaced values.
+    pub tell_new: bool = false
     /// Set while the memory policy counts accesses (LFU), with its two settings.
     pub lfu: bool = false
     /// Set while it counts changes and not uses (LRM).
@@ -376,6 +383,7 @@ priv fn new_value(mut db: Db, kind: Kind, owner: u64) -> u32 {
 /// Tells the keyspace what time it is, for the access times. Loops call it once per round.
 pub fn Db.set_clock(mut db: Db, now: i64) {
     db.clock = ((now.to_u64() >> 10) & 0xffff_ffff).to_u32()
+    db.at_ms = now
 }
 
 /// Minutes since 1970 in the 24 bits that `access` has for them.
@@ -456,14 +464,17 @@ pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
     let hash = hash_of(db, k)
     let flags = 0u8
     let used: Option<u32> = .None
+    if seek(db, k, hash) is .Some(i) && late(db, i) { drop_expired(mut db, k, i) }
     if seek(db, k, hash) is .Some(i) {
         flags = db.entries[i].flags & KEY_NO_EVICT
         used = .Some(db.entries[i].access)
+        if db.tell_new { note_over(mut db, k, db.entries[i].kind != kind) }
         remove_at(mut db, i)
     }
     let id = new_value(mut db, kind, hash)
     db.watch_size(kind, id)
-    add(mut db, Entry { hash, klen: k.len().to_u32(), kind, flags, blob: copy_bytes(k), id })
+    let e = Entry { hash, klen: k.len().to_u32(), kind, flags, blob: copy_bytes(k), id }
+    if used is .None { add(mut db, move e) } else { insert(mut db, move e) }
     let entry = db.entries.len() - 1
     if used is .Some(a) {
         db.entries[entry].access = a
@@ -780,6 +791,12 @@ priv fn size_place(db: Db, e: Entry) -> u64 {
 
 /// Adds an entry for a key that has none. `blob` starts with the key.
 priv fn add(mut db: Db, move e: Entry) {
+    if db.tell_new { note_expired(mut db, e.blob.view_of()[0..e.klen.to_u64()], .New, false, []) }
+    insert(mut db, move e)
+}
+
+/// `add` for a key that had a value a moment ago.
+priv fn insert(mut db: Db, move e: Entry) {
     let n = db.entries.len()
     let cap = db.slots.len()
     if n >= cap / 4 * 3 || n == db.entries.cap() || n % TURN == 0 && n >= cap / 2 { grow_table(mut db) }
@@ -878,14 +895,22 @@ pub fn Db.move_key(mut db: Db, k: [u8], dest: u64, now: i64) -> MoveResult {
 priv fn drop_expired(mut db: Db, k: [u8], i: u64) {
     journal_del(mut db, k)
     db.expired_keys += 1
-    if db.hooked { note_expired(mut db, k, .Key, false) }
+    if db.hooked { note_expired(mut db, k, .Key, false, []) }
     remove_at(mut db, i)
 }
 
-/// Remembers for `take_pending_expired` that a key, a field or a member expired.
-pub fn note_expired(mut db: Db, k: [u8], what: Expired, emptied: bool) {
-    db.pending_expired.push(PendingExpire { db: db.active, key: copy_bytes(k), what, emptied })
+/// Remembers for `take_pending_expired` what happened to a key.
+@cold
+pub fn note_expired(mut db: Db, k: [u8], what: Expired, emptied: bool, move fields: Vec<Vec<u8>>) {
+    db.pending_expired.push(PendingExpire { db: db.active, key: copy_bytes(k), what, emptied, fields: move fields })
     db.news = true
+}
+
+/// Remembers that `k` has a new value, and whether that is of another type.
+@cold
+pub fn note_over(mut db: Db, k: [u8], retyped: bool) {
+    note_expired(mut db, k, .Over, false, [])
+    if retyped { note_expired(mut db, k, .Retyped, false, []) }
 }
 
 /// The index of `k`'s entry. An expired key is removed first, and journaled as `DEL k`.
@@ -931,7 +956,7 @@ pub fn Db.inspect(mut db: Db, k: [u8], now: i64) -> Option<u64> {
 priv fn miss(mut db: Db, k: [u8]) {
     if db.reads == 0 { return }
     db.misses += 1
-    if db.tell_misses { note_expired(mut db, k, .Missed, false) }
+    if db.tell_misses { note_expired(mut db, k, .Missed, false, []) }
 }
 
 pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool {
@@ -979,10 +1004,27 @@ pub fn Db.warm(mut db: Db, buf: [u8], from: u64) -> u64 {
     seen
 }
 
+/// Whether entry `i` expired, and nothing removed it yet.
+@inline(always)
+fn late(db: Db, i: u64) -> bool { db.entries[i].expire_ms != 0 && db.entries[i].expire_ms <= db.at_ms }
+
 /// Sets `k` to the string `v` whatever it held, expiring at `expire_ms` (0 for never).
 pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
+    if db.tell_new && seek(db, k, hash_of(db, k)) is .Some(i) {
+        if !late(db, i) { note_over(mut db, k, db.entries[i].kind != .Str) }
+    }
+    db.set_changed(k, v, expire_ms)
+}
+
+/// `set` for a command that changes the string at `k`, and doesn't replace it.
+pub fn Db.set_changed(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
     let hash = hash_of(db, k)
     let .Some(i) = seek(db, k, hash) else {
+        add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
+        return
+    }
+    if late(db, i) {
+        drop_expired(mut db, k, i)
         add(mut db, Entry { hash, expire_ms, klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
         return
     }
@@ -1636,7 +1678,7 @@ pub fn Db.tick(mut db: Db, now: i64) {
         let set = db.hashes.at[e.id].set
         db.journal_hash_del(key.view_of(), fields, set)
         let emptied = drop_hash_if_empty(mut db, e.id, key.view_of())
-        if db.hooked { note_expired(mut db, key.view_of(), if set { .Member } else { .Field }, emptied) }
+        if db.hooked { note_expired(mut db, key.view_of(), if set { .Member } else { .Field }, emptied, move fields) }
         if !emptied { hash_index(mut db, e.id) }
     }
 }
@@ -1718,6 +1760,15 @@ pub fn Db.take_pending_expired(mut db: Db) -> Vec<PendingExpire> {
 pub fn Db.kind_of(mut db: Db, k: [u8], now: i64) -> Option<Kind> {
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
     .Some(db.entries[i].kind)
+}
+
+/// The type of the value at `k` in database `n`, for a command that is about to replace it.
+pub fn Db.kind_in(mut db: Db, n: u64, k: [u8], now: i64) -> Option<Kind> {
+    let home = db.active
+    let _ = db.use_db(n)
+    let kind = db.kind_of(k, now)
+    let _ = db.use_db(home)
+    kind
 }
 
 /// The reference's TYPE names.

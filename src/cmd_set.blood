@@ -122,25 +122,25 @@ fn cmd_saddex(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
         return .Continue
     }
     let id = open(mut ctx, k, a.count, now)?
-    let changed = false
+    let changed: Vec<u64> = []
     for i in members {
         let m = p.arg(buf, i)
         if past {
-            if ctx.db.hashes.at[id].map.remove(m) { changed = true }
+            if ctx.db.hashes.at[id].map.remove(m) { changed.push(i) }
             continue
         }
-        if add(mut ctx, id, m) { changed = true }
+        let new = add(mut ctx, id, m)
         if timed {
             if ctx.db.hashes.at[id].map.expiry(m) == .Some(a.target) { continue }
             ctx.db.hash_set_field_expiry(id, m, a.target)
-            changed = true
-        } else if a.exp == 0u8 && ctx.db.hashes.at[id].map.clear_expiry(m) {
-            changed = true
+            changed.push(i)
+        } else if a.exp == 0u8 && ctx.db.hashes.at[id].map.clear_expiry(m) || new {
+            changed.push(i)
         }
     }
     ctx.db.hash_touch(id)
-    pulse.resp.integer(mut out, if changed { 1 } else { 0 })
-    if !changed { return .Continue }
+    pulse.resp.integer(mut out, if changed.len() > 0 { 1 } else { 0 })
+    if changed.len() == 0 { return .Continue }
     ctx.changed(k)
     if past {
         let emptied = drop_empty(mut ctx, k, id, now)
@@ -149,11 +149,11 @@ fn cmd_saddex(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
         ctx.prop_bulk("SREM")
         ctx.prop_bulk(k)
         for i in members { ctx.prop_bulk(p.arg(buf, i)) }
-        ctx.event(pulse.ctx.EV_SET, "srem", k)
+        ctx.event_some(pulse.ctx.EV_SET, "srem", k, p, buf, changed)
         if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
         return .Continue
     }
-    ctx.event(pulse.ctx.EV_SET, "sadd", k)
+    ctx.event_some(pulse.ctx.EV_SET, "sadd", k, p, buf, changed)
     if timed {
         pulse.cmd_hash.mark_timed(mut ctx, id)
         ctx.prop_start()
@@ -165,7 +165,7 @@ fn cmd_saddex(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64,
         ctx.prop_bulk("MEMBERS")
         ctx.prop_i64(a.count.to_i64())
         for i in members { ctx.prop_bulk(p.arg(buf, i)) }
-        ctx.event(pulse.ctx.EV_SET, "sexpire", k)
+        ctx.event_some(pulse.ctx.EV_SET, "sexpire", k, p, buf, changed)
     }
     .Continue
 }

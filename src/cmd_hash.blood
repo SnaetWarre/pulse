@@ -236,13 +236,16 @@ pub fn look_live(mut ctx: pulse.ctx.Ctx, k: [u8], kind: pulse.db.Kind, now: i64)
     let .Some(f) = ctx.db.look(k, kind, now)? else { return .None }
     let earliest = ctx.db.hash_next_expiry(f.id)
     if earliest == 0i64 || now == 0i64 || earliest > now { return .Some(f) }
-    if ctx.db.hash_expire_fields(f.id, now).len() == 0u64 { return .Some(f) }
+    let gone = ctx.db.hash_expire_fields(f.id, now)
+    if gone.len() == 0u64 { return .Some(f) }
     let still = ctx.db.look_again(k, kind, now)?
     if ctx.pause_until_ms != 0 {
         // Subscribers hear of it after the pause.
-        pulse.db.note_expired(mut ctx.db, k, if kind == .Set { .Member } else { .Field }, still is .None)
+        pulse.db.note_expired(mut ctx.db, k, if kind == .Set { .Member } else { .Field }, still is .None, move gone)
     } else {
-        if kind == .Set { ctx.event(pulse.ctx.EV_SET, "sexpired", k) } else { ctx.event(pulse.ctx.EV_HASH, "hexpired", k) }
+        let (class, ev) = if kind == .Set { (pulse.ctx.EV_SET, "sexpired") } else { (pulse.ctx.EV_HASH, "hexpired") }
+        ctx.event(class, ev, k)
+        if ctx.hears_fields(class) { ctx.emit_fields(ctx.db.active, ev, k, gone) }
         if still is .None { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     }
     ctx.changed(k)
@@ -281,7 +284,7 @@ fn cmd_store(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     }
     ctx.db.hash_touch(f.id)
     ctx.changed(k)
-    ctx.event(pulse.ctx.EV_HASH, "hset", k)
+    ctx.event_args(pulse.ctx.EV_HASH, "hset", k, p, buf, 2, argc, 2)
     if hmset {
         pulse.resp.simple(mut out, "OK")
     } else {
@@ -330,11 +333,6 @@ fn cmd_hmget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     .Continue
 }
 
-/// Tells subscribers that fields of `k` were removed.
-pub fn note_gone(mut ctx: pulse.ctx.Ctx, kind: pulse.db.Kind, k: [u8]) {
-    if kind == .Set { ctx.event(pulse.ctx.EV_SET, "srem", k) } else { ctx.event(pulse.ctx.EV_HASH, "hdel", k) }
-}
-
 fn cmd_hdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, kind: pulse.db.Kind) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
     let .Some(f) = look_live(mut ctx, k, kind, now)? else {
@@ -342,15 +340,20 @@ fn cmd_hdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         return .Continue
     }
     let removed: i64 = 0
+    // SREM doesn't tell which members.
+    let tell = kind == .Hash && ctx.hears_fields(pulse.ctx.EV_HASH)
+    let gone: Vec<u64> = []
     for i in 2..p.argc() {
-        if ctx.db.hashes.at[f.id].map.remove(p.arg(buf, i)) { removed += 1 }
+        if !ctx.db.hashes.at[f.id].map.remove(p.arg(buf, i)) { continue }
+        removed += 1
+        if tell { gone.push(i) }
     }
     if removed > 0i64 {
         let emptied = ctx.db.hashes.at[f.id].map.len() == 0u64
         ctx.db.hash_touch(f.id)
         if emptied { ctx.db.drop_found(f) }
         ctx.changed(k)
-        note_gone(mut ctx, kind, k)
+        if kind == .Set { ctx.event(pulse.ctx.EV_SET, "srem", k) } else { ctx.event_some(pulse.ctx.EV_HASH, "hdel", k, p, buf, gone) }
         if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     }
     pulse.resp.integer(mut out, removed)
@@ -371,7 +374,7 @@ fn cmd_hsetnx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let _ = hash_set_field(mut ctx, f.id, field, p.arg(buf, 3), false)
     ctx.db.hash_touch(f.id)
     ctx.changed(k)
-    ctx.event(pulse.ctx.EV_HASH, "hset", k)
+    ctx.event_args(pulse.ctx.EV_HASH, "hset", k, p, buf, 2, 3, 1)
     pulse.resp.integer(mut out, 1)
     .Continue
 }
@@ -455,7 +458,7 @@ fn cmd_hincrby(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         hash_set_field(mut ctx, fnew.id, p.arg(buf, 2), val.view_of(), false)
         ctx.db.hash_touch(fnew.id)
         ctx.changed(k)
-        ctx.event(pulse.ctx.EV_HASH, "hincrby", k)
+        ctx.event_args(pulse.ctx.EV_HASH, "hincrby", k, p, buf, 2, 3, 1)
         pulse.resp.integer(mut out, delta)
         return .Continue
     }
@@ -471,7 +474,7 @@ fn cmd_hincrby(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     val.push_i64(sum)
     hash_set_field(mut ctx, f.id, field, val.view_of(), true)
     ctx.changed(k)
-    ctx.event(pulse.ctx.EV_HASH, "hincrby", k)
+    ctx.event_args(pulse.ctx.EV_HASH, "hincrby", k, p, buf, 2, 3, 1)
     pulse.resp.integer(mut out, sum)
     .Continue
 }
@@ -494,7 +497,7 @@ fn cmd_hincrbyfloat(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
     let f: pulse.db.Found = if maybe is .Some(found) { found } else { ctx.db.make(k, .Hash, now)? }
     hash_set_field(mut ctx, f.id, field, res, true)
     ctx.changed(k)
-    ctx.event(pulse.ctx.EV_HASH, "hincrbyfloat", k)
+    ctx.event_args(pulse.ctx.EV_HASH, "hincrbyfloat", k, p, buf, 2, 3, 1)
     pulse.resp.bulk(mut out, res)
     .Continue
 }
@@ -750,13 +753,8 @@ fn cmd_hexpire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         ctx.prop_i64(hit.len().to_i64())
     }
     for j in hit { ctx.prop_bulk(p.arg(buf, j)) }
-    if past {
-        note_gone(mut ctx, kind, k)
-    } else if set {
-        ctx.event(pulse.ctx.EV_SET, "sexpire", k)
-    } else {
-        ctx.event(pulse.ctx.EV_HASH, "hexpire", k)
-    }
+    let ev = if past { if set { "srem" } else { "hdel" } } else { if set { "sexpire" } else { "hexpire" } }
+    ctx.event_some(if set { pulse.ctx.EV_SET } else { pulse.ctx.EV_HASH }, ev, k, p, buf, hit)
     if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     .Continue
 }
@@ -806,20 +804,20 @@ fn cmd_hpersist(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         for _ in 0..count { pulse.resp.integer(mut out, -2) }
         return .Continue
     }
-    let changed = false
+    let changed: Vec<u64> = []
     for j in 4..4u64 + count {
         let field = p.arg(buf, j)
         if ctx.db.hashes.at[f.id].map.clear_expiry(field) {
-            changed = true
+            changed.push(j)
             pulse.resp.integer(mut out, 1)
         } else {
             pulse.resp.integer(mut out, if ctx.db.hashes.at[f.id].map.contains(field) { -1 } else { -2 })
         }
     }
-    if changed {
+    if changed.len() > 0 {
         ctx.db.hash_touch(f.id)
         ctx.changed(k)
-        if kind == .Set { ctx.event(pulse.ctx.EV_SET, "spersist", k) } else { ctx.event(pulse.ctx.EV_HASH, "hpersist", k) }
+        if kind == .Set { ctx.event_some(pulse.ctx.EV_SET, "spersist", k, p, buf, changed) } else { ctx.event_some(pulse.ctx.EV_HASH, "hpersist", k, p, buf, changed) }
     }
     .Continue
 }
@@ -828,7 +826,7 @@ fn cmd_hgetdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let k = p.arg(buf, 1)
     let maybe = look_hash(mut ctx, k, now)?
     let .Some(count) = parse_list(p, buf, mut out, false) else { return .Continue }
-    let removed: u64 = 0
+    let removed: Vec<u64> = []
     pulse.resp.array(mut out, count)
     let j: u64 = 0
     while j < count {
@@ -836,18 +834,18 @@ fn cmd_hgetdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         if maybe is .Some(f) && ctx.db.hashes.at[f.id].map.get(field) is .Some(v) {
             pulse.resp.bulk(mut out, v)
             let _ = ctx.db.hashes.at[f.id].map.remove(field)
-            removed += 1
+            removed.push(4 + j)
         } else {
             pulse.resp.null_bulk_resp(mut out, ses.resp)
         }
         j += 1
     }
-    if removed > 0u64 && maybe is .Some(f) {
+    if removed.len() > 0 && maybe is .Some(f) {
         let emptied = ctx.db.hashes.at[f.id].map.len() == 0u64
         ctx.db.hash_touch(f.id)
         if emptied { ctx.db.drop_found(f) }
         ctx.changed(k)
-        ctx.event(pulse.ctx.EV_HASH, "hdel", k)
+        ctx.event_some(pulse.ctx.EV_HASH, "hdel", k, p, buf, removed)
         if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     }
     .Continue
@@ -883,15 +881,15 @@ fn cmd_hgetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
                 let old = ctx.db.hashes.at[f.id].map.expiry(field) ?? 0i64
                 if old != 0i64 {
                     let _ = ctx.db.hashes.at[f.id].map.clear_expiry(field)
-                    pers_idx.push(j)
+                    pers_idx.push(first + j)
                 }
             } else if exp_kind != 0u8 {
                 if past {
                     let _ = ctx.db.hashes.at[f.id].map.remove(field)
-                    del_idx.push(j)
+                    del_idx.push(first + j)
                 } else {
                     ctx.db.hash_set_field_expiry(f.id, field, target)
-                    set_idx.push(j)
+                    set_idx.push(first + j)
                 }
             }
         } else {
@@ -911,15 +909,15 @@ fn cmd_hgetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
             ctx.prop_i64(target)
             ctx.prop_bulk("FIELDS")
             ctx.prop_i64(set_idx.len().to_i64())
-            for x in 0..set_idx.len() { ctx.prop_bulk(p.arg(buf, first + set_idx[x])) }
-            ctx.event(pulse.ctx.EV_HASH, "hexpire", k)
+            for i in set_idx { ctx.prop_bulk(p.arg(buf, i)) }
+            ctx.event_some(pulse.ctx.EV_HASH, "hexpire", k, p, buf, set_idx)
         }
         if del_idx.len() > 0u64 {
             ctx.prop_array(2u64 + del_idx.len())
             ctx.prop_bulk("HDEL")
             ctx.prop_bulk(k)
-            for x in 0..del_idx.len() { ctx.prop_bulk(p.arg(buf, first + del_idx[x])) }
-            ctx.event(pulse.ctx.EV_HASH, "hdel", k)
+            for i in del_idx { ctx.prop_bulk(p.arg(buf, i)) }
+            ctx.event_some(pulse.ctx.EV_HASH, "hdel", k, p, buf, del_idx)
         }
         if pers_idx.len() > 0u64 {
             ctx.prop_array(4u64 + pers_idx.len())
@@ -927,8 +925,8 @@ fn cmd_hgetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
             ctx.prop_bulk(k)
             ctx.prop_bulk("FIELDS")
             ctx.prop_i64(pers_idx.len().to_i64())
-            for x in 0..pers_idx.len() { ctx.prop_bulk(p.arg(buf, first + pers_idx[x])) }
-            ctx.event(pulse.ctx.EV_HASH, "hpersist", k)
+            for i in pers_idx { ctx.prop_bulk(p.arg(buf, i)) }
+            ctx.event_some(pulse.ctx.EV_HASH, "hpersist", k, p, buf, pers_idx)
         }
         ctx.changed(k)
         if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
@@ -1014,9 +1012,9 @@ fn cmd_hsetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         }
     }
     ctx.changed(k)
-    ctx.event(pulse.ctx.EV_HASH, "hset", k)
-    if exp_kind != 0 && exp_kind != 5 && !past { ctx.event(pulse.ctx.EV_HASH, "hexpire", k) }
-    if past { ctx.event(pulse.ctx.EV_HASH, "hdel", k) }
+    let end = first + count * 2
+    ctx.event_args(pulse.ctx.EV_HASH, "hset", k, p, buf, first, end, 2)
+    if exp_kind != 0 && exp_kind != 5 { ctx.event_args(pulse.ctx.EV_HASH, if past { "hdel" } else { "hexpire" }, k, p, buf, first, end, 2) }
     if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", k) }
     pulse.resp.integer(mut out, 1)
     .Continue
@@ -1085,6 +1083,11 @@ fn cmd_himport_set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
     }
     ctx.changed(k)
     ctx.event(pulse.ctx.EV_HASH, "hset", k)
+    if ctx.hears_fields(pulse.ctx.EV_HASH) {
+        let fields: Vec<Vec<u8>> = []
+        for i in ses.fieldsets[mut_fs].order { fields.push(ses.fieldsets[mut_fs].fields[i].clone()) }
+        ctx.emit_fields(ctx.db.active, "hset", k, fields)
+    }
     pulse.resp.simple(mut out, "OK")
     .Continue
 }

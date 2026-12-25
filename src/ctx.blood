@@ -594,11 +594,19 @@ priv fn Ctx.refresh_notify(mut ctx: Ctx) {
         if c == 'e' { f |= 512u32 }
         if c == 't' { f |= 1024u32 }
         if c == 'm' { f |= EV_MISSED }
+        if c == 'n' { f |= EV_NEW }
+        if c == 'o' { f |= EV_OVER }
+        if c == 'c' { f |= EV_RETYPED }
+        if c == 'S' { f |= SUB_KEY }
+        if c == 'T' { f |= SUB_EVENT }
+        if c == 'I' { f |= SUB_ITEM }
+        if c == 'V' { f |= SUB_BOTH }
         if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 | 512u32 | 1024u32 }
         i += 1
     }
     ctx.notify_flags = f
     ctx.db.tell_misses = f & EV_MISSED != 0
+    ctx.db.tell_new = f & (EV_NEW | EV_OVER | EV_RETYPED) != 0
 }
 
 /// Registers a new connection and returns its session with a fresh id.
@@ -857,14 +865,19 @@ priv fn Ctx.announce_expired(mut ctx: Ctx) {
     for i in 0..gone.len() {
         let e = gone[i]
         let k = e.key.view_of()
-        if e.what == .Missed {
-            ctx.event_in(e.db, EV_MISSED, "keymiss", k)
-            continue
+        match e.what {
+            .Missed => { ctx.event_in(e.db, EV_MISSED, "keymiss", k); continue },
+            .New => { ctx.event_in(e.db, EV_NEW, "new", k); continue },
+            .Over => { ctx.event_in(e.db, EV_OVER, "overwritten", k); continue },
+            .Retyped => { ctx.event_in(e.db, EV_RETYPED, "type_changed", k); continue },
+            _ => {},
         }
         ctx.dirty += 1
         if e.what != .Key {
             ctx.wake(e.db, k)
-            if e.what == .Field { ctx.event_in(e.db, EV_HASH, "hexpired", k) } else { ctx.event_in(e.db, EV_SET, "sexpired", k) }
+            let (class, ev) = if e.what == .Field { (EV_HASH, "hexpired") } else { (EV_SET, "sexpired") }
+            ctx.event_in(e.db, class, ev, k)
+            if ctx.hears_fields(class) { ctx.emit_fields(e.db, ev, k, e.fields) }
             if e.emptied { ctx.event_in(e.db, EV_GENERIC, "del", k) }
         } else {
             if ctx.track.active() { pulse.track.changed(mut ctx, k, ctx.actor, true) }
@@ -891,6 +904,15 @@ pub const EV_EXPIRED: u32 = 256
 pub const EV_EVICTED: u32 = 512
 pub const EV_STREAM: u32 = 1024
 pub const EV_MISSED: u32 = 2048
+pub const EV_NEW: u32 = 4096
+pub const EV_OVER: u32 = 8192
+pub const EV_RETYPED: u32 = 16384
+/// The four channels that name the fields an event is about.
+priv const SUB_KEY: u32 = 65536
+priv const SUB_EVENT: u32 = 131072
+priv const SUB_ITEM: u32 = 262144
+priv const SUB_BOTH: u32 = 524288
+priv const SUBS: u32 = 983040
 
 /// Tells keyspace-event subscribers that `ev` happened to `key`. Costs one test while they are off.
 @inline(always)
@@ -901,6 +923,95 @@ pub fn Ctx.event(mut ctx: Ctx, class: u32, ev: str, key: [u8]) {
 /// Like `event`, for a key in database `db`.
 pub fn Ctx.event_in(mut ctx: Ctx, db: u64, class: u32, ev: str, key: [u8]) {
     if ctx.notify_flags & class != 0 { ctx.emit_event(db, ev, key) }
+}
+
+/// `event` for one about the fields or members in every `step`th of the arguments from `first` to `end`.
+@inline(always)
+pub fn Ctx.event_args(mut ctx: Ctx, class: u32, ev: str, key: [u8], p: pulse.resp.Parser, buf: [u8], first: u64, end: u64, step: u64) {
+    if ctx.notify_flags & class != 0 { ctx.emit_args(ev, key, p, buf, first, end, step) }
+}
+
+@inline(never)
+priv fn Ctx.emit_args(mut ctx: Ctx, ev: str, key: [u8], p: pulse.resp.Parser, buf: [u8], first: u64, end: u64, step: u64) {
+    ctx.emit_event(ctx.db.active, ev, key)
+    if ctx.notify_flags & SUBS == 0 { return }
+    let fields: Vec<Vec<u8>> = []
+    let i = first
+    while i < end {
+        fields.push(p.arg(buf, i).to_vec())
+        i += step
+    }
+    ctx.emit_fields(ctx.db.active, ev, key, fields)
+}
+
+/// `event` for one about the fields or members in the arguments `at`.
+@inline(always)
+pub fn Ctx.event_some(mut ctx: Ctx, class: u32, ev: str, key: [u8], p: pulse.resp.Parser, buf: [u8], at: Vec<u64>) {
+    if ctx.notify_flags & class != 0 { ctx.emit_some(ev, key, p, buf, at) }
+}
+
+@inline(never)
+priv fn Ctx.emit_some(mut ctx: Ctx, ev: str, key: [u8], p: pulse.resp.Parser, buf: [u8], at: Vec<u64>) {
+    ctx.emit_event(ctx.db.active, ev, key)
+    if ctx.notify_flags & SUBS == 0 { return }
+    let fields: Vec<Vec<u8>> = []
+    for i in at { fields.push(p.arg(buf, i).to_vec()) }
+    ctx.emit_fields(ctx.db.active, ev, key, fields)
+}
+
+/// Whether events of `class` are to name fields.
+pub fn Ctx.hears_fields(ctx: Ctx, class: u32) -> bool { ctx.notify_flags & class != 0 && ctx.notify_flags & SUBS != 0 }
+
+/// Tells which fields of `key` the event `ev` was about, which subscribers have heard of.
+pub fn Ctx.emit_fields(mut ctx: Ctx, dbi: u64, ev: str, key: [u8], fields: Vec<Vec<u8>>) {
+    if ctx.topics[CHANNEL].len() + ctx.topics[PATTERN].len() == 0 { return }
+    let f = ctx.notify_flags
+    let list = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        if i > 0 { list.push_byte(',') }
+        push_sized(mut list, fields[i].view_of())
+    }
+    let ch = std.bytes.Bytes.new()
+    let msg = std.bytes.Bytes.new()
+    // A line break ends the key in the name of a field's channel, and a bar ends the event elsewhere.
+    if f & SUB_KEY != 0 {
+        ch.push_str("__subkeyspace@${dbi}__:")
+        ch.push_bytes(key)
+        msg.push_str("$ev|")
+        msg.push_bytes(list.view_of())
+        let _ = Ctx.publish(mut ctx, ch.view_of(), msg.view_of(), false)
+    }
+    if f & SUB_EVENT != 0 {
+        ch.clear()
+        ch.push_str("__subkeyevent@${dbi}__:$ev")
+        msg.clear()
+        push_sized(mut msg, key)
+        msg.push_byte('|')
+        msg.push_bytes(list.view_of())
+        let _ = Ctx.publish(mut ctx, ch.view_of(), msg.view_of(), false)
+    }
+    if f & SUB_ITEM != 0 && std.bytes.find_byte(key, 0, key.len(), '\n') == key.len() {
+        for field in fields {
+            ch.clear()
+            ch.push_str("__subkeyspaceitem@${dbi}__:")
+            ch.push_bytes(key)
+            ch.push_byte('\n')
+            ch.push_bytes(field.view_of())
+            let _ = Ctx.publish(mut ctx, ch.view_of(), std.bytes.of_str(ev), false)
+        }
+    }
+    if f & SUB_BOTH != 0 {
+        ch.clear()
+        ch.push_str("__subkeyspaceevent@${dbi}__:$ev|")
+        ch.push_bytes(key)
+        let _ = Ctx.publish(mut ctx, ch.view_of(), list.view_of(), false)
+    }
+}
+
+priv fn push_sized(mut b: std.bytes.Bytes, text: [u8]) {
+    b.push_u64(text.len())
+    b.push_byte(':')
+    b.push_bytes(text)
 }
 
 priv fn Ctx.emit_event(mut ctx: Ctx, dbi: u64, ev: str, key: [u8]) {

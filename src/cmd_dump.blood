@@ -132,6 +132,7 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
         i += 1
     }
     let exists = ctx.db.look_any(k, now) is .Some(_)
+    let was: Option<pulse.db.Kind> = if ctx.db.tell_new { ctx.db.kind_of(k, now) } else { .None }
     if exists && !replace { return pulse.cmd.fail_with(mut out, "BUSYKEY Target key name already exists.") }
     let at = pulse.cmd.parse_int(p.arg(buf, 2)) ?? return pulse.cmd.reply_not_integer(mut out)
     if at < 0 { return pulse.cmd.fail_with(mut out, "ERR Invalid TTL value, must be >= 0") }
@@ -153,7 +154,11 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
         pulse.resp.simple(mut out, "OK")
         return .Continue
     }
+    // For subscribers it is a new key, which then replaced the old one.
+    let tell = std.mem.replace(mut ctx.db.tell_new, false)
     put(mut ctx, k, move v)
+    ctx.db.tell_new = tell
+    if tell { pulse.db.note_expired(mut ctx.db, k, .New, false, []) }
     if at != 0 { let _ = ctx.db.set_expiry(k, at, now) }
     ctx.changed(k)
     ctx.db.set_access(k, idle, freq, now)
@@ -166,6 +171,7 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
     ctx.prop_bulk(b"REPLACE")
     if at != 0 { ctx.prop_bulk(b"ABSTTL") }
     ctx.event(pulse.ctx.EV_GENERIC, "restore", k)
+    if tell { pulse.cmd_keys.tell_over(mut ctx, ctx.db.active, k, was, now) }
     pulse.resp.simple(mut out, "OK")
     .Continue
 }

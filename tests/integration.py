@@ -1967,6 +1967,59 @@ EXPIRE no 100|DEL s no|UNLINK no|TOUCH s no|RENAME s d|LCS s s2|LCS s no|SUBSTR 
         c.close()
 
 
+@test("events_of_keys", checks=("same",), timeout=60)
+def events_of_keys(ctx):
+    """The keyspace events of many commands, with those for new and replaced keys and for fields, compared with Redis."""
+    lines = """SET q 1|SET q 2|DEL q|SET q 1 GET|SET q 3 KEEPTTL|LPUSH q2 1|SET q2 x|COPY q2 q3|COPY q q3 REPLACE|RENAME q3 q2|RENAME q2 q9|SADD s1 a|SUNIONSTORE q9 s1|SUNIONSTORE q9 s1
+SUNIONSTORE q9 none|SUNIONSTORE q9 none|FLUSHALL|SET a 1|LPUSH b 1|COPY a b REPLACE|LPUSH c 1|RENAME c a|SADD d 1|SORT d STORE a|SORT d STORE d|SORT none STORE d
+ZADD z 1 a|ZUNIONSTORE z 1 z|ZUNIONSTORE a 1 z|ZRANGESTORE a z 0 -1|ZRANGESTORE d z 5 9|MSET a 1 zz 2 b 3|MSETNX a 1 n1 2|MSETNX n1 1 n2 2|GETSET a 5|GETSET z 5
+SETEX a 100 5|PSETEX b1 100000 5|SETNX a 1|SETNX sn 1|INCR a|APPEND a 5|APPEND a2 1|INCRBYFLOAT a 1|INCRBYFLOAT f 1|SETRANGE a 0 b|SETRANGE sr 1 a|SETBIT a 1 1
+SETBIT sb 1 1|FLUSHALL|HSET h a 1|HSET h b 1|HSETNX h2 a 1|HINCRBY h3 a 1|HINCRBYFLOAT h4 a 1|HSETEX h5 EX 100 FIELDS 1 a b|HDEL h a b|HGETDEL h2 FIELDS 1 a
+HEXPIRE h3 100 FIELDS 1 a|HGETEX h3 PERSIST FIELDS 1 a|HEXPIRE h3 0 FIELDS 1 a|FLUSHALL|SADD s 1 2 3|SMOVE s t 1|SMOVE s t 2|SMOVE t s 1|SPOP t 9|SREM s 1 3|SADD i 1
+SINTERSTORE i i|SDIFFSTORE i i i|SET x 1|SADD i 1|SINTERSTORE x i|SMOVE i x 1|FLUSHALL|RPUSH l 1 2 3|LPUSHX no 1|LMOVE l m LEFT LEFT|RPOPLPUSH l l|LPOP m|LTRIM l 5 6
+RPUSH l 1|BLMOVE l k LEFT LEFT 1|LINSERT k BEFORE 1 0|LSET k 0 5|LREM k 0 5|LMPOP 1 k LEFT|FLUSHALL|ZADD z 1 a 2 b|ZINCRBY z2 1 a|ZADD z3 INCR 1 a|ZADD z4 XX 1 a
+GEOADD g 1 1 a|GEOSEARCHSTORE g g FROMMEMBER a BYRADIUS 1 m|GEOSEARCHSTORE g2 g FROMMEMBER a BYRADIUS 1 m|GEORADIUS g 1 1 10 km STORE g3|ZINTERSTORE z 1 z
+ZINTERSTORE nn 1 none|ZPOPMIN z 9|ZREM z2 a|ZREMRANGEBYRANK g 0 -1|FLUSHALL|XADD x 1-1 a 1|XADD x NOMKSTREAM 2-1 a 1|XADD y NOMKSTREAM 2-1 a 1
+XGROUP CREATE xg g $ MKSTREAM|XGROUP CREATE x g 0|XREADGROUP GROUP g c STREAMS x >|XACK x g 1-1|XDEL x 1-1|XTRIM x MAXLEN 0|XGROUP DESTROY x g|XSETID x 5-5|FLUSHALL
+PFADD p 1|PFADD p 1|PFADD p 2|PFMERGE q p|PFMERGE q p|BITOP NOT b p|BITOP NOT b p|BITOP OR b none|BITFIELD f SET u8 0 1|BITFIELD f GET u8 0|BITFIELD f2 GET u8 0
+BITFIELD f INCRBY u8 0 1|FLUSHALL|SET a 1|MOVE a 2|SET a 1|MOVE a 2|SELECT 2|SET b 1|COPY b a DB 0 REPLACE|COPY b zz DB 0|SELECT 0|RENAMENX a a5|EXPIRE a5 100|PERSIST a5
+EXPIRE a5 -1|GETDEL a5|SET a 1|GETEX a EX 100|GETEX a PERSIST|GETDEL a|SET a 5|SET a 1|SET b 2|DEL a|SET a 2|LPUSH c 1|FLUSHDB|SELECT 1|UNLINK a b|SELECT 0
+FLUSHALL|SET k 1|SET k v IFEQ 1|DELEX k IFEQ v|INCREX n BYINT 5 EX 100|MSETEX 2 e1 1 e2 2 EX 10|MSETEX 2 e1 1 e2 2 EX 10|BLESS SET e1 NO-EVICT|SADD ss a|FLUSHALL|SET n 5
+INCREX n BYINT 5|INCREX n BYFLOAT 1.5|INCREX n BYINT 5 EX 5|INCR n|SET e 1|INCRBYFLOAT e 1|GETSET e 3|SETRANGE e 0 1|PFADD p a|SET p x|LPUSH l 1|SET l 1|SETEX l 5 1
+SET l 2 KEEPTTL|SET l 2 EX 5 GET|FLUSHALL|HSET h a 1 b 2|HEXPIRE h 100 FIELDS 2 a a|HPERSIST h FIELDS 2 a a|HGETDEL h FIELDS 2 a a|HEXPIRE h 0 FIELDS 2 b b|HSET h a 1 b 2
+HDEL h a a b|HIMPORT PREPARE fs z y x|HIMPORT SET h fs 1 2 3|HIMPORT SET h fs 1 2 3|SET hh 1|HGETEX h PXAT 1 FIELDS 1 z|FLUSHALL|SADDEX s EX 100 MEMBERS 2 a b
+SADDEX s EX 200 MEMBERS 2 a c|SADDEX s PXAT 9999999999999 MEMBERS 2 a b|SADDEX s PXAT 9999999999999 MEMBERS 3 a b x|SADDEX s KEEPTTL MEMBERS 2 b e|SADDEX s PXAT 1 MEMBERS 3 a c zz|SADDEX s KEEPTTL MEMBERS 1 q|SMOVE s t b|SADD s b|SADD t b|SMOVE s t b|SADD s z|SMOVE s t z
+SEXPIRE t 0 MEMBERS 1 z|SREM t b|SADD t 1 2 3|SEXPIRE t 100 MEMBERS 2 1 2|SMOVE t u 1|SMOVE t u 2|SMOVE t u 3|FLUSHALL|RPUSH a 2 1|RPUSH b 1|SORT a STORE b|RPUSH a 5
+LMOVE a b LEFT RIGHT|SET x 1|GEOADD g 1 1 a|GEORADIUS g 1 1 10 km STORE x|GEORADIUS g 9 1 10 km STORE x|XADD st 1-1 a 1|SET st 1|COPY st x REPLACE|RENAME st st|RENAME x st
+COPY st y|RENAME y y2|SET d2 1|SET d2 2 PXAT 1|SET d3 1 PXAT 1|SET d2 1|EXPIRE d2 0|SETNX d2 5|MSET d2 1 d2 2 d9 1 d9 2|MSETEX 2 d2 1 d2 2 KEEPTTL|SET q 1|SET q 2 NX
+SET q 2 XX|SET q2 1 XX|DELEX q|SETBIT bb 1 0|BITFIELD bf SET u8 0 0|HSETEX hx FNX FIELDS 1 a 1|HSETEX hx FNX FIELDS 1 a 1|SET r 1|XGROUP CREATE xs g 0 MKSTREAM
+XGROUP CREATECONSUMER xs g c|ZADD z1 1 a|ZUNIONSTORE z2 1 z1|ZDIFFSTORE z2 1 z1|ZINCRBY z3 1 a|ZADD z1 GT CH 5 a|ZADD z9 NX 1 a|ZRANGESTORE zz z1 0 -1|SDIFFSTORE zz none
+FLUSHALL|HSET h a 1 b 2 a 3|HSET h a 3|HMSET h a 1 c 2|HSETNX h a 1|HDEL h a zz c a|HSET h x 1 y 2 z 3 w 4 v 5|HEXPIRE h 100 FIELDS 3 x nope y
+HEXPIRE h 100 NX FIELDS 2 x z|HPERSIST h FIELDS 3 x w nope|HGETEX h EX 50 FIELDS 2 x nope|HGETEX h PERSIST FIELDS 2 x w|HGETEX h FIELDS 1 x|HGETDEL h FIELDS 2 x nope
+HSETEX h EX 10 FIELDS 2 y 1 n 2|HSETEX h KEEPTTL FIELDS 1 y 1|HSETEX h PXAT 1 FIELDS 2 y 1 n 2|HEXPIREAT h 1 FIELDS 2 z w|HSET h a 1 b 2 c 3|HSET k~nl f 1
+HSET k~nl g~nh 1 i 2|HINCRBY h c 1|HINCRBYFLOAT h c 1|HGETALL h|DEL h|SADD s a b a|SADD s a c|SREM s a z|SEXPIRE s 100 MEMBERS 1 b|SPERSIST s MEMBERS 1 b|SADD t 1
+SMOVE t s 1|SPOP s 1|SPOP s 9|ZADD z 1 a|RPUSH l 1|HSET h a 1|HSET h b 1|FLUSHALL""".replace("\n", "|").split("|")
+    got = []
+    for srv in (ctx.start_target(), ctx.start_redis()):
+        with ctx.conn(srv) as c, ctx.conn(srv) as l:
+            expect_raw(c, ("CONFIG", "SET", "notify-keyspace-events", "KEAnocmSTIV"), b"+OK\r\n")
+            l.command("PSUBSCRIBE", "__*")
+            # A key and a field that expired but are still there. No sweep comes in between often enough to matter.
+            for line in lines + ["SET late 1 PX 1", "SET late 2", "HSET dying f 1 g 2", "HPEXPIRE dying 1 FIELDS 1 f", "HLEN dying"]:
+                raw, _ = c.command(*[w.replace("~n", "\n") for w in line.split(" ")])
+                if " PX 1" in line or "HPEXPIRE dying" in line:
+                    time.sleep(0.02)
+                c.command("PUBLISH", "__end", "x")
+                seen = []
+                while not seen or b"__end" not in seen[-1]:
+                    seen.append(bytes(l.read_reply_raw()[0]))
+                got.append((line, raw, seen[:-1]))
+    half = len(got) // 2
+    for mine, theirs in zip(got[:half], got[half:]):
+        ctx.check("same", mine == theirs, f"pulse {mine} redis {theirs}")
+    ctx.check("same", sum(len(seen) for _, _, seen in got[:half]) > 500, "too few events")
+
+
 @test("blocking_timeouts", checks=("same",), timeout=60)
 def blocking_timeouts(ctx):
     """Which timeouts the blocking commands take, refuse, or end after a moment, compared with Redis."""

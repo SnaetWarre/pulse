@@ -166,7 +166,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 ## Known limitations
 
 - Arrays, vector sets, Lua, replication, clustering and TLS are not supported yet.
-- Users made with `ACL SETUSER` are gone after a restart, unless the configuration file has them. `aclfile` is not supported.
+- Users made with `ACL SETUSER` are gone after a restart, unless you save them with `ACL SAVE` (with an `aclfile`) or `CONFIG REWRITE`.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
 - The append-only file is never rewritten, so it only grows.
 - The key table shrinks only when three quarters of it are empty, or a quarter when memory is short under `maxmemory`.
@@ -180,7 +180,6 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - A subscriber, or a client with `MONITOR`, that falls more than 32 MiB behind is disconnected.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
-- Inline requests, the kind you type into `nc`, can't contain quotes.
 - Pulse reads only its own append-only files, not Redis's.
 - A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 7.0.15 did the same in our test.
 
