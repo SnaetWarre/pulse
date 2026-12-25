@@ -1,0 +1,524 @@
+/// The form of a `Dict` that is too large to be packed, or that has expiries. Its methods are the
+/// ones of `Dict`, which computes the hash of every key.
+///
+/// Layout: one `entries` array and, past 16 entries, one power-of-two open-addressing slot table
+/// at most 3/4 full. A slot's low 40 bits hold `index + 1` and its top 24 bits hold the top of
+/// the cached 64-bit SipHash, so a probe rejects collisions before touching the entry; deletion
+/// uses backward-shift repair with no tombstones. Up to 16 entries have no slot table and compare
+/// cached hashes linearly. Key and value bytes up to 16 bytes total live inline in the entry
+/// (entries are cache-line aligned, which measured faster than a smaller unaligned entry);
+/// longer ones share one heap allocation. Growth saturates its capacity arithmetic rather than
+/// trapping; entry indexes fit the 40-bit slot field.
+namespace pulse.dict
+
+/// Low 40 bits of a slot: entry index + 1 (0 marks an empty slot).
+priv const INDEX: u64 = 0xff_ffff_ffff
+/// Top 24 bits of a slot: the top bits of the entry's SipHash.
+priv const TAG: u64 = 0xffff_ff00_0000_0000
+/// Largest compact dict: entries up to this count use linear hash comparison only.
+priv const SMALL_MAX: u64 = 16
+/// A dict drops its slot table only when it shrinks to this, so that adding and removing around
+/// `SMALL_MAX` doesn't rebuild the table every time.
+priv const SMALL_AGAIN: u64 = 8
+/// Largest slot count (a power of two); entry indexes stay inside `INDEX`.
+priv const MAX_SLOTS: u64 = 0x0000_0100_0000_0000
+/// Key plus value bytes kept inline in an entry before spilling to a heap allocation.
+priv const INLINE_CAP: u64 = 16
+/// Low 56 bits of `meta`: key length. Top 8 bits: inline byte count (0 on the heap path).
+priv const KLEN_MASK: u64 = 0x00ff_ffff_ffff_ffff
+
+@align(64)
+priv struct Entry {
+    hash: u64
+    meta: u64
+    /// Key followed by value while `blob.len() == 0`.
+    inline: [u8; 16] = [0u8; 16]
+    /// Key followed by value when `total > INLINE_CAP`; empty when `inline` holds them.
+    blob: Vec<u8> = []
+}
+
+@derive(std.Default)
+struct Wide {
+    /// Every entry, in no particular order.
+    entries: Vec<Entry> = []
+    /// Open-addressing table over `entries`: power-of-two long, at most 3/4 full, empty when
+    /// the dict has at most `SMALL_MAX` entries and no explicit reserve raised it.
+    slots: Vec<u64> = []
+    /// Parallel expiry timestamps, present only while `volatile > 0`: `expiries[i]` is entry
+    /// `i`'s expiry in milliseconds, or 0 when it never expires. Empty otherwise.
+    expiries: Vec<i64> = []
+    /// How many entries have a nonzero expiry, so dicts without one touch no expiry storage.
+    volatile: u64 = 0
+    /// The expiries again as (time, key hash), earliest first. An expiry that has since changed
+    /// leaves its old pair behind, which is dropped when it comes to the top.
+    due: std.BinaryHeap<std.Reverse<(i64, u64)>> = std.BinaryHeap.new()
+    /// The memory that the `blob`s take.
+    heap: u64 = 0
+}
+
+/// The memory that the dict takes, without the struct itself.
+fn Wide.size(d: Wide) -> u64 {
+    d.heap + block_size(d.entries.cap() * std.mem.size_of<Entry>()) + block_size(d.slots.cap() * 8)
+        + block_size(d.expiries.cap() * 8) + block_size(d.due.len() * 16)
+}
+
+/// Keys held.
+@inline
+fn Wide.len(d: Wide) -> u64 { d.entries.len() }
+
+/// `[u8]` copied into one exact-size allocation (`[u8].to_vec()` copies byte by byte).
+fn copy_bytes(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    out.push_bytes(s)
+    out
+}
+
+/// `k` followed by `v` in one allocation.
+priv fn join(k: [u8], v: [u8]) -> Vec<u8> {
+    let total = std.u64.saturating_add(k.len(), v.len())
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push_bytes(k)
+    out.push_bytes(v)
+    out
+}
+
+/// Key followed by value bytes of entry `i`, whether inline or on the heap.
+@inline(always)
+priv fn data_at(d: Wide, i: u64) -> [u8] from { d } {
+    if d.entries[i].blob.len() == 0 {
+        let n = d.entries[i].meta >> 56
+        d.entries[i].inline[0..n]
+    } else {
+        d.entries[i].blob.view_of()
+    }
+}
+
+@inline(always)
+priv fn klen_at(d: Wide, i: u64) -> u64 { d.entries[i].meta & KLEN_MASK }
+
+/// The key bytes of entry `i`.
+@inline(always)
+fn key_at(d: Wide, i: u64) -> [u8] from { d } {
+    let n = klen_at(d, i)
+    data_at(d, i)[0..n]
+}
+
+/// The value bytes of entry `i`.
+@inline(always)
+fn value_at(d: Wide, i: u64) -> [u8] from { d } {
+    let n = klen_at(d, i)
+    let data = data_at(d, i)
+    data[n..data.len]
+}
+
+/// Builds an entry from `k` and `v`, inline when they fit in `INLINE_CAP`.
+priv fn make_entry(h: u64, k: [u8], v: [u8]) -> Entry {
+    let klen = k.len()
+    let total = std.u64.saturating_add(klen, v.len())
+    if total <= INLINE_CAP {
+        let bytes: [u8; 16] = [0u8; 16]
+        for i in 0..klen { bytes[i] = k[i] }
+        for i in 0..v.len() { bytes[klen + i] = v[i] }
+        Entry { hash: h, meta: klen | (total << 56), blob: [], inline: bytes }
+    } else {
+        Entry { hash: h, meta: klen, blob: join(k, v), inline: [0u8; 16] }
+    }
+}
+
+/// Whether entry `i`'s key equals `k`.
+@inline(always)
+priv fn key_eq(d: Wide, i: u64, k: [u8]) -> bool {
+    let n = k.len()
+    if klen_at(d, i) != n { return false }
+    if n == 8 {
+        let stored = if d.entries[i].blob.len() == 0 {
+            std.bytes.load_u64_le(d.entries[i].inline[0..8], 0)
+        } else {
+            std.bytes.load_u64_le(d.entries[i].blob.view_of(), 0)
+        }
+        return stored == std.bytes.load_u64_le(k, 0)
+    }
+    if d.entries[i].blob.len() == 0 {
+        d.entries[i].inline[0..n].eq(k)
+    } else {
+        d.entries[i].blob.view_of()[0..n].eq(k)
+    }
+}
+
+/// The entry of `k`, whose hash is `h`.
+@inline(always)
+priv fn seek(d: Wide, k: [u8], h: u64) -> Option<u64> {
+    let cap = d.slots.len()
+    if cap == 0 {
+        let n = d.entries.len()
+        for i in 0..n {
+            if d.entries[i].hash == h && key_eq(d, i, k) { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = cap - 1
+    let s = h & mask
+    loop {
+        let w = d.slots[s]
+        if w == 0 { return .None }
+        if (w ^ h) & TAG == 0 {
+            let i = (w & INDEX) - 1
+            if key_eq(d, i, k) { return .Some(i) }
+        }
+        s = (s + 1) & mask
+    }
+}
+
+/// The slot that points at entry `i` (the table must be nonempty).
+priv fn slot_of(d: Wide, i: u64) -> u64 {
+    let mask = d.slots.len() - 1
+    let s = d.entries[i].hash & mask
+    while d.slots[s] & INDEX != i + 1 { s = (s + 1) & mask }
+    s
+}
+
+priv fn link(mut slots: Vec<u64>, h: u64, i: u64) {
+    let mask = slots.len() - 1
+    let s = h & mask
+    while slots[s] != 0 { s = (s + 1) & mask }
+    slots[s] = (h & TAG) | (i + 1)
+}
+
+/// Smallest power-of-two capacity >= 32 with `need <= cap - cap/4`.
+priv fn slots_for(need: u64) -> u64 {
+    let c: u64 = 32
+    while c < MAX_SLOTS && c - (c >> 2) < need { c = std.u64.saturating_mul(c, 2) }
+    c
+}
+
+priv fn rebuild_slots(mut d: Wide, new_cap: u64) {
+    let slots: Vec<u64> = Vec.filled(new_cap, 0)
+    let n = d.entries.len()
+    for i in 0..n { link(mut slots, d.entries[i].hash, i) }
+    d.slots = move slots
+}
+
+/// Makes room in `slots` for `need` total entries, allocating the first table when `need > 16`.
+priv fn ensure_slots(mut d: Wide, need: u64) {
+    let cap = d.slots.len()
+    if cap != 0 {
+        if need <= cap - (cap >> 2) { return }
+    } else if need <= SMALL_MAX {
+        return
+    }
+    let next = slots_for(need)
+    if next != cap { rebuild_slots(mut d, next) }
+}
+
+/// Sets when entry `i` expires, keeping `expiries` and `volatile` consistent.
+priv fn set_expiry_at(mut d: Wide, i: u64, expire_ms: i64) {
+    if d.expiries.len() == 0 {
+        if expire_ms == 0 { return }
+        d.expiries = Vec.filled(d.entries.len(), 0)
+    }
+    let old = d.expiries[i]
+    if old == expire_ms { return }
+    d.expiries[i] = expire_ms
+    if old == 0 { d.volatile += 1 }
+    if expire_ms == 0 {
+        d.volatile -= 1
+        if d.volatile == 0 { drop_expiries(mut d) } else { trim_due(mut d) }
+        return
+    }
+    d.due.push(std.Reverse.new((expire_ms, d.entries[i].hash)))
+    trim_due(mut d)
+}
+
+/// Frees the last `n` entries of a dict that nobody uses any more. It must not be used after this.
+pub fn Wide.free_some(mut d: Wide, n: u64) {
+    d.slots = []
+    d.volatile = 0
+    drop_expiries(mut d)
+    let len = d.entries.len()
+    d.entries.truncate(if len > n { len - n } else { 0 })
+}
+
+/// Frees the expiry storage once no entry expires.
+priv fn drop_expiries(mut d: Wide) {
+    d.expiries = []
+    d.due = std.BinaryHeap.new()
+}
+
+/// Once most pairs in `due` may be outdated, leaves one for each expiry.
+priv fn trim_due(mut d: Wide) {
+    if d.due.len() < 64 || d.due.len() <= d.volatile * 2 { return }
+    let old = std.mem.replace(mut d.due, std.BinaryHeap.new()).into_vec()
+    let pairs: Vec<(i64, u64)> = Vec.with_capacity(old.len())
+    for r in old { pairs.push(r.value) }
+    pairs.sort_unstable()
+    let kept: Vec<std.Reverse<(i64, u64)>> = Vec.with_capacity(d.volatile)
+    for i in 0..pairs.len() {
+        let (at, h) = pairs[i]
+        if i > 0 && pairs[i - 1].0 == at && pairs[i - 1].1 == h { continue }
+        if expiring_at(d, at, h) is .Some(_) { kept.push(std.Reverse.new((at, h))) }
+    }
+    d.due = std.BinaryHeap.from_vec(move kept)
+}
+
+/// The entry with key hash `h` that expires at `at`, if there still is one.
+priv fn expiring_at(d: Wide, at: i64, h: u64) -> Option<u64> {
+    if d.slots.len() == 0 {
+        for i in 0..d.entries.len() {
+            if d.entries[i].hash == h && d.expiries[i] == at { return .Some(i) }
+        }
+        return .None
+    }
+    let mask = d.slots.len() - 1
+    let s = h & mask
+    while d.slots[s] != 0 {
+        let i = (d.slots[s] & INDEX) - 1
+        if d.entries[i].hash == h && d.expiries[i] == at { return .Some(i) }
+        s = (s + 1) & mask
+    }
+    .None
+}
+
+/// The entry that expires first and its time, dropping outdated pairs on the way to it.
+priv fn first_due(mut d: Wide) -> Option<(i64, u64)> {
+    while d.volatile != 0 {
+        let (at, h) = (d.due.peek_cloned() ?? return .None).value
+        if expiring_at(d, at, h) is .Some(i) { return .Some((at, i)) }
+        let _ = d.due.pop()
+    }
+    .None
+}
+
+/// Replaces the value of entry `i`, keeping its key and expiry.
+priv fn replace_value(mut d: Wide, i: u64, v: [u8]) {
+    let before = d.entries[i].blob.cap()
+    put_value(mut d, i, v)
+    let after = d.entries[i].blob.cap()
+    if after != before { d.heap = d.heap + block_size(after) - block_size(before) }
+}
+
+@inline(always)
+priv fn put_value(mut d: Wide, i: u64, v: [u8]) {
+    let klen = klen_at(d, i)
+    let want = std.u64.saturating_add(klen, v.len())
+    let is_inline = d.entries[i].blob.len() == 0
+    if is_inline && want <= INLINE_CAP {
+        // Key bytes already occupy inline[0..klen]; write the new value after them.
+        for j in 0..v.len() { d.entries[i].inline[klen + j] = v[j] }
+        d.entries[i].meta = klen | (want << 56)
+        return
+    }
+    if want <= INLINE_CAP {
+        // Heap -> inline: gather both parts into a local array, then release the heap blob.
+        let bytes: [u8; 16] = [0u8; 16]
+        {
+            let key = key_at(d, i)
+            for j in 0..klen { bytes[j] = key[j] }
+        }
+        for j in 0..v.len() { bytes[klen + j] = v[j] }
+        d.entries[i].inline = bytes
+        d.entries[i].blob = []
+        d.entries[i].meta = klen | (want << 56)
+        return
+    }
+    if is_inline {
+        // Inline -> heap, one allocation holding key and value.
+        let fresh: Vec<u8> = Vec.with_capacity(want)
+        {
+            let key = key_at(d, i)
+            fresh.push_bytes(key)
+        }
+        fresh.push_bytes(v)
+        d.entries[i].blob = move fresh
+        d.entries[i].meta = klen
+        return
+    }
+    let cap = d.entries[i].blob.cap()
+    if cap > 64 && cap / 4 > want {
+        // Give back the memory of a much longer old value.
+        let fresh = Vec.with_capacity(want)
+        {
+            let key = key_at(d, i)
+            fresh.push_bytes(key)
+        }
+        fresh.push_bytes(v)
+        d.entries[i].blob = move fresh
+        d.entries[i].meta = klen
+        return
+    }
+    d.entries[i].blob.truncate(klen)
+    d.entries[i].blob.push_bytes(v)
+    d.entries[i].meta = klen
+}
+
+/// Removes entry `i`, moving the last entry into the hole. The slot table closes the probe gap
+/// by backward shifting and is dropped once the dict shrinks back to compact size. Returns whether
+/// the dict had become so empty that it gave memory back.
+priv fn remove_at(mut d: Wide, i: u64) -> bool {
+    d.heap -= block_size(d.entries[i].blob.cap())
+    let n = d.entries.len()
+    let last = n - 1
+    if d.expiries.len() != 0 {
+        if d.expiries[i] != 0 { d.volatile -= 1 }
+        if i != last { d.expiries[i] = d.expiries[last] }
+        d.expiries.truncate(last)
+        if d.volatile == 0 { drop_expiries(mut d) }
+    }
+    if last <= SMALL_AGAIN {
+        d.slots = []
+    } else if d.slots.len() != 0 {
+        let cap = d.slots.len()
+        let mask = cap - 1
+        let gap = slot_of(d, i)
+        let s = (gap + 1) & mask
+        while d.slots[s] != 0 {
+            let w = d.slots[s]
+            let home = d.entries[(w & INDEX) - 1].hash & mask
+            if (s + cap - home) & mask >= (s + cap - gap) & mask {
+                d.slots[gap] = w
+                gap = s
+            }
+            s = (s + 1) & mask
+        }
+        d.slots[gap] = 0
+        if i != last {
+            let t = slot_of(d, last)
+            d.slots[t] = (d.slots[t] & TAG) | (i + 1)
+        }
+    }
+    let e = try { d.entries.pop()? } catch { std.NotFound { .. } => return false }
+    if i != last { d.entries[i] = move e }
+    let sparse = d.entries.cap() > 64 && last < d.entries.cap() / 8
+    if sparse { shrink(mut d) }
+    trim_due(mut d)
+    sparse
+}
+
+/// Gives back the memory of a dict that lost most of its entries, leaving room to double.
+priv fn shrink(mut d: Wide) {
+    let n = d.entries.len()
+    let entries: Vec<Entry> = Vec.with_capacity(n * 2)
+    for e in move std.mem.replace(mut d.entries, []) { entries.push(move e) }
+    d.entries = move entries
+    if d.expiries.len() != 0 {
+        let expiries: Vec<i64> = Vec.with_capacity(n * 2)
+        for ms in d.expiries { expiries.push(ms) }
+        d.expiries = move expiries
+    }
+    if d.slots.len() != 0 { rebuild_slots(mut d, slots_for(n * 2)) }
+}
+
+/// Looks up `k` with a precomputed hash `h`.
+@inline(always)
+fn Wide.get_hashed(d: Wide, k: [u8], h: u64) -> Option<[u8]> from { d } {
+    let .Some(i) = seek(d, k, h) else { return .None }
+    .Some(value_at(d, i))
+}
+
+/// Adds `k` with value `v`, using precomputed hash `h`. Returns whether a new key was added.
+fn Wide.set_hashed(mut d: Wide, k: [u8], v: [u8], h: u64) -> bool {
+    let n = d.entries.len()
+    let idx = seek(d, k, h)
+    if idx is .Some(i) {
+        replace_value(mut d, i, v)
+        return false
+    }
+    let need = std.u64.saturating_add(n, 1)
+    if need > SMALL_MAX { ensure_slots(mut d, need) }
+    let e = make_entry(h, k, v)
+    d.heap += block_size(e.blob.cap())
+    d.entries.push(move e)
+    if d.expiries.len() != 0 { d.expiries.push(0) }
+    if d.slots.len() != 0 { link(mut d.slots, h, n) }
+    true
+}
+
+/// Removes entry `i`; requires `i < len`. The last entry takes its place.
+fn Wide.remove_index(mut d: Wide, i: u64) -> bool { remove_at(mut d, i) }
+
+/// The hash of entry `i`'s key, for lookups in any dict made with the same key.
+@inline(always)
+fn Wide.hash_at(d: Wide, i: u64) -> u64 { d.entries[i].hash }
+
+/// The position of the entry of `k`, whose hash is `h`.
+@inline(always)
+fn Wide.index_hashed(d: Wide, k: [u8], h: u64) -> Option<u64> { seek(d, k, h) }
+
+/// The `(key, value)` of entry `i`; requires `i < len`.
+fn Wide.at(d: Wide, i: u64) -> ([u8], [u8]) from { d } {
+    let klen = klen_at(d, i)
+    let data = data_at(d, i)
+    (data[0..klen], data[klen..data.len])
+}
+
+/// Writable view of `k`'s value bytes for same-length in-place replacement.
+fn Wide.value_mut_hashed(mut d: Wide, k: [u8], h: u64) -> Option<[u8]> from { d } {
+    let .Some(i) = seek(d, k, h) else { return .None }
+    let klen = klen_at(d, i)
+    if d.entries[i].blob.len() == 0 {
+        let total = d.entries[i].meta >> 56
+        .Some(d.entries[i].inline[klen..total])
+    } else {
+        let blob: [u8] = d.entries[i].blob.view_of_mut()
+        .Some(blob[klen..blob.len])
+    }
+}
+
+/// Makes room for `additional` more entries.
+fn Wide.reserve(mut d: Wide, additional: u64) {
+    if additional == 0 { return }
+    let target = std.u64.saturating_add(d.entries.len(), additional)
+    ensure_slots(mut d, target)
+    d.entries.reserve(additional)
+    if d.expiries.len() != 0 { d.expiries.reserve(additional) }
+}
+
+/// Allocates the expiry array on first use, then sets entry `i`'s expiry.
+fn Wide.set_expiry_hashed(mut d: Wide, k: [u8], expire_ms: i64, h: u64) -> bool {
+    let .Some(i) = seek(d, k, h) else { return false }
+    set_expiry_at(mut d, i, expire_ms)
+    true
+}
+
+/// Whether any entry has an expiry. Costs one load when no expiry was ever set.
+@inline(always)
+fn Wide.has_expiries(d: Wide) -> bool { d.volatile != 0 }
+
+/// The expiry timestamp of entry `i` in milliseconds, 0 when it never expires.
+fn Wide.expiry_at(d: Wide, i: u64) -> i64 {
+    if d.expiries.len() == 0 { return 0 }
+    d.expiries[i]
+}
+
+/// Earliest nonzero expiry, or `.None` when no entry expires.
+fn Wide.next_expiry(mut d: Wide) -> Option<i64> {
+    let (at, _) = first_due(mut d) ?? return .None
+    .Some(at)
+}
+
+/// Removes up to `budget` expired entries, earliest first, and appends their keys to `out`
+/// (cleared first). `now == 0` disables expiry (AOF replay).
+fn Wide.expire_collect(mut d: Wide, now: i64, budget: u64, mut out: Vec<Vec<u8>>) -> u64 {
+    out.clear()
+    if now == 0 { return 0 }
+    while out.len() < budget {
+        let (at, i) = first_due(mut d) ?? break
+        if at > now { break }
+        out.push(copy_bytes(key_at(d, i)))
+        let _ = remove_at(mut d, i)
+    }
+    out.len()
+}
+
+/// Allocated bytes held by the dict: header, entry/slot/expiry arrays and heap blobs.
+@overflow(wrap)
+fn Wide.bytes_used(d: Wide) -> u64 {
+    let total: u64 = std.mem.size_of<Wide>()
+        + d.entries.cap() * std.mem.size_of<Entry>()
+        + d.slots.cap() * std.mem.size_of<u64>()
+        + d.expiries.cap() * std.mem.size_of<i64>()
+        + d.due.capacity() * 16
+    for i in 0..d.entries.len() {
+        total += d.entries[i].blob.cap()
+    }
+    total
+}

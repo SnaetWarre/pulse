@@ -1337,3 +1337,107 @@ A< WAITAOF 0 1 100 ; PING
 sleep 200
 A< MULTI ; SET k v ; WAIT 1 0 ; WAITAOF 0 1 0 ; EXEC
 A WAITAOF 1 0 0
+
+# What a user may do with commands, keys and channels.
+Z ACL SETUSER u on >p ~a* %R~r* %W~w* &c* +@all -flushall -config|set -debug
+A HELLO 3 AUTH u p
+A< ACL WHOAMI ; GET b ; GET a ; SET a 1 ; SET r 1 ; GET r ; GET w ; SET w 1 ; SET w 1 GET ; COPY a w ; COPY w a ; COPY r a ; COPY a r ; MGET a b ; MSET a 1 r 1 ; DEL r ; EXISTS w ; TYPE w
+A< FLUSHALL ; CONFIG SET a b ; CONFIG GET maxmemory ; DEBUG x ; PUBLISH d x ; PUBLISH c x ; SPUBLISH d x ; SUBSCRIBE d ; PSUBSCRIBE c* ; PSUBSCRIBE c1*
+B AUTH u p
+B< SORT a BY x* ; SORT a GET x* ; SORT a STORE r ; SORT a STORE q ; XREAD STREAMS b 0 ; XREADGROUP GROUP g c STREAMS r > ; LMOVE w a LEFT LEFT ; RENAME r a ; SETRANGE w 0 x ; GETDEL w ; APPEND w x ; INCR w ; STRLEN w ; GEORADIUS a 1 1 1 m STORE r ; ZUNIONSTORE w 1 r ; ZUNIONSTORE r 1 a ; BITOP AND w r ; PFCOUNT w ; LMPOP 2 a b LEFT ; BLPOP b 0
+B< MULTI ; GET b ; GET a ; EXEC ; MULTI ; GET a ; EXEC
+
+# Rights that change between MULTI and EXEC.
+Z ACL SETUSER u on nopass +@all ~* &*
+A AUTH u x
+A< MULTI ; GET a ; PUBLISH a b ; SET k v
+Z ACL SETUSER u resetkeys ~a resetchannels
+A EXEC
+A< MULTI ; ACL DELUSER u ; SET z 1 ; EXEC
+Z GET z
+
+# A blocked client whose rights change, or whose user is deleted.
+Z ACL SETUSER u on nopass +@all ~* &*
+A AUTH u x
+A BLPOP k 0
+Z ACL SETUSER u -blpop
+Z RPUSH k v
+A ECHO e
+Z LRANGE k 0 -1
+B AUTH u x
+B BLMOVE l m LEFT LEFT 0
+Z ACL SETUSER u resetkeys
+Z RPUSH l v
+B ECHO e
+Z LRANGE l 0 -1
+C AUTH u x
+C ECHO e
+Z ACL DELUSER u nobody
+A ECHO e
+
+# A subscriber that may no longer listen is cut off, and one that may is not.
+Z ACL SETUSER u on nopass +@all ~* &a &b*
+A AUTH u x
+B AUTH u x
+A SUBSCRIBE a
+B< SUBSCRIBE a ; PSUBSCRIBE b*
+Z ACL SETUSER u resetchannels &a
+Z PUBLISH a hi
+A PING
+
+# Passwords, and who is logged in.
+A AUTH u x
+A AUTH nobody x
+A HELLO 3 AUTH u bad
+Z ACL SETUSER u on >p +@all
+A AUTH u wrong
+A< AUTH u p ; ACL WHOAMI
+Z CLIENT KILL USER u
+Z CLIENT KILL USER nobody
+B AUTH u p
+Z ACL SETUSER u off
+B PING
+C AUTH u p
+Z ACL SETUSER default >x
+D PING
+Z< PING ; CONFIG GET requirepass
+D< NOPE ; GET ; DEBUG x ; AUTH default x ; PING
+Z< CONFIG SET requirepass y ; ACL GETUSER default ; ACL SETUSER default >yy ; CONFIG GET requirepass ; CONFIG SET requirepass ""
+E PING
+Z ACL SETUSER default off
+F PING
+F AUTH y
+F AUTH default y
+Z ACL SETUSER default on resetpass
+G< PING ; HELLO 3
+Z ACL SETUSER default nopass
+G< AUTH z ; AUTH default z
+Z< ACL SETUSER u reset ; ACL LIST ; ACL DELUSER default
+
+# SORT may only read other keys when the rules that allow it cover every key.
+Z< MSET x:1 9 x:2 3 ; RPUSH a 1 2 ; ACL SETUSER u on nopass ~a +sort +sort_ro (~* +strlen)
+A AUTH u x
+A< SORT a GET x:* ; SORT a BY x:* ; SORT a BY nosort DESC ; SORT_RO a BY nosort ; SORT a BY x:*->f
+Z ACL SETUSER u reset on nopass ~a +@all (%R~* +sort)
+A< SORT a GET x:* ; SORT_RO a GET x:* ; SORT a GET x:* STORE a ; SORT_RO a BY x:*
+
+# Only what a client subscribed to as a user counts when that user changes.
+Z ACL SETUSER u on nopass +@all ~* &foo
+Z ACL SETUSER v on nopass +@all ~* &bar
+A HELLO 3
+A< SUBSCRIBE news ; AUTH u x
+B HELLO 3 AUTH u x
+B< SUBSCRIBE foo ; AUTH v x ; SUBSCRIBE bar
+Z ACL SETUSER u &foo
+Z ACL SETUSER v resetchannels &bar
+B PING
+Z ACL SETUSER u resetchannels
+A PING
+Z ACL DELUSER u v
+A PING
+
+# HELLO wants a client to have logged in, even when that is no longer needed.
+Z CONFIG SET requirepass x
+A PING
+Z CONFIG SET requirepass ""
+A< PING ; HELLO 3 ; HELLO 3 AUTH default x

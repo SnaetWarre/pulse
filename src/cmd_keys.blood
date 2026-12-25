@@ -371,6 +371,11 @@ priv fn sift(mut items: Vec<SortItem>, from: u64, n: u64, text: [u8], keys: [u8]
     items[i] = it
 }
 
+/// Whether the client may read other keys than its own with SORT, or with SORT_RO when not `store`.
+fn reads_all(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], store: bool) -> bool {
+    if ctx.users.all[ses.user] is .Some(u) { u.reads_all(p, buf, if store { pulse.table.C_SORT } else { pulse.table.C_SORT_RO }) } else { false }
+}
+
 fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, allow_store: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     let by: Option<Pattern> = .None
@@ -398,9 +403,11 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         } else if left >= 1 && pulse.cmd.name_is(o, "BY") {
             i += 1
             let pat = pattern_of(p.arg(buf, i))
+            if pat.star < pat.text.len() && !reads_all(ctx, ses, p, buf, allow_store) { return pulse.cmd.fail_with(mut out, "ERR BY option of SORT denied due to insufficient ACL permissions.") }
             if pat.star == pat.text.len() { nosort = true } else { by = .Some(pat) }
         } else if left >= 1 && pulse.cmd.name_is(o, "GET") {
             i += 1
+            if !reads_all(ctx, ses, p, buf, allow_store) { return pulse.cmd.fail_with(mut out, "ERR GET option of SORT denied due to insufficient ACL permissions.") }
             gets.push(pattern_of(p.arg(buf, i)))
         } else {
             return pulse.cmd.reply_syntax(mut out)
@@ -408,8 +415,13 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         i += 1
     }
 
-    let (kind, id) = ctx.db.look_any(p.arg(buf, 1), now) ?? (pulse.db.Kind.List, NO_VALUE)
-    if kind == .Set && pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? is .None { id = NO_VALUE }
+    let (kind, id) = (pulse.db.Kind.List, NO_VALUE)
+    if ctx.db.kind_of(p.arg(buf, 1), now) == .Some(.Set) {
+        if pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? is .Some(f) { kind = .Set; id = f.id }
+    } else if ctx.db.look_any(p.arg(buf, 1), now) is .Some((k, i)) {
+        kind = k
+        id = i
+    }
     let n: u64 = if id == NO_VALUE { 0 } else {
         match kind {
             .List => ctx.db.lists.at[id].items.len(),
@@ -626,11 +638,11 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let past = expire_ms <= now
     if ctx.replay && (!at || past) { return pulse.cmd.reply_syntax(mut out) }
     let k = p.arg(buf, 1)
-    let _ = ctx.db.visit(k, now)
-    let .Some(old) = ctx.db.expiry(k, now) else {
+    let .Some(i) = ctx.db.visit(k, now) else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
+    let old = ctx.db.entries[i].expire_ms
     if nx && old != 0i64 {
         pulse.resp.integer(mut out, 0)
         return .Continue

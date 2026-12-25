@@ -121,7 +121,7 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND` and `CONFIG` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND`, `CONFIG` and `ACL` commands.
 
 - `MIGRATE` is missing.
 - Pulse can't be a replica or have one. `REPLICAOF` and `SLAVEOF` take `NO ONE` only, `PSYNC`, `SYNC` and `REPLCONF` are missing, and `ROLE` always says `master` with offset 0. `WAIT` and `WAITAOF` work as on a Redis server without replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
@@ -143,8 +143,9 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - A command that waits counts in `total_commands_processed` when it begins to wait. In Redis it counts when its wait ends.
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
 - Pulse listens on one IPv4 address, 127.0.0.1 unless told otherwise, and `CONFIG SET` can't change `port` or `bind` while it runs. It takes at most 16,384 databases.
-- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `aclfile`, `unixsocket`, `tls-port`, `user`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default. `CONFIG REWRITE` is missing.
+- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `aclfile`, `unixsocket`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default. `CONFIG REWRITE` is missing.
 - `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
+- Users come from `ACL SETUSER` and from `user` lines in the configuration file. An `aclfile` isn't supported, so `ACL SAVE` and `ACL LOAD` give the error that Redis gives without one, and changes are lost at a restart.
 - With `protected-mode`, clients from other machines get a shorter `DENIED` message.
 - `CONFIG GET dir` keeps symbolic links as they were given.
 - `--port 0` picks a free port. Redis refuses to start.
@@ -179,6 +180,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - The last digit of a distance stored with `STOREDIST` differs in about 1 of 700 cases. A place whose distance is exactly the radius can then be in or out of the reply.
 - The distance between two places within about 100 m of opposite sides of the globe can differ by up to 0.1 m.
 - After a restart, a HyperLogLog value can be packed where it had run lengths, or the other way round, if `hll-sparse-max-bytes` was changed with `CONFIG SET`. Its count is the same.
+- `OBJECT ENCODING` says `embstr` or `int` for a short string that `APPEND`, `SETRANGE`, `SETBIT`, `BITFIELD` or `BITOP` wrote. Redis says `raw`.
 - `OBJECT ENCODING` says `raw` for a short HyperLogLog value whoever wrote it. Redis says `embstr` when `SET` did.
 - `PFMERGE` can split runs of equal registers in other places than Redis. The count is the same.
 - `PFADD` can leave other bytes in a HyperLogLog value that was damaged by hand, for instance with `SETRANGE`.
@@ -189,7 +191,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
 - The largest negative count of `HRANDFIELD`, `SRANDMEMBER` and `ZRANDMEMBER` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
 - `CONFIG SET` accepts only UTF-8 text, also for `requirepass`. It checks a few values less strictly than Redis, such as `cluster-announce-ip` and `repl-backlog-size`, takes one word only for `cluster-slot-stats-enabled` and `oom-score-adj-values`, and never changes `dir` and `dbfilename`.
-- `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it.
+- `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it at startup, and refuses such a number in `CONFIG SET`.
 - `LCS` takes about a bit for each pair of bytes, where Redis takes four bytes, so it can answer where Redis is out of memory.
 - A request whose arguments don't end in `\r\n` is an error, and the connection closes. Redis skips two bytes there without a look at them.
 - `FLUSHDB` and `FLUSHALL` in a transaction drop the event `expired` of a key that ran out earlier in it.

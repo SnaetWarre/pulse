@@ -421,8 +421,12 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         return .None
     }
     let flags = pulse.table.FLAGS[id]
-    if ctx.password_set && !ses.authenticated && flags & pulse.table.FLAG_NO_AUTH == 0 {
+    if pulse.cmd_debug.forbidden(ctx, ses, id) is .Some(why) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(why)) }
+    if ctx.must_log_in(ses) && flags & pulse.table.FLAG_NO_AUTH == 0 {
         return refuse(mut ctx, mut ses, mut out, id, "NOAUTH Authentication required.")
+    }
+    if !ctx.users.is_free(ses.user) && pulse.cmd_acl.denied(mut ctx, ses, p, buf, id) is .Some(r) {
+        return refuse(mut ctx, mut ses, mut out, id, pulse.cmd_acl.no_permission(ctx, ses, id, r).view_of())
     }
     if ses.restricted_pubsub && !allowed_subscribed(id) {
         let b = std.bytes.Bytes.new()
@@ -442,7 +446,6 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     if ses.monitor && (flags & pulse.table.FLAG_READONLY != 0 || writes(id)) {
         return refuse(mut ctx, mut ses, mut out, id, "ERR Replica can't interact with the keyspace")
     }
-    if pulse.cmd_debug.forbidden(ctx, ses, id) is .Some(why) { return refuse(mut ctx, mut ses, mut out, id, std.bytes.of_str(why)) }
     if ctx.pause_until_ms != 0 && !ses.retrying && (ctx.pause_all || writes(id) || id == pulse.table.C_EXEC && ses.multi_writes) {
         ctx.postpone(mut ses)
         return .None
@@ -527,11 +530,11 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     act
 }
 
-/// Whether nothing about the client or the server changes how a command runs: no MULTI, password,
-/// subscriptions, CLIENT REPLY, NO-TOUCH or TRACKING setting, or pause.
+/// Whether nothing about the client or the server changes how a command runs: no MULTI, login or
+/// permission to check, subscriptions, CLIENT REPLY, NO-TOUCH or TRACKING setting, or pause.
 pub fn is_plain(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session) -> bool {
     !ses.multi && !ses.no_touch && !ses.tracking && ses.reply_mode == 0 && ses.skip_replies == 0 && !ses.restricted_pubsub
-        && !ctx.password_set && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0
+        && !ctx.must_log_in(ses) && ctx.users.is_free(ses.user) && !ctx.loading && ctx.pause_until_ms == 0 && ctx.monitors.len() == 0
 }
 
 /// Runs one request of a client. `plain` is what `is_plain` says, kept up to date for the next one:
@@ -577,6 +580,12 @@ fn resolve(p: pulse.resp.Parser, buf: [u8]) -> Option<u64> {
 /// Runs one queued command inside EXEC.
 pub fn dispatch_queued(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Action {
     let .Some(id) = resolve(p, buf) else { return .Continue }
+    if !ctx.users.is_free(ses.user) && pulse.cmd_acl.denied(mut ctx, ses, p, buf, id) is .Some(r) {
+        pulse.cmd_acl.refuse_queued(mut out, r)
+        ctx.stats.counts[id].rejected += 1
+        pulse.stats.note_error(mut ctx, out.view_of())
+        return .Continue
+    }
     timed(mut ctx, mut ses, p, buf, now, mut out, id)
 }
 

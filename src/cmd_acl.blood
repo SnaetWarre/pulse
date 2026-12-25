@@ -1,30 +1,411 @@
-/// AUTH and ACL commands.
+/// AUTH and the ACL commands. The rules themselves are in `acl.blood`.
 namespace pulse.cmd_acl
 
 pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> Option<pulse.cmd.Action> fails { pulse.db.WrongType } {
     .Some(match id {
         pulse.table.C_AUTH => cmd_auth(mut ctx, mut ses, p, buf, now, mut out),
+        pulse.table.C_ACL_SETUSER => setuser(mut ctx, ses, p, buf, mut out),
+        pulse.table.C_ACL_DELUSER => deluser(mut ctx, ses, p, buf, mut out),
+        pulse.table.C_ACL_GETUSER => getuser(ctx, ses, p, buf, mut out),
+        pulse.table.C_ACL_LIST => list(ctx, true, mut out),
+        pulse.table.C_ACL_USERS => list(ctx, false, mut out),
+        pulse.table.C_ACL_WHOAMI => {
+            if ctx.users.all[ses.user] is .Some(u) { pulse.resp.bulk(mut out, u.name.view_of()) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+            .Continue
+        },
+        pulse.table.C_ACL_CAT => cat(p, buf, mut out),
+        pulse.table.C_ACL_DRYRUN => dryrun(ctx, p, buf, mut out),
+        pulse.table.C_ACL_GENPASS => genpass(mut ctx, p, buf, mut out),
+        pulse.table.C_ACL_LOG => show_log(mut ctx, ses, p, buf, mut out),
+        pulse.table.C_ACL_SAVE | pulse.table.C_ACL_LOAD => pulse.cmd.fail_with(mut out, "ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration."),
+        pulse.table.C_ACL_HELP => pulse.cmd.reply_lines(mut out, HELP),
         _ => return .None,
     })
 }
 
-/// Whether these are the name and password of a user. Without a password set, any will do.
-pub fn may_log_in(ctx: pulse.ctx.Ctx, user: [u8], pass: [u8]) -> bool {
-    user.eq(b"default") && (!ctx.password_set || pulse.ctx.bytes_eq_str(pass, ctx.requirepass))
+pub const WRONG_PASSWORD: str = "WRONGPASS invalid username-password pair or user is disabled."
+
+/// Logs the client in if these are the name and password of a user. `with` is the command it used.
+pub fn log_in(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, user: [u8], pass: [u8], with: [u8]) -> bool {
+    if ctx.users.find(user) is .Some(at) {
+        if ctx.users.accepts(at, pass) {
+            ctx.log_in(mut ses, at)
+            return true
+        }
+    }
+    note(mut ctx, ses, .Auth, with, user)
+    false
 }
 
 fn cmd_auth(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc > 3u64 { return pulse.cmd.reply_syntax(mut out) }
-    let user: [u8] = if argc == 3u64 { p.arg(buf, 1) } else { b"default" }
-    let pass: [u8] = if argc == 3u64 { p.arg(buf, 2) } else { p.arg(buf, 1) }
-    if argc == 2u64 && !ctx.password_set {
+    if argc == 2u64 && ctx.users.all[0] is .Some(u) && u.nopass {
         return pulse.cmd.fail_with(mut out, "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
     }
-    if !may_log_in(ctx, user, pass) {
-        return pulse.cmd.fail_with(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
+    let user: [u8] = if argc == 3u64 { p.arg(buf, 1) } else { b"default" }
+    if !log_in(mut ctx, mut ses, user, p.arg(buf, argc - 1), p.arg(buf, 0)) {
+        return pulse.cmd.fail_with(mut out, WRONG_PASSWORD)
     }
-    ses.authenticated = true
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
+
+// ---------------------------------------------------------------------------
+// Refusals
+
+/// Why the client may not run this command, if so. That goes to ACL LOG.
+@inline(never)
+pub fn denied(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64) -> Option<pulse.acl.Refusal> {
+    let r = if ctx.users.all[ses.user] is .Some(u) { u.refuses(p, buf, 0, id) ?? return .None } else { pulse.acl.Refusal { why: .Command, at: 0 } }
+    let name = pulse.table.COMMANDS[id].name.clone()
+    let user: Vec<u8> = if ctx.users.all[ses.user] is .Some(u) { u.name.clone() } else { b"(unpriv)".to_vec() }
+    let whole: [u8] = std.bytes.of_str(name)
+    let object: [u8] = if r.why == .Command { whole } else { p.arg(buf, r.at) }
+    note(mut ctx, ses, r.why, object, user.view_of())
+    .Some(r)
+}
+
+/// The error for a command that isn't allowed.
+pub fn no_permission(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, id: u64, r: pulse.acl.Refusal) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    match r.why {
+        .Key => b.push_str("NOPERM No permissions to access a key"),
+        .Channel => b.push_str("NOPERM No permissions to access a channel"),
+        _ => {
+            b.push_str("NOPERM User ")
+            if ctx.users.all[ses.user] is .Some(u) { pulse.cmd.push_cstr(mut b, u.name.view_of()) }
+            b.push_str(" has no permissions to run the '${pulse.table.COMMANDS[id].name}' command")
+        },
+    }
+    b.into_vec()
+}
+
+/// The error for a command in MULTI that was allowed when it was sent.
+pub fn refuse_queued(mut out: std.bytes.Bytes, r: pulse.acl.Refusal) {
+    let why = match r.why {
+        .Key => "no permission to touch the specified keys",
+        .Channel => "no permission to access one of the channels used as arguments",
+        _ => "no permission to execute the command or subcommand",
+    }
+    let _ = pulse.cmd.fail_with(mut out, std.bytes.of_str("NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: $why"))
+}
+
+/// How long a refusal counts with an earlier one like it.
+const SAME_MS: i64 = 60_000
+
+/// Adds a refusal to ACL LOG.
+fn note(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, why: pulse.acl.Reason, object: [u8], user: [u8]) {
+    ctx.users.refused[match why { .Command => 0u64, .Key => 1, .Channel => 2, .Auth => 3 }] += 1
+    trim_log(mut ctx)
+    if ctx.config_u64(b"acllog-max-len") == 0 { return }
+    let context = if ses.multi || ses.in_exec { "multi" } else { "toplevel" }
+    ctx.note(ses, false)
+    let line = std.bytes.Bytes.new()
+    pulse.cmd_conn.client_line(mut line, ctx, ses.slot)
+    line.truncate(line.len() - 1)
+    let now = ctx.now_ms
+    let at: u64 = 0
+    while at < ctx.users.log.len() {
+        let e = ctx.users.log[at]
+        if e.why == why && e.context == context && now - e.updated_ms <= SAME_MS && e.object.view_of().eq(object) && e.user.view_of().eq(user) { break }
+        at += 1
+    }
+    let id = ctx.users.next_entry
+    let entry: Option<pulse.acl.Entry> = if at < ctx.users.log.len() { ctx.users.log.try_remove(at) } else { .None }
+    if entry is .None { ctx.users.next_entry += 1 }
+    let e = entry ?? pulse.acl.Entry { id, count: 0, why, context, object: object.to_vec(), user: user.to_vec(), created_ms: now, updated_ms: now, client: [] }
+    e.count += 1
+    e.updated_ms = now
+    e.client = line.into_vec()
+    ctx.users.log.push(move e)
+    trim_log(mut ctx)
+}
+
+fn trim_log(mut ctx: pulse.ctx.Ctx) {
+    let most = ctx.config_u64(b"acllog-max-len")
+    while ctx.users.log.len() > most { let _ = ctx.users.log.try_remove(0) }
+}
+
+fn show_log(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() > 3 { return pulse.cmd.reply_sub_shape(mut out, p, buf) }
+    let count: i64 = 10
+    if p.argc() == 3 {
+        if pulse.cmd.name_is(p.arg(buf, 2), "RESET") {
+            ctx.users.log.clear()
+            pulse.resp.simple(mut out, "OK")
+            return .Continue
+        }
+        count = pulse.cmd.parse_int(p.arg(buf, 2)) ?? return pulse.cmd.reply_not_integer(mut out)
+    }
+    let all = ctx.users.log.len()
+    let n = if count < 0 { 0 } else { pulse.cmd.least(count.to_u64(), all) }
+    pulse.resp.array(mut out, n)
+    for i in 0..n {
+        let e = ctx.users.log[all - 1 - i]
+        pulse.resp.map(mut out, ses.resp, 10)
+        pulse.resp.bulk(mut out, "count")
+        pulse.resp.integer(mut out, e.count.to_i64())
+        for (name, value) in [("reason", match e.why { .Command => "command", .Key => "key", .Channel => "channel", .Auth => "auth" }), ("context", e.context)] {
+            pulse.resp.bulk_str(mut out, name)
+            pulse.resp.bulk_str(mut out, value)
+        }
+        pulse.resp.bulk(mut out, "object")
+        pulse.resp.bulk(mut out, e.object.view_of())
+        pulse.resp.bulk(mut out, "username")
+        pulse.resp.bulk(mut out, e.user.view_of())
+        pulse.resp.bulk(mut out, "age-seconds")
+        pulse.resp.double(mut out, ses.resp, std.bytes.of_str(pulse.num.format_double((ctx.now_ms - e.created_ms).to_f64() / 1000.0)))
+        pulse.resp.bulk(mut out, "client-info")
+        pulse.resp.bulk(mut out, e.client.view_of())
+        for (name, value) in [("entry-id", e.id.to_i64()), ("timestamp-created", e.created_ms), ("timestamp-last-updated", e.updated_ms)] {
+            pulse.resp.bulk_str(mut out, name)
+            pulse.resp.integer(mut out, value)
+        }
+    }
+    .Continue
+}
+
+// ---------------------------------------------------------------------------
+// Users
+
+fn open_channels(ctx: pulse.ctx.Ctx) -> bool { (ctx.config_get(b"acl-pubsub-default") ?? "") == "allchannels" }
+
+/// Makes what a line `user <name> <rule>…` of the configuration says, or tells what is wrong with it.
+/// Such a user starts from nothing, `default` too.
+pub fn declared(words: Vec<Vec<u8>>, open: bool) -> Result<pulse.acl.User, str> {
+    let name = words[1].view_of()
+    if !good_name(name) { return .Err("Spaces not allowed in ACL usernames") }
+    let u = pulse.acl.fresh(name, open)
+    let rules: Vec<Vec<u8>> = []
+    for i in 2..words.len() { rules.push(words[i].clone()) }
+    let joined = try { pulse.acl.joined(rules)? } catch { pulse.acl.Unmatched { .. } => return .Err("Unmatched parenthesis in selector definition.") }
+    for rule in joined { if u.rule(rule.view_of(), open) is .Some(why) { return .Err(why) } }
+    u.settle()
+    .Ok(move u)
+}
+
+/// Adds the users of the configuration when the server starts.
+pub fn add_declared(mut ctx: pulse.ctx.Ctx, users: Vec<Vec<Vec<u8>>>) {
+    let open = open_channels(ctx)
+    for words in users {
+        if declared(words, open) is .Ok(u) { ctx.users.put(move u, []) }
+    }
+}
+
+fn good_name(name: [u8]) -> bool {
+    for c in name { if c == 0 || c == ' ' || c >= 9 && c <= 13 { return false } }
+    true
+}
+
+fn setuser(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let name = p.arg(buf, 2)
+    if !good_name(name) { return pulse.cmd.fail_with(mut out, "ERR Usernames can't contain spaces or null characters") }
+    let words: Vec<Vec<u8>> = []
+    for i in 3..p.argc() { words.push(p.arg(buf, i).to_vec()) }
+    let b = std.bytes.Bytes.new()
+    let rules = try { pulse.acl.joined(words)? } catch {
+        pulse.acl.Unmatched { word } => {
+            b.push_str("ERR Unmatched parenthesis in acl selector starting at '")
+            pulse.cmd.push_cstr(mut b, word.view_of())
+            b.push_str("'.")
+            return pulse.cmd.fail_with(mut out, b.view_of())
+        },
+    }
+    let open = open_channels(ctx)
+    // The rules take effect together or not at all.
+    let u = if ctx.users.find(name) is .Some(at) { ctx.users.duplicate(at) } else { pulse.acl.fresh(name, open) }
+    for rule in rules {
+        if u.rule(rule.view_of(), open) is .Some(why) {
+            b.push_str("ERR Error in ACL SETUSER modifier '")
+            pulse.cmd.push_cstr(mut b, rule.view_of())
+            b.push_str("': $why")
+            return pulse.cmd.fail_with(mut out, b.view_of())
+        }
+    }
+    u.settle()
+    let busy: Vec<u64> = []
+    if ctx.users.has_gaps() { for c in ctx.clients { if c.id != 0 && ctx.users.all[c.user] is .None { busy.push(c.user) } } }
+    ctx.users.put(move u, busy)
+    pulse.resp.simple(mut out, "OK")
+    let at = ctx.users.find(name) ?? return .Continue
+    let me = false
+    for i in 1..ctx.clients.len() {
+        if ctx.clients[i].id == 0 || hears_only_allowed(ctx, i, at) { continue }
+        if ctx.clients[i].id == ses.id { me = true } else { ctx.kill(i) }
+    }
+    if me { .Close } else { .Continue }
+}
+
+/// Whether the user in place `at` may have the subscriptions that the client in `slot` made as that
+/// user. Those from before it logged in, or from another user, don't matter.
+fn hears_only_allowed(ctx: pulse.ctx.Ctx, slot: u64, at: u64) -> bool {
+    let .Some(u) = ctx.users.all[at] else { return true }
+    for kind in [pulse.ctx.CHANNEL, pulse.ctx.PATTERN, pulse.ctx.SHARD] {
+        for name in ctx.subs_made_by(slot, kind, at) { if !u.may_hear(name.view_of(), kind == pulse.ctx.PATTERN) { return false } }
+    }
+    true
+}
+
+fn deluser(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let n: i64 = 0
+    let me = false
+    for i in 2..p.argc() { if p.arg(buf, i).eq(b"default") { return pulse.cmd.fail_with(mut out, "ERR The 'default' user cannot be removed") } }
+    for i in 2..p.argc() {
+        let at = ctx.users.find(p.arg(buf, i)) ?? continue
+        ctx.users.delete(at)
+        n += 1
+        for c in 1..ctx.clients.len() {
+            if ctx.clients[c].id == 0 || ctx.clients[c].user != at && !ctx.heard_as(c, at) { continue }
+            if ctx.clients[c].id == ses.id { me = true } else { ctx.kill(c) }
+        }
+    }
+    pulse.resp.integer(mut out, n)
+    if me { .Close } else { .Continue }
+}
+
+fn getuser(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if ctx.users.find(p.arg(buf, 2)) is .Some(at) && ctx.users.all[at] is .Some(u) {
+        pulse.resp.map(mut out, ses.resp, 6)
+        pulse.resp.bulk(mut out, "flags")
+        pulse.resp.set(mut out, ses.resp, if u.nopass { 3 } else { 2 })
+        pulse.resp.bulk(mut out, if u.on { "on" } else { "off" })
+        if u.nopass { pulse.resp.bulk(mut out, "nopass") }
+        pulse.resp.bulk(mut out, if u.skip_sanitize { "skip-sanitize-payload" } else { "sanitize-payload" })
+        pulse.resp.bulk(mut out, "passwords")
+        pulse.resp.array(mut out, u.passwords.len())
+        for one in u.passwords { pulse.resp.bulk(mut out, one.view_of()) }
+        u.permits[0].reply(mut out)
+        pulse.resp.bulk(mut out, "selectors")
+        pulse.resp.array(mut out, u.permits.len() - 1)
+        for i in 1..u.permits.len() {
+            pulse.resp.map(mut out, ses.resp, 3)
+            u.permits[i].reply(mut out)
+        }
+    } else { pulse.resp.null(mut out, ses.resp) }
+    .Continue
+}
+
+/// ACL LIST, or ACL USERS when not `whole`: by name.
+fn list(ctx: pulse.ctx.Ctx, whole: bool, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let lines: Vec<(Vec<u8>, Vec<u8>)> = []
+    for one in ctx.users.all {
+        let .Some(u) = one else { continue }
+        let b = std.bytes.Bytes.new()
+        if whole { u.push_line(mut b) } else { b.push_bytes(u.name.view_of()) }
+        lines.push((u.name.clone(), b.into_vec()))
+    }
+    lines.sort_by(|a: (Vec<u8>, Vec<u8>), b: (Vec<u8>, Vec<u8>)| -> std.Ordering { a.0.cmp(b.0) })
+    pulse.resp.array(mut out, lines.len())
+    for (_, line) in lines { pulse.resp.bulk(mut out, line.view_of()) }
+    .Continue
+}
+
+/// In the order of Redis.
+const CATEGORIES: [str; 22] = [
+    "keyspace", "read", "write", "set", "sortedset", "list", "hash", "string", "array", "bitmap", "hyperloglog",
+    "geo", "stream", "pubsub", "admin", "fast", "slow", "blocking", "dangerous", "connection", "transaction", "scripting",
+]
+
+fn cat(p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() > 3 { return pulse.cmd.reply_sub_shape(mut out, p, buf) }
+    if p.argc() == 2 {
+        pulse.resp.array(mut out, CATEGORIES.len)
+        for name in CATEGORIES { pulse.resp.bulk_str(mut out, name) }
+        return .Continue
+    }
+    let .Some(bit) = pulse.acl.category(p.arg(buf, 2)) else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("ERR Unknown category '")
+        pulse.cmd.push_cstr(mut b, p.arg(buf, 2))
+        b.push_byte('\'')
+        return pulse.cmd.fail_with(mut out, b.view_of())
+    }
+    let ids: Vec<u64> = []
+    for id in 0..pulse.table.TOTAL_COUNT { if pulse.table.COMMANDS[id].acl >> bit.to_u32() & 1 != 0 { ids.push(id) } }
+    pulse.resp.array(mut out, ids.len())
+    for id in ids { pulse.resp.bulk_str(mut out, pulse.table.COMMANDS[id].name) }
+    .Continue
+}
+
+fn dryrun(ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let b = std.bytes.Bytes.new()
+    let .Some(at) = ctx.users.find(p.arg(buf, 2)) else {
+        b.push_str("ERR User '")
+        pulse.cmd.push_cstr(mut b, p.arg(buf, 2))
+        b.push_str("' not found")
+        return pulse.cmd.fail_with(mut out, b.view_of())
+    }
+    let .Some(id) = pulse.cmd_server.resolve_command(p, buf, 3) else {
+        b.push_str("ERR Command '")
+        pulse.cmd.push_cstr(mut b, p.arg(buf, 3))
+        b.push_str("' not found")
+        return pulse.cmd.fail_with(mut out, b.view_of())
+    }
+    let c = pulse.table.COMMANDS[id]
+    if !pulse.cmd_server.arity_ok(c.arity, p.argc() - 3) { return pulse.cmd.reply_arity(mut out, c.name) }
+    let refusal: Option<pulse.acl.Refusal> = if ctx.users.all[at] is .Some(u) { u.refuses(p, buf, 3, id) } else { .None }
+    let .Some(r) = refusal else {
+        pulse.resp.simple(mut out, "OK")
+        return .Continue
+    }
+    b.push_str("User ")
+    b.push_bytes(p.arg(buf, 2))
+    if r.why == .Command { b.push_str(" has no permissions to run the '${c.name}' command") } else {
+        b.push_str(" has no permissions to access the '")
+        b.push_bytes(p.arg(buf, r.at))
+        b.push_str(if r.why == .Key { "' key" } else { "' channel" })
+    }
+    pulse.resp.bulk(mut out, b.view_of())
+    .Continue
+}
+
+fn genpass(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    if p.argc() > 3 { return pulse.cmd.reply_sub_shape(mut out, p, buf) }
+    let bits: i64 = 256
+    if p.argc() == 3 { bits = pulse.cmd.parse_int(p.arg(buf, 2)) ?? return pulse.cmd.reply_not_integer(mut out) }
+    if bits <= 0 || bits > 4096 { return pulse.cmd.fail_with(mut out, "ERR ACL GENPASS argument must be the number of bits for the output password, a positive number up to 4096") }
+    let digits = (bits.to_u64() + 3) / 4
+    // Each block is a keyed hash of a number that is never used twice, so nobody can guess one from another.
+    let b = std.bytes.Bytes.new()
+    while b.len() < digits {
+        ctx.secrets_made += 1
+        let n: [u8; 8] = [0; 8]
+        std.bytes.store_u64_le_slice(mut n, 0, ctx.secrets_made)
+        pulse.acl.push_hex(mut b, std.crypto.hmac_sha256(ctx.secret, n))
+    }
+    pulse.resp.bulk(mut out, b.view_of()[0..digits])
+    .Continue
+}
+
+const HELP: [str; 29] = [
+    "ACL <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "CAT [<category>]",
+    "    List all commands that belong to <category>, or all command categories",
+    "    when no category is specified.",
+    "DELUSER <username> [<username> ...]",
+    "    Delete a list of users.",
+    "DRYRUN <username> <command> [<arg> ...]",
+    "    Returns whether the user can execute the given command without executing the command.",
+    "GETUSER <username>",
+    "    Get the user's details.",
+    "GENPASS [<bits>]",
+    "    Generate a secure 256-bit user password. The optional `bits` argument can",
+    "    be used to specify a different size.",
+    "LIST",
+    "    Show users details in config file format.",
+    "LOAD",
+    "    Reload users from the ACL file.",
+    "LOG [<count> | RESET]",
+    "    Show the ACL log entries.",
+    "SAVE",
+    "    Save the current config to the ACL file.",
+    "SETUSER <username> <attribute> [<attribute> ...]",
+    "    Create or modify a user with the specified attributes.",
+    "USERS",
+    "    List all the registered usernames.",
+    "WHOAMI",
+    "    Return the current connection username.",
+    "HELP",
+    "    Print this help.",
+]
