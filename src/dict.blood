@@ -597,7 +597,8 @@ pub fn Dict.free_some(mut d: Dict, n: u64) {
     d.slots = []
     d.volatile = 0
     drop_expiries(mut d)
-    d.entries.truncate(d.entries.len() - pulse.cmd.least(n, d.entries.len()))
+    let len = d.entries.len()
+    d.entries.truncate(if len > n { len - n } else { 0 })
 }
 
 /// Makes room for `additional` more entries.
