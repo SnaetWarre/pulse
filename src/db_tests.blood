@@ -958,3 +958,186 @@ test "copy duplicates set, sorted set and stream values" {
     let .Some(ev) = db.streams.at[fst2.id].entry(pulse.stream.Id.new(1u64, 1u64)) else { assert false; return }
     assert ev.field_count() == 1u64
 }
+
+/// Adds keys `prefix` 0 to `n`, all with the same expiry.
+priv fn add_keys(mut db: Db, prefix: u8, n: u64, expire_ms: i64) {
+    for i in 0..n {
+        let key: Vec<u8> = [prefix]
+        key.push_u64(i)
+        db.set(key, b"v", expire_ms)
+    }
+}
+
+/// Calls `tend` until it has nothing more to do, and returns how often that was.
+priv fn tend_all(mut db: Db, now: i64) -> u64 {
+    let calls: u64 = 1
+    while db.tend(now, 100) && calls < 100_000 { calls += 1 }
+    calls
+}
+
+test "tend removes expired keys in steps and only looks when some can be due" {
+    let db = fresh()
+    // Not a multiple of what one step looks at.
+    add_keys(mut db, 'l', 5000, 9000)
+    add_keys(mut db, 'e', 3001, 1000)
+    let calls = tend_all(mut db, 999)
+    assert db.len() == 8001
+    assert db.due.soonest == 1000
+    assert !db.due.busy
+    // A round that found nothing gives the next one half a second of rest.
+    assert !db.tend(1000, 100)
+    assert db.len() == 8001
+    assert db.tend(1499, 100)
+    assert db.len() > 5000
+    calls = tend_all(mut db, 1499)
+    // One step looks at 1024 entries, and a call ends after the step that used up the budget.
+    assert calls >= 3
+    assert db.len() == 5000
+    assert db.volatile == 5000
+    assert db.due.soonest == 9000
+
+    // An earlier expiry, new or changed, brings the next look forward.
+    db.set(b"soon", b"v", 2000)
+    assert db.due.soonest == 2000
+    assert db.set_expiry(b"l7", 1500, 1499)
+    assert db.due.soonest == 1500
+    let _ = tend_all(mut db, 1500)
+    assert db.len() == 5000
+    // That round removed one key of 5001, so the next one waits half a second.
+    db.set(b"sooner", b"v", 1600)
+    let _ = tend_all(mut db, 1999)
+    assert db.len() == 5001
+    let _ = tend_all(mut db, 2000)
+    assert db.len() == 4999
+    // Set back, the clock must not keep a rest going.
+    db.due.rest = 1_000_000
+    let _ = tend_all(mut db, 9000)
+    assert db.len() == 0
+    assert db.volatile == 0
+}
+
+test "tend finds a key that a removal moved behind the cursor" {
+    let db = fresh()
+    add_keys(mut db, 'a', 3000, 0)
+    db.set(b"last", b"v", 5000)
+    // One step, which leaves the cursor past the first key.
+    assert db.tend(1000, 1)
+    assert db.cursor > 0
+    assert db.remove(b"a0", 1000)
+    let _ = tend_all(mut db, 1000)
+    assert db.due.soonest <= 5000
+    let _ = tend_all(mut db, 5000)
+    assert db.volatile == 0
+    assert db.len() == 2999
+}
+
+test "tend finishes a round when the keys ahead of the cursor are gone" {
+    let db = fresh()
+    add_keys(mut db, 'a', 3000, 7000)
+    assert db.tend(1000, 1)
+    for i in 100..3000u64 {
+        let key: Vec<u8> = ['a']
+        key.push_u64(i)
+        assert db.remove(key, 1000)
+    }
+    let _ = tend_all(mut db, 1000)
+    let _ = tend_all(mut db, 7000)
+    assert db.len() == 0
+}
+
+test "tend works through every database" {
+    let db = fresh()
+    add_keys(mut db, 'a', 2500, 1000)
+    assert db.use_db(3)
+    add_keys(mut db, 'b', 2500, 1000)
+    db.set(b"stays", b"v", 0)
+    assert db.use_db(1)
+    let _ = tend_all(mut db, 1000)
+    assert db.active == 1
+    assert db.use_db(0)
+    assert db.len() == 0
+    assert db.use_db(3)
+    assert db.len() == 1
+}
+
+test "tend leaves the same keys as looking at all of them" (seed: u64) {
+    let db = fresh()
+    let ends: Map<u64, i64> = Map.new()
+    let rng = seed | 1
+    let now: i64 = 1000
+    for _step in 0..4000u64 {
+        let n = roll(mut rng, 3000)
+        let key: Vec<u8> = []
+        key.push_u64(n)
+        if roll(mut rng, 4) == 0 {
+            let _ = db.remove(key, now)
+            let _ = ends.remove(n)
+        } else {
+            let end: i64 = if roll(mut rng, 2) == 0 { now + 1 + roll(mut rng, 3000).to_i64() } else { 0 }
+            db.set(key, b"v", end)
+            let _ = ends.insert(n, end)
+        }
+        if roll(mut rng, 8) == 0 {
+            now += roll(mut rng, 30).to_i64()
+            let _ = db.tend(now, 1)
+        }
+    }
+    // Past every rest, a full round leaves nothing that is due.
+    now += 501
+    let _ = tend_all(mut db, now)
+    let _ = tend_all(mut db, now + 501)
+    let want: u64 = 0
+    for n in 0..3000u64 {
+        let end = ends.get(n) ?? -1
+        if end == 0 || end > now + 501 { want += 1 }
+    }
+    assert db.len() == want
+}
+
+/// Every entry has its slot, in the current table and as far as it goes in the next one.
+priv fn check_slots(db: Db) needs { std.test.Asserts } {
+    let used: u64 = 0
+    for w in db.slots { if w != 0 { used += 1 } }
+    assert used == db.entries.len()
+    used = 0
+    for w in db.next.slots { if w != 0 { used += 1 } }
+    assert used == db.next.linked
+    assert used <= db.entries.len()
+    for i in 0..db.entries.len() {
+        assert seek(db, db.entries[i].blob[0..db.entries[i].klen.to_u64()], db.entries[i].hash) == Option.Some(i)
+        let h = db.entries[i].hash
+        if i < used { assert db.next.slots[slot_of(db.next.slots, h, i)] & TAG == h & TAG }
+    }
+}
+
+test "the slot table grows bit by bit while keys come and go" (seed: u64) {
+    let db = fresh()
+    let rng = seed | 1
+    let sizes = 0u64
+    let caught = 0u64
+    let cap: u64 = 0
+    // Three keys added for each one removed, past two steps of growth.
+    for step in 0..40_000u64 {
+        let k: Vec<u8> = []
+        k.push_u64(roll(mut rng, 1_000_000))
+        if roll(mut rng, 4) > 0 || db.len() == 0 {
+            db.set(k, b"v", 0)
+        } else {
+            remove_at(mut db, roll(mut rng, db.len()))
+        }
+        assert db.len() <= db.slots.len() / 4 * 3
+        if db.slots.len() != cap { cap = db.slots.len(); sizes += 1; check_slots(db) }
+        if step % 499 == 0 {
+            if db.next.linked > 0 { caught += 1 }
+            check_slots(db)
+        }
+    }
+    assert db.len() > 15_000
+    assert sizes >= 13
+    assert caught > 3
+    // Empty again, with a next table half done.
+    while db.len() > 0 { remove_at(mut db, roll(mut rng, db.len())) }
+    check_slots(db)
+    db.set(b"a", b"v", 0)
+    assert str_is(mut db, b"a", 0, b"v")?
+}

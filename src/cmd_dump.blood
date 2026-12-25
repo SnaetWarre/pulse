@@ -155,8 +155,8 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
     }
     put(mut ctx, k, move v)
     if at != 0 { let _ = ctx.db.set_expiry(k, at, now) }
-    ctx.db.set_access(k, idle, freq, now)
     ctx.changed(k)
+    ctx.db.set_access(k, idle, freq, now)
     ctx.prop_start()
     ctx.prop_array(if at == 0 { 5 } else { 6 })
     ctx.prop_bulk(b"RESTORE")

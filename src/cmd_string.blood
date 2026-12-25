@@ -288,8 +288,9 @@ fn raw_increx_float(cur: [u8], inc: [u8], lb: [u8], ub: [u8], flags: i64, mut ou
     let has_lo = (flags & 1i64) != 0i64
     let has_hi = (flags & 2i64) != 0i64
     let sat = (flags & 4i64) != 0i64
-    let lo = pulse.num.Ext.zero(false)
-    let hi = pulse.num.Ext.zero(false)
+    // Without a bound, the largest long double is one.
+    let hi = pulse.num.Ext.largest()
+    let lo = pulse.num.neg_ext(hi)
     if has_lo {
         lo = match ld_parse(lb) {
             .Bad => return -5i64,
@@ -304,32 +305,16 @@ fn raw_increx_float(cur: [u8], inc: [u8], lb: [u8], ub: [u8], flags: i64, mut ou
             .Val { v } => v,
         }
     }
-    if has_lo && has_hi && ld_cmp(lo, hi) > 0i32 { return -7i64 }
-    let applied = true
-    let sum = pulse.num.Ext.zero(false)
-    match ld_add_res(a, b) {
-        .Val { v } => sum = v,
-        .Inf { neg } => {
-            if !sat { return -8i64 }
-            sum = ld_inf(neg)
-        },
+    if ld_cmp(lo, hi) > 0i32 { return -7i64 }
+    let sum = match ld_add_res(a, b) {
+        .Val { v } => v,
+        .Inf { neg } => ld_inf(neg),
         .NaN => return -8i64,
     }
-    if ld_is_inf(sum) {
-        if sat {
-            if sum.neg {
-                if has_lo && !ld_is_inf(lo) { sum = lo } else { return -8i64 }
-            } else {
-                if has_hi && !ld_is_inf(hi) { sum = hi } else { return -8i64 }
-            }
-        } else { return -8i64 }
-    }
-    if has_lo && ld_cmp(sum, lo) < 0i32 {
-        if sat { sum = lo } else { applied = false }
-    }
-    if has_hi && ld_cmp(sum, hi) > 0i32 {
-        if sat { sum = hi } else { applied = false }
-    }
+    // Infinity is past any bound, also past an infinite one.
+    let (low, high) = (ld_cmp(sum, lo) < 0i32, ld_cmp(sum, hi) > 0i32)
+    let applied = sat || !low && !high && !ld_is_inf(sum)
+    if sat && low { sum = lo } else if sat && high { sum = hi }
     if !applied {
         pulse.num.push_ext_decimal(mut out, a)
         dout.push("0")
@@ -1082,9 +1067,11 @@ fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
         return pulse.cmd.fail_with(mut out, "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len")
     }
     // Nothing here can take back an allocation that fails, so what can't work is refused before.
-    let (has, may) = (ctx.process.memory, ctx.process.may_map)
-    let room = if has != 0 && has < may { has } else { may }
-    if pulse.lcs.Table.size(n, m, !want_len) > room.saturating_sub(ctx.db.used()) {
+    let size = pulse.lcs.Table.size(n, m, !want_len)
+    // Some more for the reply, and for what the allocator adds.
+    let whole = size.saturating_add(size / 16 + n + m + 1_048_576)
+    let has = ctx.process.memory
+    if has != 0 && size > has.saturating_sub(ctx.db.used()) || whole > ctx.process.may_map() {
         return pulse.cmd.fail_with(mut out, "ERR Insufficient memory, failed allocating transient memory for LCS")
     }
     if n == 0u64 || m == 0u64 {
@@ -1322,9 +1309,8 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
             .Inf { .. } => return pulse.cmd.fail_with(mut out, "ERR BYFLOAT increment cannot be Infinity"),
             .Val { .. } => {},
         }
-        // Without a bound the limit is the largest number of its sign, which only an infinity passes.
-        let mut_lo = ld_inf(true)
-        let mut_hi = ld_inf(false)
+        let mut_hi = pulse.num.Ext.largest()
+        let mut_lo = pulse.num.neg_ext(mut_hi)
         if lb_i != 0u64 {
             mut_lo = match ld_parse(p.arg(buf, lb_i)) {
                 .Bad => return pulse.cmd.fail_with(mut out, "ERR LBOUND is not a valid float"),
@@ -1339,12 +1325,9 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
                 .Val { v } => v,
             }
         }
-        let crossed = if lb_i != 0u64 && ub_i != 0u64 { ld_cmp(mut_lo, mut_hi) > 0i32 }
-            else { lb_i != 0u64 && ld_cmp(mut_lo, mut_hi) == 0i32 || ub_i != 0u64 && ld_cmp(mut_hi, mut_lo) == 0i32 }
-        if crossed {
+        if ld_cmp(mut_lo, mut_hi) > 0i32 {
             return pulse.cmd.fail_with(mut out, "ERR LBOUND can't be greater than UBOUND")
         }
-        let _ = (mut_lo, mut_hi)
     }
     let expire_ms: i64 = 0
     if exp_kind == EXP_EX || exp_kind == EXP_PX || exp_kind == EXP_EXAT || exp_kind == EXP_PXAT {

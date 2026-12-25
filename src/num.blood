@@ -391,6 +391,11 @@ priv fn grisu_round(mut d: Digits, delta: U128, rest0: U128, ten_k: U128, wp_w: 
     }
 }
 
+/// Tells the compiler that `b` is ASCII.
+priv fn push_ascii(mut out: str, b: u8) {
+    out.push_byte(b & 127u8)
+}
+
 /// Appends the reference's `d2string` spelling of `x`: a `long long` in [-2^62, 2^62],
 /// otherwise fpconv-style Grisu2 digits with its fixed/scientific cutoffs. `-0.0` prints `-0`.
 pub fn push_double(mut out: str, x: f64) {
@@ -509,7 +514,7 @@ pub fn push_double(mut out: str, x: f64) {
     if K64 >= 0i64 && K64 <= 7i64 {
         if neg { out.push_byte(45u8) }
         let i: u64 = 0u64
-        while i < n { out.push_byte(d.b[i]); i += 1u64 }
+        while i < n { push_ascii(mut out, d.b[i]); i += 1u64 }
         let z: i64 = 0i64
         while z < K64 { out.push_byte(48u8); z += 1i64 }
         return
@@ -521,26 +526,26 @@ pub fn push_double(mut out: str, x: f64) {
         if E >= 0i64 {
             let ip = (E + 1i64).to_u64()
             let i: u64 = 0u64
-            while i < ip && i < n { out.push_byte(d.b[i]); i += 1u64 }
+            while i < ip && i < n { push_ascii(mut out, d.b[i]); i += 1u64 }
             out.push_byte(46u8)
-            while i < n { out.push_byte(d.b[i]); i += 1u64 }
+            while i < n { push_ascii(mut out, d.b[i]); i += 1u64 }
         } else {
             out.push("0.")
             let z: i64 = -E - 1i64
             let i: i64 = 0i64
             while i < z { out.push_byte(48u8); i += 1i64 }
             let j: u64 = 0u64
-            while j < n { out.push_byte(d.b[j]); j += 1u64 }
+            while j < n { push_ascii(mut out, d.b[j]); j += 1u64 }
         }
         return
     }
     // scientific
     if neg { out.push_byte(45u8) }
-    out.push_byte(d.b[0])
+    push_ascii(mut out, d.b[0])
     if n > 1u64 {
         out.push_byte(46u8)
         let i: u64 = 1u64
-        while i < n { out.push_byte(d.b[i]); i += 1u64 }
+        while i < n { push_ascii(mut out, d.b[i]); i += 1u64 }
     }
     out.push_byte(101u8)
     if E >= 0i64 {
@@ -1038,6 +1043,9 @@ const EXT_EMAX: i32 = 16383
 const EXT_PREC: u64 = 64u64
 const MAX_DEC_DIGITS: u64 = 12000u64
 
+/// The largest finite value.
+pub fn Ext.largest() -> Ext { Ext { neg: false, exp: EXT_EMAX, sig: std.u64.MAX, kind: 1u8 } }
+
 pub fn Ext.zero(neg: bool) -> Ext { Ext { neg, exp: 0i32, sig: 0u64, kind: 0u8 } }
 
 pub fn Ext.is_zero(x: Ext) -> bool { x.kind == 0u8 }
@@ -1393,20 +1401,20 @@ pub fn push_ext_decimal(mut out: str, x: Ext) {
         let i: u64 = total
         while i > low {
             i -= 1u64
-            out.push_byte(48u8 + digits[i])
+            push_ascii(mut out, 48u8 + digits[i])
         }
     } else {
         let k: u64 = total
         while k > frac_digits {
             k -= 1u64
-            out.push_byte(48u8 + digits[k])
+            push_ascii(mut out, 48u8 + digits[k])
         }
         if low < frac_digits {
             out.push_byte(46u8)
             let j: u64 = frac_digits
             while j > low {
                 j -= 1u64
-                out.push_byte(48u8 + digits[j])
+                push_ascii(mut out, 48u8 + digits[j])
             }
         }
     }

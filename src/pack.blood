@@ -1,0 +1,182 @@
+/// A few short keys and values in two allocations, for the many small hashes and sets that a
+/// keyspace can hold. An entry costs five bytes besides its key and value, or six with a value.
+///
+/// `data` holds the entries one after the other: the length of the key, with the top bit set when a
+/// value follows, then the length of the value, the key and the value. `index` has a number for each
+/// entry: 16 bits of the hash of its key above its offset in `data`. A lookup compares eight of those
+/// at a time. The order of `index` is the order of the entries, whatever `data` looks like.
+namespace pulse.pack
+
+/// The most entries, and the most bytes in `data`, since an offset has 16 bits.
+pub const MAX: u64 = 512
+priv const ROOM: u64 = 65_535
+priv const KEY_MAX: u64 = 127
+priv const VALUE_MAX: u64 = 255
+
+pub struct Pack {
+    data: Vec<u8> = []
+    index: Vec<u32> = []
+    /// Bytes of `data` that belong to no entry any more.
+    waste: u64 = 0
+}
+
+@inline(always)
+pub fn Pack.len(p: Pack) -> u64 { p.index.len() }
+
+/// How much memory the buffers take.
+pub fn Pack.held(p: Pack) -> u64 { pulse.dict.block_size(p.data.cap()) + pulse.dict.block_size(p.index.cap() * 4) }
+
+@inline(always)
+priv fn size(klen: u64, vlen: u64) -> u64 { if vlen == 0 { 1 + klen } else { 2 + klen + vlen } }
+
+@inline(always)
+priv fn tag(h: u64) -> u32 { (h >> 32).to_u32() & 0xffff_0000 }
+
+/// Where the entry at offset `at` has its key and value: the start of the key, its end, and the end.
+@inline(always)
+priv fn parts(data: [u8], at: u64) -> (u64, u64, u64) {
+    let head = data[at].to_u64()
+    if head < 128 { return (at + 1, at + 1 + head, at + 1 + head) }
+    let key = at + 2
+    let end = key + (head & 127)
+    (key, end, end + data[at + 1].to_u64())
+}
+
+@inline(always)
+priv fn offset(p: Pack, i: u64) -> u64 { (p.index[i] & 0xffff).to_u64() }
+
+/// The key and the value of entry `i`.
+@inline(always)
+pub fn Pack.at(p: Pack, i: u64) -> ([u8], [u8]) from { p } {
+    let data = p.data.view_of()
+    let (key, value, end) = parts(data, offset(p, i))
+    (data[key..value], data[value..end])
+}
+
+@inline(always)
+pub fn Pack.key_at(p: Pack, i: u64) -> [u8] from { p } {
+    let data = p.data.view_of()
+    let (key, value, _) = parts(data, offset(p, i))
+    data[key..value]
+}
+
+/// The value of entry `i`, to change in place.
+pub fn Pack.value_mut(mut p: Pack, i: u64) -> [u8] from { p } {
+    let (_, value, end) = parts(p.data.view_of(), offset(p, i))
+    let data: [u8] = p.data.view_of_mut()
+    data[value..end]
+}
+
+/// The entry of `k`, whose hash is `h`.
+pub fn Pack.seek(p: Pack, k: [u8], h: u64) -> Option<u64> {
+    let n = p.index.len()
+    let want = tag(h)
+    let i: u64 = 0
+    let xs = p.index.view_of()
+    let wanted = std.simd.u32x8.splat(want)
+    let mask = std.simd.u32x8.splat(0xffff_0000)
+    while i + 8 <= n {
+        let hits = std.simd.boolx8.bitmask((std.simd.u32x8.load_slice(xs, i) & mask) == wanted)
+        while hits != 0 {
+            let x = i + hits.trailing_zeros().to_u64()
+            if p.key_at(x).eq(k) { return .Some(x) }
+            hits &= hits - 1
+        }
+        i += 8
+    }
+    while i < n {
+        if xs[i] & 0xffff_0000 == want && p.key_at(i).eq(k) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Adds an entry for a key that has none. Returns false when it is too long or there is no room.
+pub fn Pack.add(mut p: Pack, k: [u8], v: [u8], h: u64) -> bool {
+    if p.index.len() >= MAX || k.len() > KEY_MAX || v.len() > VALUE_MAX { return false }
+    let at = put(mut p, k, v)
+    if at > ROOM { return false }
+    let n = p.index.len()
+    if n == p.index.cap() { resize_index(mut p, n + n / 4 + 1) }
+    p.index.push(tag(h) | at.to_u32())
+    true
+}
+
+/// Writes an entry at the end of `data` and returns its offset, or more than `ROOM` if it doesn't fit.
+priv fn put(mut p: Pack, k: [u8], v: [u8]) -> u64 {
+    let need = size(k.len(), v.len())
+    if p.data.len() + need > ROOM {
+        if p.waste > 0 { p.tidy() }
+        if p.data.len() + need > ROOM { return ROOM + 1 }
+    }
+    let at = p.data.len()
+    if at + need > p.data.cap() {
+        let data: Vec<u8> = Vec.with_capacity(block(at + need + at / 8))
+        data.push_bytes(p.data)
+        p.data = move data
+    }
+    if v.len() == 0 { p.data.push_byte(k.len().to_u8()) } else {
+        p.data.push_byte(k.len().to_u8() | 128)
+        p.data.push_byte(v.len().to_u8())
+    }
+    p.data.push_bytes(k)
+    p.data.push_bytes(v)
+    at
+}
+
+/// The capacity from `n` on that wastes nothing: the C library hands out 24 bytes, 40, 56 and so on.
+priv fn block(n: u64) -> u64 { if n <= 24 { 24 } else { ((n + 7) & ~15u64) + 8 } }
+
+priv fn resize_index(mut p: Pack, need: u64) {
+    let index: Vec<u32> = Vec.with_capacity(block(need * 4) / 4)
+    index.append_copy(p.index)
+    p.index = move index
+}
+
+/// Gives entry `i` the value `v`. Returns false when it doesn't fit.
+pub fn Pack.replace(mut p: Pack, i: u64, v: [u8]) -> bool {
+    let (key, value, end) = parts(p.data.view_of(), offset(p, i))
+    if end - value == v.len() {
+        let into = p.value_mut(i)
+        let _ = into.copy_bytes(v)
+        return true
+    }
+    if v.len() > VALUE_MAX { return false }
+    let k: [u8; 128] = [0; 128]
+    let klen = value - key
+    for j in 0..klen { k[j] = p.data[key + j] }
+    // `tidy` may move the entry, but what it takes stays the same.
+    let old = size(klen, end - value)
+    let at = put(mut p, k[0..klen], v)
+    if at > ROOM { return false }
+    p.index[i] = p.index[i] & 0xffff_0000 | at.to_u32()
+    p.waste += old
+    p.settle()
+    true
+}
+
+/// Removes entry `i`. The last one takes its place.
+pub fn Pack.remove(mut p: Pack, i: u64) {
+    let (key, value, end) = parts(p.data.view_of(), offset(p, i))
+    p.waste += size(value - key, end - value)
+    let last = p.index.try_pop() ?? return
+    if i < p.index.len() { p.index[i] = last }
+    p.settle()
+}
+
+@inline(always)
+priv fn Pack.settle(mut p: Pack) { if p.waste > 32 && p.waste > p.data.len() / 2 { p.tidy() } }
+
+/// Writes the entries again without gaps, in buffers that fit.
+priv fn Pack.tidy(mut p: Pack) {
+    let data: Vec<u8> = Vec.with_capacity(block(p.data.len() - p.waste))
+    for i in 0..p.index.len() {
+        let from = offset(p, i)
+        let (_, _, end) = parts(p.data.view_of(), from)
+        p.index[i] = p.index[i] & 0xffff_0000 | data.len().to_u32()
+        data.push_bytes(p.data.view_of()[from..end])
+    }
+    p.data = move data
+    p.waste = 0
+    if p.index.cap() > 16 && p.index.len() < p.index.cap() / 2 { resize_index(mut p, p.index.len()) }
+}

@@ -371,6 +371,14 @@ def build():
         cmd("INCREX", "a", "BYFLOAT", "1e4932", "LBOUND", "1e4932", "SATURATE"),
     ]))
 
+    # A sum past the largest long double is out of bounds, whether bounds are given or not.
+    steps = []
+    for start, by in (("1e4932", "1.1e4932"), ("-1e4932", "-1.1e4932")):
+        for bounds in ([], ["UBOUND", "5"], ["LBOUND", "5"], ["UBOUND", "inf"], ["LBOUND", "-inf"], ["LBOUND", "inf", "UBOUND", "inf"], ["EX", "100"]):
+            for sat in ([], ["SATURATE"]):
+                steps += [cmd("SET", "f", start), cmd("INCREX", "f", "BYFLOAT", by, *bounds, *sat), cmd("GET", "f"), cmd("TTL", "f")]
+    cases.append(C("increx/past-the-largest", "increx", steps))
+
     cases.append(C("delex/wrong-type-first", "delex", [
         cmd("RPUSH", "l", "x"),
         cmd("DELEX", "l", "BAD", "x"),

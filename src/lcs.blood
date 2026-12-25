@@ -29,8 +29,14 @@ pub fn Table.fill(a: [u8], b: [u8], keep: bool) -> Table {
     // For each byte that is in both, where it is in `b`. The first row is for all others.
     let which: [u64; 256] = [0; 256]
     let wanted: [bool; 256] = [false; 256]
-    for c in a { wanted[c.to_u64()] = true }
-    let masks: Vec<u64> = Vec.filled(words, 0)
+    // At its full size at once: a vector that grows needs the old and the new one together.
+    let kinds: u64 = 1
+    for c in a {
+        let i = c.to_u64()
+        if !wanted[i] { wanted[i] = true; kinds += 1 }
+    }
+    let masks: Vec<u64> = Vec.with_capacity(kinds * words)
+    for _ in 0..words { masks.push(0) }
     for j in 0..b.len() {
         let c = b[j].to_u64()
         if !wanted[c] { continue }

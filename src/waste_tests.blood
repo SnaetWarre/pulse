@@ -1,0 +1,93 @@
+namespace pulse.db
+
+priv fn three_values(mut db: Db, n: u64) fails { WrongType } {
+    for i in 0..n {
+        let v: Vec<u8> = []
+        v.push_u64(i)
+        let _ = db.hset(b"hash", v, b"value longer than what fits in an entry", 0)?
+        let z = Db.make(mut db, b"zset", .ZSet, 0)?
+        let _ = db.zsets.at[z.id].scores.set(v, b"12345678")
+        db.zsets.at[z.id].order.insert(i.to_f64(), v)
+        let l = Db.make(mut db, b"list", .List, 0)?
+        db.lists.at[l.id].items.push_back(v)
+    }
+}
+
+/// Calls `free_some` until it is done, and returns how often that was.
+priv fn free_all(mut db: Db) -> u64 {
+    let calls: u64 = 0
+    while db.wasting() && calls < 100_000 { db.free_some(); calls += 1 }
+    calls
+}
+
+test "large values are freed in steps and small ones at once" {
+    let db = Db.new(std.crypto.SipKey.from_bytes([7; 16]))
+    three_values(mut db, LARGE)?
+    for k in [b"hash", b"zset", b"list"] { assert db.remove(k, 0) }
+    assert !db.wasting()
+
+    three_values(mut db, 10_000)?
+    for k in [b"hash", b"zset", b"list"] { assert db.remove(k, 0) }
+    assert db.len() == 0
+    assert db.waste.waiting == 20_000
+    // The keys can come back while their old values wait.
+    three_values(mut db, 10)?
+    assert free_all(mut db) >= 10
+    assert db.waste.empty()
+    assert db.len() == 3
+    let .Some(f) = db.look(b"hash", .Hash, 0)? else { assert false; return }
+    assert db.hashes.at[f.id].map.len() == 10
+}
+
+test "a flush leaves the old values to free_some" {
+    let db = Db.new(std.crypto.SipKey.from_bytes([7; 16]))
+    for round in 0..2u64 {
+        three_values(mut db, 5000)?
+        for i in 0..5000u64 {
+            let k: Vec<u8> = []
+            k.push_u64(i)
+            db.set(k, b"v", 0)
+        }
+        assert db.use_db(1)
+        db.set(b"other", b"v", 0)
+        assert db.use_db(0)
+        if round == 0 { db.flush() } else { db.flush_all() }
+        assert db.len() == 0
+        assert db.any_keys() == (round == 0)
+        db.set(b"new", b"v", 0)
+        assert db.wasting()
+        let _ = free_all(mut db)
+        assert db.waste.empty()
+        assert db.len() == 1
+    }
+}
+
+test "values are freed at once while too much waits" {
+    let db = Db.new(std.crypto.SipKey.from_bytes([7; 16]))
+    db.waste.waiting = WASTE_MAX
+    three_values(mut db, 2000)?
+    assert db.remove(b"hash", 0)
+    assert db.waste.empty()
+}
+
+test "a flush without keys still frees the places of earlier values" {
+    let db = Db.new(std.crypto.SipKey.from_bytes([7; 16]))
+    for i in 0..3000u64 {
+        let k: Vec<u8> = []
+        k.push_u64(i)
+        let _ = db.hset(k, b"f", b"v", 0)?
+    }
+    for i in 0..3000u64 {
+        let k: Vec<u8> = []
+        k.push_u64(i)
+        assert db.remove(k, 0)
+    }
+    assert !db.wasting()
+    db.flush()
+    assert db.wasting()
+    assert free_all(mut db) >= 2
+    assert db.waste.empty() && db.waste.hashes.cap() == 0
+    // A flush of nothing leaves nothing to do.
+    db.flush_all()
+    assert !db.wasting()
+}

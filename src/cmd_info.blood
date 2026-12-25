@@ -124,7 +124,9 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("\r\nslowlog_commands_time_ms_sum:")
     pulse.cmd_stats.push_ms(mut b, ctx.stats.logged.sum)
     b.push_str("\r\n")
-    push_zeros(mut b, "slow_command_off_cpu_events eventloop_off_cpu_events hash_templates hash_template_keys acl_access_denied_auth acl_access_denied_cmd acl_access_denied_key acl_access_denied_channel acl_access_denied_tls_cert")
+    push_zeros(mut b, "slow_command_off_cpu_events eventloop_off_cpu_events hash_templates hash_template_keys")
+    let refused = ctx.users.refused
+    b.push_str("acl_access_denied_auth:${refused[3]}\r\nacl_access_denied_cmd:${refused[0]}\r\nacl_access_denied_key:${refused[1]}\r\nacl_access_denied_channel:${refused[2]}\r\nacl_access_denied_tls_cert:0\r\n")
 }
 
 fn replication(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
