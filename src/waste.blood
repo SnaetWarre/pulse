@@ -1,0 +1,107 @@
+/// Large values that no key holds any more. Freeing a hash of a million fields at once would keep
+/// every client waiting, so the socket loops free a little per turn, after they have sent the
+/// replies that were ready. A list needs no such care, since a block holds many items.
+namespace pulse.db
+
+/// A value with more elements than this is freed in steps.
+priv const LARGE: u64 = 1024
+/// How many elements one step frees, or this part of what waits when that is more.
+priv const FREE_STEP: u64 = 2048
+priv const STEP_SHARE: u64 = 256
+/// With this many elements waiting, the next value is freed at once. Otherwise a client that keeps
+/// replacing a large value could use up memory faster than the steps give it back.
+priv const WASTE_MAX: u64 = 2_000_000
+
+@derive(std.Default)
+struct Waste {
+    entries: Vec<Entry> = []
+    lists: Vec<List> = []
+    hashes: Vec<Hash> = []
+    zsets: Vec<ZSet> = []
+    streams: Vec<pulse.stream.Stream> = []
+    /// About how many elements all of them hold.
+    waiting: u64 = 0
+}
+
+/// Whether to free a value of `n` elements in steps. If so, it counts as waiting from now on.
+fn Waste.takes(mut w: Waste, n: u64) -> bool {
+    if n <= LARGE || w.waiting >= WASTE_MAX { return false }
+    w.waiting += n
+    true
+}
+
+fn Waste.empty(w: Waste) -> bool {
+    w.entries.len() == 0 && w.lists.len() == 0 && w.hashes.len() == 0 && w.zsets.len() == 0 && w.streams.len() == 0
+}
+
+/// Adds `more` to what waits in `held`.
+fn pile<T>(mut held: Vec<T>, move more: Vec<T>) {
+    if held.len() == 0 { held = move more } else { held.append_move(move more) }
+}
+
+/// Moves the values of all pools to the waste.
+fn waste_pools(mut db: Db) {
+    // Also places without a value, of keys that went before.
+    db.waste.waiting += db.lists.at.len() + db.hashes.at.len() + db.zsets.at.len() + db.streams.at.len()
+    pile(mut db.waste.lists, std.mem.take(mut db.lists.at))
+    pile(mut db.waste.hashes, std.mem.take(mut db.hashes.at))
+    pile(mut db.waste.zsets, std.mem.take(mut db.zsets.at))
+    pile(mut db.waste.streams, std.mem.take(mut db.streams.at))
+    db.lists.free = []
+    db.hashes.free = []
+    db.zsets.free = []
+    db.streams.free = []
+}
+
+/// Whether `free_some` has work.
+@inline(always)
+pub fn Db.wasting(db: Db) -> bool { db.waste.waiting > 0 }
+
+/// Frees the next part of what `release` and the flushes left.
+@cold
+pub fn Db.free_some(mut db: Db) {
+    let share = db.waste.waiting / STEP_SHARE
+    let budget = if share > FREE_STEP { share } else { FREE_STEP }
+    let left = budget
+    while left > 0 && !db.waste.empty() { left -= free_one(mut db.waste, left) }
+    if db.waste.empty() { db.waste = Waste {}; return }
+    let done = budget - left
+    // Never zero while something is left, since `wasting` looks only at this.
+    db.waste.waiting = if db.waste.waiting > done { db.waste.waiting - done } else { 1 }
+}
+
+/// Frees one value, or as much of it as `most` elements, and returns how much work that was.
+priv fn free_one(mut w: Waste, most: u64) -> u64 {
+    if w.entries.len() > 0 { return shorten(mut w.entries, most) }
+    if w.hashes.len() > 0 {
+        let i = w.hashes.len() - 1
+        let n = w.hashes[i].map.len()
+        if n >= most { w.hashes[i].map.free_some(most); return most }
+        w.hashes.truncate(i)
+        return n + 1
+    }
+    if w.zsets.len() > 0 {
+        let i = w.zsets.len() - 1
+        // Both halves hold every member.
+        let n = w.zsets[i].order.held()
+        if n >= most { w.zsets[i].order.free_some(most); return most }
+        if n > 0 { w.zsets[i].order = pulse.zset.ZSet.new(); return n }
+        let m = w.zsets[i].scores.len()
+        if m >= most { w.zsets[i].scores.free_some(most); return most }
+        w.zsets.truncate(i)
+        return m + 1
+    }
+    if w.lists.len() > 0 { return shorten(mut w.lists, most) }
+    shorten(mut w.streams, 1)
+}
+
+/// Drops the last `n` items of `v`, and its memory with the last one.
+priv fn shorten<T>(mut v: Vec<T>, n: u64) -> u64 {
+    if v.len() <= n {
+        let had = v.len()
+        v = []
+        return had
+    }
+    v.truncate(v.len() - n)
+    n
+}

@@ -1,0 +1,67 @@
+namespace pulse.pack
+
+priv fn hash(k: [u8]) -> u64 { pulse.hll.murmur64a(k) }
+
+/// `n` in decimal.
+priv fn name(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_u64(n)
+    v
+}
+
+priv fn text(n: u64, byte: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.resize_u8(n, byte)
+    v
+}
+
+test "takes the longest key and value, and nothing longer" {
+    let p = Pack {}
+    let (k, v) = (text(127, 'k'), text(255, 'v'))
+    assert p.add(k, v, hash(k))
+    assert p.at(0).0.eq(k) && p.at(0).1.eq(v)
+    assert !p.add(text(128, 'k'), b"", 1) && !p.add(b"x", text(256, 'v'), 1)
+    assert p.len() == 1
+    assert !p.replace(0, text(256, 'w')) && p.at(0).1.eq(v)
+    assert p.replace(0, b"") && p.at(0).1.len() == 0 && p.at(0).0.eq(k)
+    assert p.add(b"", b"empty key", hash(b""))
+    assert p.seek(b"", hash(b"")) == .Some(1)
+}
+
+test "stops at 512 entries, and finds each of them" {
+    let p = Pack {}
+    for i in 0u64..512 { assert p.add(name(i), b"v", hash(name(i))) }
+    assert !p.add(b"one more", b"", 1)
+    for i in 0u64..512 { assert p.seek(name(i), hash(name(i))) == .Some(i) }
+    assert p.seek(b"512", hash(b"512")) is .None
+    // The last entry takes the place of one that goes.
+    p.remove(3)
+    assert p.len() == 511 && p.at(3).0.eq(b"511") && p.seek(b"3", hash(b"3")) is .None
+}
+
+test "keys with the same hash are told apart" {
+    let p = Pack {}
+    for i in 0u64..40 { assert p.add(name(i), b"", 7) }
+    for i in 0u64..40 { assert p.seek(name(i), 7) == .Some(i) }
+    assert p.seek(b"40", 7) is .None
+}
+
+test "values that change length all the time don't pile up" {
+    let p = Pack {}
+    for i in 0u64..20 { assert p.add(name(i), b"", hash(name(i))) }
+    for i in 0u64..20_000 { assert p.replace(i % 20, text(i % 200, 'a')) }
+    for i in 0u64..20 { assert p.at(i).0.eq(name(i)) && p.at(i).1.len() == (19_980 + i) % 200 }
+    assert p.held() < 10_000
+    while p.len() > 1 { p.remove(0) }
+    assert p.at(0).0.eq(b"1") && p.held() < 1000
+}
+
+test "says no when the bytes run out, and keeps what it has" {
+    let p = Pack {}
+    let i: u64 = 0
+    while p.add(name(i), text(255, 'x'), hash(name(i))) { i += 1 }
+    assert i > 240 && i < 256 && p.len() == i
+    assert p.replace(0, b"short")
+    assert p.at(0).1.eq(b"short") && p.at(i - 1).1.len() == 255
+    for j in 1..i { assert p.at(j).0.eq(name(j)) }
+}

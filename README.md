@@ -73,7 +73,7 @@ It refuses a setting that asks for something it can't do yet, such as `appendonl
 At startup Pulse prints whether it uses `io_uring` or epoll. Older kernels lack parts of `io_uring` that it needs, and some containers block it.
 
 > [!CAUTION]
-> Pulse has no TLS, and no password unless you set `--requirepass`. Without a password it accepts only clients on the same machine, as Redis does. `--protected-mode no` turns that off, and then anyone who can reach the port can read and delete everything.
+> Pulse has no TLS, and no password unless you set `--requirepass` or add users with `ACL SETUSER`. Without a password it accepts only clients on the same machine, as Redis does. `--protected-mode no` turns that off, and then anyone who can reach the port can read and delete everything.
 
 ## Commands
 
@@ -165,7 +165,8 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 
 ## Known limitations
 
-- Arrays, vector sets, Lua, `ACL`, replication, clustering and TLS are not supported yet.
+- Arrays, vector sets, Lua, replication, clustering and TLS are not supported yet.
+- Users made with `ACL SETUSER` are gone after a restart, unless the configuration file has them. `aclfile` is not supported.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
 - The append-only file is never rewritten, so it only grows.
 - The key table shrinks only when three quarters of it are empty, or a quarter when memory is short under `maxmemory`.
@@ -179,7 +180,6 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - A subscriber, or a client with `MONITOR`, that falls more than 32 MiB behind is disconnected.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
-- When the number of keys outgrows the key table, Pulse rebuilds it in one go. At about 1.5 million keys that stopped every client for about 0.13 seconds in our test. Redis spreads this work out.
 - Inline requests, the kind you type into `nc`, can't contain quotes.
 - Pulse reads only its own append-only files, not Redis's.
 - A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 7.0.15 did the same in our test.

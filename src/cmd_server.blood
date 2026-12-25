@@ -295,6 +295,15 @@ fn push_key(mut keys: Vec<KeyRef>, idx: u64, flags: u32) {
 fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut keys: Vec<KeyRef>, base: u64) -> bool {
     let vargc = p.argc() - start
     let c = pulse.table.COMMANDS[cmd_idx]
+    if cmd_idx == pulse.table.C_MIGRATE && vargc > 3 {
+        // It has one key, or none there and any number behind KEYS.
+        let i = start + 6
+        while i < p.argc() && !pulse.cmd.name_is(p.arg(buf, i), "KEYS") { i += 1 }
+        let moved = pulse.table.KS_RW | pulse.table.KS_ACCESS | pulse.table.KS_DELETE
+        if i >= p.argc() { push_key(mut keys, start + 3, moved); return true }
+        for j in i + 1..p.argc() { push_key(mut keys, j, moved) }
+        return p.arg(buf, start + 3).len() == 0
+    }
     for si in 0..c.spec_count.to_u64() {
         let ks = pulse.table.KEY_SPECS[c.spec_first.to_u64() + si]
         let b: u64 = 0
@@ -413,6 +422,66 @@ pub fn keys_of(p: pulse.resp.Parser, buf: [u8], id: u64) -> Vec<u64> {
     at
 }
 
+/// Where the arguments from `start` on have keys of command `id`, and the flags of each. There are none
+/// when they make no sense.
+pub fn keys_used(p: pulse.resp.Parser, buf: [u8], start: u64, id: u64) -> Vec<(u64, u32)> {
+    let keys: Vec<KeyRef> = []
+    let name = pulse.table.COMMANDS[id].name
+    let good = if name.starts_with("xread") { read_keys(p, buf, start, mut keys) } else { extract_keys(p, buf, start, id, mut keys, start) }
+    if !good { return [] }
+    add_store(p, buf, start, id, mut keys)
+    let r: Vec<(u64, u32)> = []
+    for k in keys { if k.flags & pulse.table.KS_NOT_KEY == 0 { r.push((k.idx, settled(p, buf, start, k.flags))) } }
+    r
+}
+
+/// Where SORT and GEORADIUS store their result. The last STORE counts.
+fn add_store(p: pulse.resp.Parser, buf: [u8], start: u64, id: u64, mut keys: Vec<KeyRef>) {
+    let i = start + if id == pulse.table.C_SORT { 2 } else if id == pulse.table.C_GEORADIUS { 6 } else if id == pulse.table.C_GEORADIUSBYMEMBER { 5 } else { return }
+    if id != pulse.table.C_SORT { keys.truncate(1) }
+    let store: u64 = 0
+    while i < p.argc() {
+        let o = p.arg(buf, i)
+        let stores = pulse.cmd.name_is(o, "STORE") || id != pulse.table.C_SORT && pulse.cmd.name_is(o, "STOREDIST")
+        if stores && i + 1 < p.argc() { store = i + 1 }
+        i += if id != pulse.table.C_SORT { if stores { 2 } else { 1 } }
+            else if pulse.cmd.name_is(o, "LIMIT") { 3 } else if stores || pulse.cmd.name_is(o, "GET") || pulse.cmd.name_is(o, "BY") { 2 } else { 1 }
+    }
+    if store != 0 { push_key(mut keys, store, pulse.table.KS_OW | pulse.table.KS_UPDATE) }
+}
+
+/// What SET, DELEX and BITFIELD do with their key depends on the other arguments.
+fn settled(p: pulse.resp.Parser, buf: [u8], start: u64, flags: u32) -> u32 {
+    if flags & pulse.table.KS_VARIABLE_FLAGS == 0 { return flags }
+    let both = pulse.table.KS_RW | pulse.table.KS_ACCESS | pulse.table.KS_UPDATE
+    if pulse.cmd.name_is(p.arg(buf, start), "SET") {
+        let compares = false
+        for i in start + 3..p.argc() {
+            if pulse.cmd.name_is(p.arg(buf, i), "GET") { return both }
+            compares = compares || is_comparison(p.arg(buf, i))
+        }
+        return pulse.table.KS_UPDATE | if compares { pulse.table.KS_RW } else { pulse.table.KS_OW }
+    }
+    if pulse.cmd.name_is(p.arg(buf, start), "DELEX") {
+        for i in start + 2..p.argc() { if is_comparison(p.arg(buf, i)) { return pulse.table.KS_RW | pulse.table.KS_DELETE } }
+        return pulse.table.KS_RM | pulse.table.KS_DELETE
+    }
+    if pulse.cmd.name_is(p.arg(buf, start), "BITFIELD") {
+        let i = start + 2
+        while i < p.argc() {
+            let wide: u64 = if pulse.cmd.name_is(p.arg(buf, i), "GET") { 3 } else if pulse.cmd.name_is(p.arg(buf, i), "OVERFLOW") { 2 } else { return both }
+            i += wide
+            if i > p.argc() { return both }
+        }
+        return pulse.table.KS_RO | pulse.table.KS_ACCESS
+    }
+    flags
+}
+
+fn is_comparison(word: [u8]) -> bool {
+    pulse.cmd.name_is(word, "IFEQ") || pulse.cmd.name_is(word, "IFNE") || pulse.cmd.name_is(word, "IFDEQ") || pulse.cmd.name_is(word, "IFDNE")
+}
+
 /// The keys of XREAD and XREADGROUP, whose number follows from the arguments after STREAMS.
 fn read_keys(p: pulse.resp.Parser, buf: [u8], start: u64, mut keys: Vec<KeyRef>) -> bool {
     let i = start + 1
@@ -439,7 +508,8 @@ fn named(name: [u8]) -> Option<u64> {
     pulse.table.lookup_sub(pulse.table.lookup(name[0..bar]) ?? return .None, name[bar + 1..name.len()])
 }
 
-fn resolve_command(p: pulse.resp.Parser, buf: [u8], start: u64) -> Option<u64> {
+/// The command that starts at argument `start`, or its subcommand.
+pub fn resolve_command(p: pulse.resp.Parser, buf: [u8], start: u64) -> Option<u64> {
     let cname = p.arg(buf, start)
     let .Some(ti) = pulse.table.lookup(cname) else { return .None }
     let top = pulse.table.COMMANDS[ti]
@@ -451,8 +521,15 @@ fn resolve_command(p: pulse.resp.Parser, buf: [u8], start: u64) -> Option<u64> {
     .Some(ti)
 }
 
-fn arity_ok(arity: i32, argc: u64) -> bool {
+pub fn arity_ok(arity: i32, argc: u64) -> bool {
     if arity >= 0 { argc == arity.to_i64().to_u64() } else { argc >= (0i64 - arity.to_i64()).to_u64() }
+}
+
+/// Whether command `id` can have keys. The table lists channels as well.
+fn has_keys(id: u64) -> bool {
+    let c = pulse.table.COMMANDS[id]
+    for i in 0..c.spec_count.to_u64() { if pulse.table.KEY_SPECS[c.spec_first.to_u64() + i].flags & pulse.table.KS_NOT_KEY == 0 { return true } }
+    false
 }
 
 fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf: [u8], with_flags: bool) {
@@ -463,11 +540,7 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
         return
     }
     let c = pulse.table.COMMANDS[ci]
-    let any = false
-    for i in 0..c.spec_count.to_u64() {
-        if pulse.table.KEY_SPECS[c.spec_first.to_u64() + i].flags & pulse.table.KS_NOT_KEY == 0 { any = true }
-    }
-    if !any {
+    if !has_keys(ci) {
         pulse.resp.error(mut out, "ERR The command has no key arguments")
         return
     }
@@ -488,6 +561,7 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
         pulse.resp.error(mut out, "ERR Invalid arguments specified for command")
         return
     }
+    add_store(p, buf, start, ci, mut keys2)
     if keys2.len() == 0u64 {
         pulse.resp.error(mut out, "ERR The command has no key arguments")
         return
@@ -498,21 +572,7 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
             let k = keys2[i]
             pulse.resp.array(mut out, 2u64)
             pulse.resp.bulk(mut out, p.arg(buf, k.idx))
-            let kf = k.flags
-            // SET's key access flags depend on whether GET was requested.
-            if (kf & pulse.table.KS_VARIABLE_FLAGS) != 0u32 && pulse.cmd.name_is(p.arg(buf, start), "SET") {
-                let has_get = false
-                let ai: u64 = 3
-                while ai < p.argc() {
-                    if pulse.cmd.name_is(p.arg(buf, ai), "GET") { has_get = true }
-                    ai += 1
-                }
-                if has_get {
-                    kf = pulse.table.KS_RW | pulse.table.KS_ACCESS | pulse.table.KS_UPDATE
-                } else {
-                    kf = pulse.table.KS_OW | pulse.table.KS_UPDATE
-                }
-            }
+            let kf = settled(p, buf, start, k.flags) & ~pulse.table.KS_INCOMPLETE
             let nf: u64 = 0
             for j in 0..11u64 {
                 if (kf & (1u32 << j.to_u32())) != 0u32 { nf += 1 }
