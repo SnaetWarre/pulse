@@ -691,6 +691,7 @@ fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     ctx.stop_monitor(ses.id)
     ses.reply_mode = 0
     ses.skip_replies = 0
+    ses.fieldsets = []
     ctx.log_in(mut ses, 0)
     ses.authenticated = ctx.users.open()
     for kind in [pulse.ctx.CHANNEL, pulse.ctx.PATTERN, pulse.ctx.SHARD] { let _ = ctx.unsubscribe_all(ses.slot, kind) }

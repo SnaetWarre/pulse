@@ -26,14 +26,7 @@ fn deadline(arg: [u8], now: i64, mut out: std.bytes.Bytes) -> Option<i64> {
         pulse.resp.error(mut out, "ERR timeout is not an integer or out of range")
         return .None
     }
-    if ms == 0 { return .Some(0i64) }
-    if ms < 0 {
-        pulse.cmd.timeout_error(mut out, .Negative)
-        return .None
-    }
-    let at = pulse.cmd.deadline_of(.Ms(ms), now)
-    if at is .None { pulse.cmd.timeout_error(mut out, .OutOfRange) }
-    at
+    pulse.cmd.deadline_in(ms, now, mut out)
 }
 
 fn wait(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {

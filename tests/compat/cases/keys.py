@@ -341,4 +341,28 @@ def build():
         cmd("MIGRATE", "127.0.0.1", "1", "key", "0", "10", "BOGUS"),
     ]))
 
+    cases.append(C("scan-novalues", "scan", [
+        cmd("SCAN", "0", "NOVALUES"),
+        cmd("SCAN", "0", "COUNT", "1", "NOVALUES"),
+        cmd("SCAN", "0", "NOVALUES", "COUNT", "x"),
+        cmd("BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "x", "BAD"),
+        cmd("BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "0", "NOVALUES"),
+        cmd("BLESS", "SCAN", "0", "NO-EVICT", "COUNT", "x"),
+        cmd("BLESS", "SCAN", "0", "NO-EVICT", "COUNT"),
+    ]))
+
+    cases.append(C("glob-bytes-above-127", "keys", [
+        cmd("SET", "b", "1"),
+        cmd("KEYS", b"[a-\xff]"),
+        cmd("KEYS", b"[\xc3\xa0-z]"),
+        cmd("DEL", "b"),
+        cmd("SET", "A", "1"),
+        cmd("KEYS", b"[a-\xff]"),
+        cmd("SCAN", "0", "MATCH", b"[a-\xff]", "COUNT", "1000"),
+        cmd("DEL", "A"),
+        cmd("SET", b"\x80", "1"),
+        cmd("KEYS", b"[\x7f-\x81]"),
+        cmd("KEYS", b"[\x80-\x81]"),
+    ]))
+
     return cases

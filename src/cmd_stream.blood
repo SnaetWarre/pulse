@@ -760,14 +760,14 @@ fn cmd_xdelex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 
 fn cmd_xackdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     // The type comes before the syntax here, unlike in most commands.
-    let _ = ctx.db.look(p.arg(buf, 1), .Stream, now)?
+    let found = ctx.db.look(p.arg(buf, 1), .Stream, now)?
     let .Some(info) = parse_delex_header(mut out, p, buf, 3u64) else { return .Continue }
     let refs = info.0
     let numids = info.1
     let first = info.2
     let k = p.arg(buf, 1)
     let g = p.arg(buf, 2)
-    let .Some(f) = ctx.db.look(k, .Stream, now)? else {
+    let .Some(f) = found else {
         pulse.resp.array(mut out, numids)
         for _ in 0..numids { pulse.resp.integer(mut out, -1i64) }
         return .Continue
@@ -864,14 +864,12 @@ fn cmd_xsetid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         } else if pulse.cmd.name_is(t, "MAXDELETEDID") {
             if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
             let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, i + 1u64), false) else { return err_id(mut out) }
+            if idv > last { return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id") }
             max_deleted = .Some(idv)
             i += 2u64
         } else {
             return pulse.cmd.reply_syntax(mut out)
         }
-    }
-    if max_deleted is .Some(md) && md > last {
-        return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id")
     }
     let k = p.arg(buf, 1)
     let .Some(f) = ctx.db.look(k, .Stream, now)? else {
@@ -1077,14 +1075,14 @@ fn cmd_xpending(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         }
         return .Continue
     }
-    if argc < 6u64 {
+    if argc < 6u64 || argc > 9u64 {
         return pulse.cmd.reply_syntax(mut out)
     }
     let i: u64 = 3
     let min_idle: Option<i64> = .None
     if pulse.cmd.name_is(p.arg(buf, i), "IDLE") {
-        if argc < 8u64 { return pulse.cmd.reply_syntax(mut out) }
         let .Some(iv) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+        if argc < 8u64 { return pulse.cmd.reply_syntax(mut out) }
         min_idle = .Some(iv)
         i += 2u64
     }
@@ -1266,6 +1264,7 @@ fn cmd_xclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 fn cmd_xautoclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     let k = p.arg(buf, 1)
+    let _ = ctx.db.visit(k, now)
     let g = p.arg(buf, 2)
     let c = p.arg(buf, 3)
     let .Some(min_idle) = pulse.cmd.parse_int(p.arg(buf, 4)) else {
@@ -1292,7 +1291,7 @@ fn cmd_xautoclaim(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
             return pulse.cmd.reply_syntax(mut out)
         }
     }
-    let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_nogroup_key(mut out, k, g) }
+    let .Some(f) = ctx.db.look_again(k, .Stream, now)? else { return reply_nogroup_key(mut out, k, g) }
     if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_key(mut out, k, g) }
     let do_log = ctx.db.journaling && !ctx.replay
     let new_consumer = !ctx.db.streams.at[f.id].group_has_consumer(g, c)
@@ -1411,7 +1410,7 @@ priv struct ReadArgs {
 }
 
 /// Reads the options up to the IDs. None when the error is in `out`.
-priv fn parse_read(p: pulse.resp.Parser, buf: [u8], grouped: bool, mut out: std.bytes.Bytes) -> Option<ReadArgs> {
+priv fn parse_read(p: pulse.resp.Parser, buf: [u8], grouped: bool, now: i64, mut out: std.bytes.Bytes) -> Option<ReadArgs> {
     let a = ReadArgs {}
     let argc = p.argc()
     let i: u64 = 1
@@ -1454,7 +1453,7 @@ priv fn parse_read(p: pulse.resp.Parser, buf: [u8], grouped: bool, mut out: std.
             1 => { a.count = if v > 0i64 { v.to_u64() } else { 0u64 }; .None },
             2 => if v <= 0i64 { .Some("ERR MAXCOUNT must be a positive integer") } else { a.maxcount = v.to_u64(); .None },
             3 => if v <= 0i64 { .Some("ERR MAXSIZE must be a positive integer") } else { a.maxsize = v.to_u64(); .None },
-            4 => if v < 0i64 { .Some("ERR timeout is negative") } else { a.block = .Some(v); .None },
+            4 => if v < 0i64 { .Some("ERR timeout is negative") } else if v > std.i64.MAX - now { .Some("ERR timeout is out of range") } else { a.block = .Some(v); .None },
             _ => if v < 0i64 { .Some("ERR min-idle-time must be a positive integer") } else { a.claim = .Some(v); .None },
         }
         if wrong is .Some(e) {
@@ -1543,7 +1542,6 @@ priv fn end_read(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
         pulse.resp.null_array_resp(mut out, ses.resp)
         return .Continue
     }
-    if wait > std.i64.MAX - now { return pulse.cmd.fail_with(mut out, "ERR timeout is out of range") }
     let keys: Vec<Vec<u8>> = Vec.with_capacity(a.n)
     for j in 0..a.n { keys.push(p.arg(buf, a.keys + j).to_vec()) }
     // A group read also ends, with an error, when its stream or group goes.
@@ -1553,7 +1551,7 @@ priv fn end_read(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
 }
 
 fn cmd_xread(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let .Some(a) = parse_read(p, buf, false, mut out) else { return .Continue }
+    let .Some(a) = parse_read(p, buf, false, now, mut out) else { return .Continue }
     let ids = a.keys + a.n
     for j in 0..a.n {
         let _ = ctx.db.look(p.arg(buf, a.keys + j), .Stream, now)?
@@ -1586,7 +1584,7 @@ fn cmd_xread(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         for i in 0..p.argc() { args.push(p.arg(buf, i).to_vec()) }
         for j in 0..a.n {
             if sel_of(p.arg(buf, ids + j)).kind != .Dollar { continue }
-            let last = if ctx.db.look(p.arg(buf, a.keys + j), .Stream, now)? is .Some(f) { ctx.db.streams.at[f.id].last_id() } else { pulse.stream.Id.min() }
+            let last = if ctx.db.look_again(p.arg(buf, a.keys + j), .Stream, now)? is .Some(f) { ctx.db.streams.at[f.id].last_id() } else { pulse.stream.Id.min() }
             let b = std.bytes.Bytes.with_capacity(42u64)
             last.write(mut b)
             args[ids + j] = b.into_vec()
@@ -1599,7 +1597,7 @@ fn cmd_xread(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 
 
 fn cmd_xreadgroup(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let .Some(a) = parse_read(p, buf, true, mut out) else { return .Continue }
+    let .Some(a) = parse_read(p, buf, true, now, mut out) else { return .Continue }
     let ids = a.keys + a.n
     let group = p.arg(buf, a.group)
     let consumer = p.arg(buf, a.group + 1u64)
@@ -1798,6 +1796,7 @@ fn cmd_xgroup_destroy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pul
 fn cmd_xgroup_setid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     let read: Option<i64> = .None
+    let twice = false
     let i: u64 = 5
     while i < argc {
         let t = p.arg(buf, i)
@@ -1805,6 +1804,7 @@ fn cmd_xgroup_setid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
             if i + 1u64 >= argc { return reply_xgroup_shape(mut out, "SETID") }
             let .Some(v) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
             if v < -1i64 { return pulse.cmd.fail_with(mut out, "ERR value for ENTRIESREAD must be positive or -1") }
+            twice = read is .Some(_)
             read = .Some(v)
             i += 2u64
         } else {
@@ -1816,6 +1816,7 @@ fn cmd_xgroup_setid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
     let id_tok = p.arg(buf, 4)
     let .Some(f) = ctx.db.look(k, .Stream, now)? else { return reply_xgroup_missing(mut out) }
     if !ctx.db.streams.at[f.id].group_exists(g) { return reply_nogroup_consumer(mut out, k, g) }
+    if twice { return reply_xgroup_shape(mut out, "SETID") }
     let last: pulse.stream.Id = if id_tok.len() == 1u64 && id_tok[0] == 36u8 { ctx.db.streams.at[f.id].last_id() } else {
         // Unlike XGROUP CREATE, this takes `-` and `+` too.
         if id_tok.len() > 0 && id_tok[0] == '(' { return err_id(mut out) }

@@ -14,7 +14,8 @@ priv fn class_has(pattern: [u8], at: u64, c: u8, nocase: bool) -> (bool, u64) {
     let i = at + 1
     let neg = i < n && pattern[i] == '^'
     if neg { i += 1 }
-    let x = fold(c, nocase)
+    // Redis compares signed bytes, so those above 127 come before the others.
+    let x = fold(c, nocase) ^ 128
     let hit = false
     while i < n && pattern[i] != ']' {
         let lo = pattern[i]
@@ -25,7 +26,7 @@ priv fn class_has(pattern: [u8], at: u64, c: u8, nocase: bool) -> (bool, u64) {
             i += 2
         } else if i + 2 < n && pattern[i + 1] == '-' {
             hi = pattern[i + 2]
-            if lo > hi {
+            if (lo ^ 128) > (hi ^ 128) {
                 hi = lo
                 lo = pattern[i + 2]
             }
@@ -33,7 +34,7 @@ priv fn class_has(pattern: [u8], at: u64, c: u8, nocase: bool) -> (bool, u64) {
         } else {
             i += 1
         }
-        if x >= fold(lo, nocase) && x <= fold(hi, nocase) { hit = true }
+        if x >= (fold(lo, nocase) ^ 128) && x <= (fold(hi, nocase) ^ 128) { hit = true }
     }
     (hit != neg, if i < n { i + 1 } else { n })
 }

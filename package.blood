@@ -6,5 +6,5 @@ Package {
     toolchain: "0.0.21"
     test_deps: [Dep { name: "verify", source: .Blood }]
     // Who is at the other end of a connection, and what INFO says of the process: the standard library has no calls for that.
-    ffi: Ffi { symbols: ["getsockname", "getpeername", "getpid", "getrusage", "uname", "readlink"] }
+    ffi: Ffi { symbols: ["getsockname", "getpeername", "getpid", "getrlimit", "getrusage", "uname", "readlink", "open", "read", "close", "getpagesize"] }
 }

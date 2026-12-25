@@ -635,3 +635,99 @@ test "database arguments" {
     says(mut db, "SELECT 1", b"+OK\r\n")
     says(mut db, "EXISTS k", b":1\r\n")
 }
+
+/// The hits and misses that `line` counts, a second after `setup`.
+priv fn reads_of(setup: [str], line: [str]) -> (u64, u64) needs { std.test.Asserts } {
+    let db = new_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    for s in setup {
+        let _ = send(mut ctx, mut ses, words(s), 1000)
+    }
+    let (hits, misses) = (ctx.db.hits, ctx.db.misses)
+    let _ = send(mut ctx, mut ses, rq(line), 2000)
+    let seen = (ctx.db.hits - hits, ctx.db.misses - misses)
+    pulse.cmd.give_back(mut ctx, mut db)
+    seen
+}
+
+test "a command that removes expired fields counts one read of the key" {
+    let gone = ["HSET h f v", "HPEXPIRE h 1 FIELDS 1 f", "SADD s m", "SPEXPIRE s 1 MEMBERS 1 m"]
+    let some = ["HSET h f v g w", "HPEXPIRE h 1 FIELDS 1 f", "SADD s m n", "SPEXPIRE s 1 MEMBERS 1 m"]
+    for setup in [gone, some] {
+        assert reads_of(setup, ["HGET", "h", "f"]) == (1, 0)
+        assert reads_of(setup, ["HGETALL", "h"]) == (1, 0)
+        assert reads_of(setup, ["HLEN", "h"]) == (1, 0)
+        assert reads_of(setup, ["SMEMBERS", "s"]) == (1, 0)
+        assert reads_of(setup, ["SINTER", "s"]) == (1, 0)
+        assert reads_of(setup, ["SORT", "s", "ALPHA"]) == (1, 0)
+        assert reads_of(setup, ["SORT_RO", "s", "ALPHA"]) == (1, 0)
+    }
+}
+
+test "sort counts one read of each kind of key" {
+    let setup = ["SADD s 1 2", "RPUSH l 1 2", "ZADD z 1 1"]
+    for k in ["s", "l", "z"] {
+        assert reads_of(setup, ["SORT", k.clone()]) == (1, 0)
+        assert reads_of(setup, ["SORT_RO", k.clone()]) == (1, 0)
+    }
+    assert reads_of(setup, ["SORT", "no"]) == (0, 1)
+}
+
+test "access times of commands that replace or only look at a key" {
+    let db = new_db()
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    ses.db = ctx.db.active
+    let later = 1000i64 + 100 * 1024
+    let setup = ["SET str x", "SADD a 1 2", "ZADD z 1 m", "RPUSH l 2 1", "GEOADD g 1 1 m"]
+    // SMOVE looks at both keys, also when the source is no set.
+    for src in ["str", "none"] {
+        for s in setup { let _ = send(mut ctx, mut ses, words(s), 1000) }
+        let _ = send(mut ctx, mut ses, rq(["SMOVE", src.clone(), "a", "1"]), later)
+        assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "a"]), later), b":0\r\n")
+    }
+    let _ = send(mut ctx, mut ses, words("FLUSHALL"), 1000)
+    // With NO-TOUCH a store command leaves the time of the key it replaces.
+    let stores = ["SINTERSTORE a a", "SUNIONSTORE d a", "SDIFFSTORE d a", "ZUNIONSTORE d 1 z", "ZRANGESTORE d z 0 -1", "SORT l STORE d", "GEOSEARCHSTORE d g FROMMEMBER m BYRADIUS 1 km"]
+    for line in stores {
+        for quiet in [true, false] {
+            for s in setup { let _ = send(mut ctx, mut ses, words(s), 1000) }
+            let _ = send(mut ctx, mut ses, words("SET d old"), 1000)
+            ctx.db.set_quiet(quiet)
+            let _ = send(mut ctx, mut ses, words(line), later)
+            ctx.db.set_quiet(false)
+            let key = if line == stores[0] { "a" } else { "d" }
+            assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", key]), later), std.bytes.of_str(if quiet { ":102\r\n" } else { ":0\r\n" }))
+        }
+    }
+    // RESTORE makes a new key, so it always starts the time again.
+    let body = send(mut ctx, mut ses, words("DUMP str"), 1000)
+    let from = (body.index_of('\n') ?? 0) + 1
+    let restore = rqb([b"RESTORE".to_vec(), b"d".to_vec(), b"0".to_vec(), body[from..body.len() - 2].to_vec(), b"REPLACE".to_vec()])
+    let _ = send(mut ctx, mut ses, words("SET d old"), 1000)
+    ctx.db.set_quiet(true)
+    assert std.bytes.eq(send(mut ctx, mut ses, restore, later), b"+OK\r\n")
+    ctx.db.set_quiet(false)
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["OBJECT", "IDLETIME", "d"]), later), b":0\r\n")
+    // Under LFU the counter goes on from the old one, and one command counts once.
+    let _ = ctx.config_set(b"maxmemory-policy", "allkeys-lfu")
+    let _ = ctx.config_set(b"lfu-log-factor", "0")
+    for s in setup { let _ = send(mut ctx, mut ses, words(s), later) }
+    for line in ["SET d old", "TOUCH d", "SUNIONSTORE d a"] { let _ = send(mut ctx, mut ses, words(line), later) }
+    let before = ctx.db.access_freq(b"d", later) ?? 0
+    let _ = send(mut ctx, mut ses, words("SMOVE a d 7"), later)
+    let _ = send(mut ctx, mut ses, words("SADD a 9"), later)
+    let mid = ctx.db.access_freq(b"d", later) ?? 0
+    assert before >= 7 && mid == before + 1
+    let _ = send(mut ctx, mut ses, words("SMOVE a d 9"), later)
+    assert ctx.db.access_freq(b"d", later) == .Some(mid + 1)
+    pulse.cmd.give_back(mut ctx, mut db)
+}
+
+priv fn words(line: str) -> Vec<u8> {
+    let out: Vec<str> = []
+    for w in line.split(" ") { out.push(w.clone()) }
+    rq(out)
+}

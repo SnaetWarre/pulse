@@ -15,6 +15,7 @@ import multiprocessing.connection
 import os
 import random
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -1833,6 +1834,140 @@ def hotkeys(ctx):
             c.close()
 
 
+@test("keyspace_looks", checks=("counts", "events", "idle"), timeout=60)
+def keyspace_looks(ctx):
+    """keyspace_hits and keyspace_misses, the event keymiss, and which commands count as a use of a key, compared with Redis."""
+    servers = [ctx.start_target(), ctx.start_redis()]
+    conns, listeners = ([ctx.conn(srv) for srv in servers] for _ in range(2))
+
+    def setup(c):
+        c.command("FLUSHALL")
+        for line in ("SET s foobar", "RPUSH l a b", "HSET h f v", "SADD t a b", "ZADD z 1 a 2 b", "XADD x 1-1 f v", "PFADD p a", "SET s2 abc"):
+            c.command(*line.split(" "))
+
+    def counts(c):
+        body = c.command("INFO", "stats")[1][1]
+        return [int(re.search(rb"keyspace_%s:(\d+)" % n, body)[1]) for n in (b"hits", b"misses")]
+
+    lines = """GET s|GET no|GET l|MGET s no l|STRLEN s|STRLEN no|GETBIT s 0|EXISTS s no|TYPE s|TYPE no|GETEX s|GETEX no|GETDEL s|BITCOUNT s|DIGEST s|TTL s|TTL no
+SET s x GET|SET no x GET|SET s x|SET s x NX|GETSET s x|APPEND s x|INCR n|LRANGE l 0 -1|LLEN l|LLEN no|LPUSH l x|LPOP no|HGET h f|HGET h no|HGET no f|HGETALL h|HSET h f w
+SISMEMBER t a|SINTER t no|SUNION t no|SDIFFSTORE d t no|SMOVE t d a|ZSCORE z a|ZSCORE no a|ZRANGE z 0 -1|ZUNIONSTORE d 2 z no|XRANGE x - +|XLEN no|XREAD STREAMS x no 0 0
+PFCOUNT p no|PFMERGE d p no|BITOP AND d s no|COPY s d|COPY no d|SORT l ALPHA STORE d|DUMP s|DUMP no|OBJECT ENCODING s|OBJECT ENCODING no|OBJECT IDLETIME no|PERSIST s|EXPIRE s 100
+EXPIRE no 100|DEL s no|UNLINK no|TOUCH s no|RENAME s d|LCS s s2|LCS s no|SUBSTR s 0 1|RANDOMKEY""".replace("\n", "|").split("|")
+    for line in lines:
+        got = []
+        for c in conns:
+            setup(c)
+            c.command("CONFIG", "RESETSTAT")
+            c.command(*line.split(" "))
+            got.append(counts(c))
+        ctx.check("counts", got[0] == got[1], f"{line}: pulse {got[0]} redis {got[1]}")
+
+    for c, l in zip(conns, listeners):
+        setup(c)
+        c.command("CONFIG", "SET", "notify-keyspace-events", "KE$m")
+        l.command("PSUBSCRIBE", "__key*")
+    for line in ("GET no", "GET s", "MGET no s no2", "HGET no f", "TTL no", "SET no x", "EXISTS no", "TYPE no3", "OBJECT ENCODING no3", "GETDEL no3", "DEL no3", "EXPIRE no3 1", "SUNION no3 t", "INCREX f BYFLOAT 1.5", "INCREX n", "SELECT 1", "GET s"):
+        for c in conns:
+            c.command(*line.split(" "))
+    got = []
+    for c, l in zip(conns, listeners):
+        c.command("PUBLISH", "__key_end", "x")
+        seen = []
+        while not seen or b"__key_end" not in seen[-1]:
+            seen.append(bytes(l.read_reply_raw()[0]))
+        got.append(seen)
+    ctx.check("events", got[0] == got[1] and len(got[0]) > 10, f"pulse {got[0]} redis {got[1]}")
+
+    for line in ("PERSIST i", "EXPIRE i 100", "PEXPIREAT i 99999999999999", "BLESS SET i NO-EVICT", "BLESS CLEAR i NO-EVICT", "COPY i i2", "COPY other i", "RENAMENX i other", "RENAMENX other i",
+                 "RENAME i i", "SETNX i 1", "SET i 1 NX", "MSETNX i 1 b 2", "GET i", "TTL i", "TYPE i", "EXISTS i", "OBJECT ENCODING i", "DUMP i", "LPUSH i x", "HGET i f", "MGET i", "STRLEN i", "TOUCH i"):
+        got = []
+        for c in conns:
+            c.command("FLUSHALL")
+            c.command("SET", "src", "v")
+            c.command("SET", "other", "v")
+            c.command("RESTORE", "i", "50000" if line.startswith("PERSIST") else "0", c.command("DUMP", "src")[1][1], "IDLETIME", "1000")
+            c.command(*line.split(" "))
+            idle = plain(c.command("OBJECT", "IDLETIME", "i")[1])
+            got.append(idle > 900 if isinstance(idle, int) else idle)
+        ctx.check("idle", got[0] == got[1], f"{line}: is old: pulse {got[0]} redis {got[1]}")
+    for c in conns + listeners:
+        c.close()
+
+
+@test("blocking_timeouts", checks=("same",), timeout=60)
+def blocking_timeouts(ctx):
+    """Which timeouts the blocking commands take, refuse, or end after a moment, compared with Redis."""
+    servers = [ctx.start_target(), ctx.start_redis()]
+    values = """9000000001 1e10 9e15 9.22e15 9.23e15 1e19 inf -inf 1e400 1e4000 1e5000 1e-400 1e-5000 0x1 0x1p-7 0x 0x0 -0x1p-10 0 -0 -0.0001 -0.001 -0.0011 -0.00100000000000000001
+        -0.001000000000000000000001 -0.002 -1 -1e19 1a 1e nan 0.00001 .02 9223372036854775""".split()
+    commands = [("BLPOP", "no", v) for v in values + ["", " 1", "1 ", "1\0"]]
+    commands += [c for v in ("1e10", "0x1p-7", "-0.0001", "1e19", "x") for c in (("BRPOP", "no", v), ("BLMOVE", "a", "b", "LEFT", "RIGHT", v), ("BRPOPLPUSH", "a", "b", v), ("BLMPOP", v, "1", "a", "LEFT"),
+                                                                              ("BZPOPMIN", "a", v), ("BZPOPMAX", "a", v), ("BZMPOP", v, "1", "a", "MIN"))]
+
+    def ask(srv):
+        socks = []
+        for command in commands:
+            s = socket.create_connection((srv.host, srv.port), timeout=5.0)
+            s.sendall(resp(*command))
+            socks.append(s)
+        time.sleep(0.5)
+        got = []
+        for s in socks:
+            s.setblocking(False)
+            try:
+                got.append(s.recv(1000))
+            except BlockingIOError:
+                got.append("waits")
+            s.close()
+        return got
+
+    for command, ours, theirs in zip(commands, *map(ask, servers)):
+        ctx.check("same", ours == theirs, f"{command}: pulse {ours!r} redis {theirs!r}")
+
+
+@test("lcs_memory", checks=("bounded", "refused", "alive", "close"), pulse_only=True, timeout=60)
+def lcs_memory(ctx):
+    """LCS takes little for a short string and a long one, and refuses what can't be allocated."""
+    srv = ctx.start_target()
+    c = ctx.conn(srv, timeout=30.0)
+    c.command("SET", "one", "x")
+    c.command("SET", "big", bytes(random.Random(1).randbytes(20_000_000)))
+    before = read_rss_bytes(srv.proc.pid)
+    peak = lambda: int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{srv.proc.pid}/status").read())[1]) * 1024
+    r = c.command("LCS", "one", "big", "LEN")[0]
+    # Up to one bit a byte for each row, and there are three. The string is copied too.
+    ctx.check("bounded", r == b":1\r\n" and peak() - before < 100_000_000, f"{r!r}, from {before} to {peak()}")
+    c.close()
+
+    srv = ctx.start_target()
+    resource.prlimit(srv.proc.pid, resource.RLIMIT_AS, (40_000_000_000, 40_000_000_000))
+    c = ctx.conn(srv, timeout=30.0)
+    c.command("CONFIG", "SET", "proto-max-bulk-len", str(2**63 - 1))
+    c.command("SET", "a", "x" * 3_000_000)
+    c.command("SET", "b", "y" * 3_000_000)
+    r = c.command("LCS", "a", "b")[0]
+    ctx.check("refused", r == b"-ERR Insufficient memory, failed allocating transient memory for LCS\r\n", repr(r)[:200])
+    ctx.check("alive", c.command("PING")[0] == b"+PONG\r\n")
+    c.close()
+
+    # Around the limit it answers or refuses, but it goes on. All 256 bytes are in both strings.
+    srv = ctx.start_target()
+    c = ctx.conn(srv, timeout=30.0)
+    size = lambda: int(re.search(r"VmSize:\s+(\d+)", open(f"/proc/{srv.proc.pid}/status").read())[1]) * 1024
+    n, table, start = 8_000_000, 258 * 1_000_000, size()
+    c.command("CONFIG", "SET", "proto-max-bulk-len", str(2**40))
+    c.command("SET", "a", bytes(range(256)))
+    c.command("SET", "b", random.Random(1).randbytes(n))
+    got = []
+    for factor in (0.5, 1.0, 1.05, 1.1, 1.2, 1.4, 2.0):
+        resource.prlimit(srv.proc.pid, resource.RLIMIT_AS, (int(start + 2 * n + factor * table), resource.RLIM_INFINITY))
+        time.sleep(0.3)
+        got.append(c.command("LCS", "a", "b", "LEN")[0])
+    ctx.check("close", got[0].startswith(b"-ERR Insufficient") and got[-1] == b":256\r\n" and c.command("PING")[0] == b"+PONG\r\n", repr(got))
+    c.close()
+
+
 @test("startup_settings", checks=("file", "errors", "names", "debug", "users"), timeout=60)
 def startup_settings(ctx):
     """A configuration file and options, compared with Redis."""
@@ -2619,7 +2754,7 @@ def aof_wait_for_disk(ctx):
             srv.proc.wait(timeout=10)
 
 
-@test("aof_databases_and_fields", checks=("database", "fields"), pulse_only=True, timeout=60)
+@test("aof_databases_and_fields", checks=("database", "fields", "expiry"), pulse_only=True, timeout=60)
 def aof_databases_and_fields(ctx):
     path = os.path.join(ctx.tmpdir, "dbs.aof")
     flags = ["--databases", "40"]
@@ -2632,12 +2767,20 @@ def aof_databases_and_fields(ctx):
         c.command("HPEXPIRE", "h", "50", "FIELDS", "5000", *names)
         time.sleep(0.3)
         expect_raw(c, ("HLEN", "h"), b":1\r\n")
+        payload = c.command("DUMP", "k")[1][1]
+        for args in (("until", "4102444800000", payload, "ABSTTL"), ("for", "5000000", payload)):
+            expect_raw(c, ("RESTORE", *args), b"+OK\r\n")
     srv.signal_and_wait(signal.SIGINT, 3.0)
     srv = ctx.start_pulse(aof=path, extra_args=flags)
     with ctx.conn(srv) as c:
         expect_raw(c, ("SELECT", "39"), b"+OK\r\n")
         raw, _ = c.command("GET", "k")
         ctx.check("database", raw == b"$1\r\nv\r\n", repr(raw))
+        ctx.check("expiry", c.command("PEXPIRETIME", "until")[0] == b":4102444800000\r\n")
+        # Another server can read the log too, so it says that the times are absolute.
+        with open(path, "rb") as f:
+            log = f.read()
+        ctx.check("expiry", log.count(b"RESTORE") == log.count(b"ABSTTL") == 2)
         raw, _ = c.command("HGETALL", "h")
         ctx.check("fields", raw == b"*2\r\n$5\r\nstays\r\n$1\r\n1\r\n", repr(raw[:200]))
 
@@ -4721,8 +4864,9 @@ def dump_restore_hostile(ctx):
         ctx.check("counters", ok, repr((first, again, info)))
         # One live entry and many deleted ones took time that grew with the square of their number.
         many = [(1, 0)] + [(i, 1) for i in range(2, 100_002)]
+        dump = stream(many, 1, 100_001, 100_001) + b"\x11\x00" + bytes(8)
         start = time.monotonic()
-        expect_raw(c, ("RESTORE", "d", "0", stream(many, 1, 100_001, 100_001) + b"\x11\x00" + bytes(8)), b"+OK\r\n")
+        expect_raw(c, ("RESTORE", "d", "0", dump), b"+OK\r\n")
         took = time.monotonic() - start
         ctx.check("deleted", took < 1.5, f"took {took:.2f} s")
         # 450 kB that would become a list of 20 million items.

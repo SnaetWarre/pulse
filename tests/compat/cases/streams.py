@@ -229,4 +229,54 @@ def build():
         cmd("XINFO", "GROUPS", "str"),
     ]))
 
+    cases.append(C("xsetid-entries-read", "xsetid", [
+        cmd("XADD", "s", "1", "a", "b"),
+        cmd("XADD", "s", "5", "a", "b"),
+        cmd("XGROUP", "CREATE", "s", "g", "0"),
+        cmd("XGROUP", "SETID", "s", "g", "3", "ENTRIESREAD", "10"),
+        cmd("XREADGROUP", "GROUP", "g", "c", "STREAMS", "s", ">"),
+        cmd("XINFO", "GROUPS", "s"),
+        cmd("XSETID", "s", "9"),
+        cmd("XINFO", "GROUPS", "s"),
+        cmd("XSETID", "s", "9", "ENTRIESADDED", "2"),
+        cmd("XINFO", "GROUPS", "s"),
+        cmd("XSETID", "s", "9", "ENTRIESADDED", "9"),
+        cmd("XGROUP", "SETID", "s", "g", "5", "ENTRIESREAD", "9"),
+        cmd("XSETID", "s", "9", "ENTRIESADDED", "3"),
+        cmd("XINFO", "GROUPS", "s"),
+    ]))
+
+    cases.append(C("xread-block-out-of-range", "xreadgroup", [
+        cmd("XADD", "t", "1-1", "f", "v"),
+        cmd("XADD", "t", "2-1", "f", "v"),
+        cmd("XGROUP", "CREATE", "t", "g", "0"),
+        cmd("XREADGROUP", "GROUP", "g", "c", "COUNT", "1", "STREAMS", "t", ">"),
+        cmd("XREADGROUP", "GROUP", "g", "c", "BLOCK", "9223372036854775807", "STREAMS", "t", ">"),
+        cmd("XREAD", "BLOCK", "9223372036854775807", "STREAMS", "t", "0"),
+        cmd("XGROUP", "DELCONSUMER", "t", "g", "c"),
+        cmd("MULTI"),
+        cmd("XREAD", "BLOCK", "9223372036854775807", "STREAMS", "no", "$"),
+        cmd("EXEC"),
+    ]))
+
+    cases.append(C("xpending-xgroup-extra-arguments", "xpending", [
+        cmd("XADD", "t", "1-1", "f", "v"),
+        cmd("XGROUP", "CREATE", "t", "g", "0"),
+        cmd("XPENDING", "t", "g", "IDLE", "0", "-", "+", "10", "c", "extra"),
+        cmd("XPENDING", "t", "g", "IDLE", "x", "-", "+", "10", "c", "extra"),
+        cmd("XPENDING", "t", "g", "-", "+", "10", "c", "extra"),
+        cmd("XPENDING", "t", "g", "-", "+", "10", "c", "e", "e", "e"),
+        cmd("XPENDING", "t", "g", "IDLE", "x", "-"),
+        cmd("XPENDING", "t", "g", "IDLE", "x", "-", "+"),
+        cmd("XPENDING", "t", "g", "IDLE", "0", "-", "+"),
+        cmd("XSETID", "t", "1", "MAXDELETEDID", "99999999999999", "ENTRIESADDED", "-1"),
+        cmd("XSETID", "t", "1", "MAXDELETEDID", "99999999999999", "ENTRIESADDED", "x"),
+        cmd("XSETID", "t", "1", "MAXDELETEDID", "99999999999999", "BAD"),
+        cmd("XSETID", "t", "1", "ENTRIESADDED", "-1", "MAXDELETEDID", "99999999999999"),
+        cmd("XGROUP", "SETID", "t", "g", "0", "ENTRIESREAD", "0", "ENTRIESREAD", "1"),
+        cmd("XGROUP", "SETID", "t", "g", "0", "ENTRIESREAD", "0", "ENTRIESREAD", "x"),
+        cmd("XGROUP", "SETID", "no", "g", "0", "ENTRIESREAD", "0", "ENTRIESREAD", "1"),
+        cmd("XGROUP", "SETID", "t", "no", "0", "ENTRIESREAD", "0", "ENTRIESREAD", "1"),
+    ]))
+
     return cases
