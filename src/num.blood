@@ -155,8 +155,9 @@ pub fn parse_double(d: [u8]) -> Option<f64> {
 }
 
 /// A score range bound, which Redis reads more loosely than a score: leading white space is
-/// skipped, nothing at all is 0, and a number too large or too small for a double is let through.
+/// skipped, a zero byte ends it, nothing at all is 0, and a number too large or too small for a double is let through.
 pub fn parse_bound(s: [u8]) -> Option<f64> {
+    let s = s[0..std.bytes.find_byte(s, 0, s.len(), 0)]
     if s.len() == 0u64 { return .Some(0.0) }
     let i: u64 = 0
     while i < s.len() && (s[i] == ' ' || s[i] >= 9u8 && s[i] <= 13u8) { i += 1 }
@@ -1064,6 +1065,9 @@ const EXT_EMAX: i32 = 16383
 const EXT_PREC: u64 = 64u64
 const MAX_DEC_DIGITS: u64 = 12000u64
 
+/// The largest finite value.
+pub fn Ext.largest() -> Ext { Ext { neg: false, exp: EXT_EMAX, sig: std.u64.MAX, kind: 1u8 } }
+
 pub fn Ext.zero(neg: bool) -> Ext { Ext { neg, exp: 0i32, sig: 0u64, kind: 0u8 } }
 
 pub fn Ext.is_zero(x: Ext) -> bool { x.kind == 0u8 }
@@ -1072,13 +1076,48 @@ pub fn Ext.is_finite(x: Ext) -> bool { x.kind <= 1u8 }
 
 pub fn Ext.is_nan(x: Ext) -> bool { x.kind == 3u8 }
 
+/// 1000 times `x`, rounded up to a whole number. The product is a long double too, as in Redis, so
+/// it is rounded first. Outside of an i64 it is the nearest one.
+@overflow(wrap)
+pub fn Ext.thousandfold(x: Ext) -> i64 {
+    if x.kind == 0u8 { return 0 }
+    let far: i64 = if x.neg { std.i64.MIN } else { std.i64.MAX }
+    if x.kind != 1u8 || x.exp >= 63 { return far }
+    // Less than a thousandth of what counts.
+    if x.exp < -63 { return if x.neg { 0 } else { 1 } }
+    // The product as `hi` times 2^64 and `lo`.
+    let upper = (x.sig >> 32) * 1000
+    let lo = x.sig * 1000
+    let hi = (upper + (((x.sig & 0xffff_ffff) * 1000) >> 32)) >> 32
+    // `hi` has 9 or 10 bits, as the top bit of `sig` is set.
+    let drop: u64 = if hi >= 512 { 10 } else { 9 }
+    let sig = (hi << (64 - drop)) | (lo >> drop)
+    let rest = lo & ((1u64 << drop) - 1)
+    let half = 1u64 << (drop - 1)
+    let shift = 63i64 - x.exp.to_i64() - drop.to_i64()
+    if rest > half || rest == half && sig & 1 == 1 {
+        sig += 1
+        if sig == 0 {
+            sig = 1u64 << 63
+            shift -= 1
+        }
+    }
+    if shift <= 0 { return far }
+    if shift >= 64 { return if x.neg { 0 } else { 1 } }
+    let by = shift.to_u64()
+    let whole = (sig >> by).to_i64()
+    if x.neg { return -whole }
+    if sig & ((1u64 << by) - 1) != 0 && whole != far { whole + 1 } else { whole }
+}
+
 /// Parses a long double exactly as INCRBYFLOAT accepts one: no spaces, nan rejected, inf
 /// accepted, hex floats accepted, decimal literals that overflow to infinity or underflow to
 /// zero rejected (zero mantissa accepted). `None` is the "value is not a valid float" case.
 @overflow(wrap)
 pub fn parse_ext(d: [u8]) -> Option<Ext> {
     let n = d.len()
-    if n == 0u64 { return .None }
+    // Redis has room for 5,119 characters.
+    if n == 0u64 || n >= 5120u64 { return .None }
     let i: u64 = 0u64
     let neg = d[0] == 45u8
     if d[0] == 45u8 || d[0] == 43u8 { i = 1u64 }

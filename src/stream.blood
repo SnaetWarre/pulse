@@ -1069,15 +1069,16 @@ pub fn Stream.set_id(mut s: Stream, last: Id, entries_added: Option<u64>, max_de
     if entries_added is .Some(n) {
         let v = entries_added ?? 0
         if v < s.count { fail SetIdEntriesTooSmall {} }
+        let fell = v < s.added
         s.added = v
+        // No group has read more than was ever added. Redis looks at that only here.
+        if fell { for i in 0..s.groups.len() { s.groups[i].entries_read = clamp_entries_read(s, s.groups[i].entries_read) } }
     }
     if max_deleted is .Some(md) {
         // Zero says nothing about deleted entries.
         if !md.is_zero() { s.max_deleted = md }
     }
     s.last = last
-    // No group has read more than was ever added.
-    for i in 0..s.groups.len() { s.groups[i].entries_read = clamp_entries_read(s, s.groups[i].entries_read) }
 }
 
 /// The slot of a live consumer group, or `.None`.

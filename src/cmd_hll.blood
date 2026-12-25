@@ -104,6 +104,7 @@ fn cmd_pfmerge(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64
             pulse.hll.raise(mut regs, h)?
         }
     }
+    ctx.db.reads = 0
     let dst = p.arg(buf, 1)
     let old = if ctx.db.get(dst, now)? is .Some(h) { h.to_vec() } else { pulse.hll.create() }
     // What has nothing to gain keeps its bytes, but not its count.

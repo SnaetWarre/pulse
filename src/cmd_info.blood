@@ -133,7 +133,7 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("evicted_keys:${ctx.db.evicted}\r\nblessed_keys:${ctx.db.blessed}\r\nevicted_clients:0\r\nevicted_scripts:0\r\n")
     let exceeded = if ctx.over_since == 0 { 0 } else { ctx.now_ms - ctx.over_since }
     b.push_str("total_eviction_exceeded_time:${ctx.over_ms + exceeded}\r\ncurrent_eviction_exceeded_time:$exceeded\r\n")
-    b.push_str("keyspace_hits:${ctx.keyspace_hits}\r\nkeyspace_misses:${ctx.keyspace_misses}\r\npubsub_channels:${ctx.topic_names(pulse.ctx.CHANNEL).len()}\r\n")
+    b.push_str("keyspace_hits:${ctx.db.hits}\r\nkeyspace_misses:${ctx.db.misses}\r\npubsub_channels:${ctx.topic_names(pulse.ctx.CHANNEL).len()}\r\n")
     b.push_str("pubsub_patterns:${ctx.topic_names(pulse.ctx.PATTERN).len()}\r\npubsubshard_channels:${ctx.topic_names(pulse.ctx.SHARD).len()}\r\n")
     push_zeros(mut b, "latest_fork_usec total_forks migrate_cached_sockets slave_expires_tracked_keys active_defrag_hits active_defrag_misses active_defrag_key_hits active_defrag_key_misses total_active_defrag_time current_active_defrag_time")
     b.push_str("tracking_total_keys:${ctx.track.keys()}\r\ntracking_total_items:${ctx.track.items}\r\ntracking_total_prefixes:${ctx.track.prefixes()}\r\n")

@@ -288,8 +288,9 @@ fn raw_increx_float(cur: [u8], inc: [u8], lb: [u8], ub: [u8], flags: i64, mut ou
     let has_lo = (flags & 1i64) != 0i64
     let has_hi = (flags & 2i64) != 0i64
     let sat = (flags & 4i64) != 0i64
-    let lo = pulse.num.Ext.zero(false)
-    let hi = pulse.num.Ext.zero(false)
+    // Without a bound, the largest long double is one.
+    let hi = pulse.num.Ext.largest()
+    let lo = pulse.num.neg_ext(hi)
     if has_lo {
         lo = match ld_parse(lb) {
             .Bad => return -5i64,
@@ -304,32 +305,16 @@ fn raw_increx_float(cur: [u8], inc: [u8], lb: [u8], ub: [u8], flags: i64, mut ou
             .Val { v } => v,
         }
     }
-    if has_lo && has_hi && ld_cmp(lo, hi) > 0i32 { return -7i64 }
-    let applied = true
-    let sum = pulse.num.Ext.zero(false)
-    match ld_add_res(a, b) {
-        .Val { v } => sum = v,
-        .Inf { neg } => {
-            if !sat { return -8i64 }
-            sum = ld_inf(neg)
-        },
+    if ld_cmp(lo, hi) > 0i32 { return -7i64 }
+    let sum = match ld_add_res(a, b) {
+        .Val { v } => v,
+        .Inf { neg } => ld_inf(neg),
         .NaN => return -8i64,
     }
-    if ld_is_inf(sum) {
-        if sat {
-            if sum.neg {
-                if has_lo && !ld_is_inf(lo) { sum = lo } else { return -8i64 }
-            } else {
-                if has_hi && !ld_is_inf(hi) { sum = hi } else { return -8i64 }
-            }
-        } else { return -8i64 }
-    }
-    if has_lo && ld_cmp(sum, lo) < 0i32 {
-        if sat { sum = lo } else { applied = false }
-    }
-    if has_hi && ld_cmp(sum, hi) > 0i32 {
-        if sat { sum = hi } else { applied = false }
-    }
+    // Infinity is past any bound, also past an infinite one.
+    let (low, high) = (ld_cmp(sum, lo) < 0i32, ld_cmp(sum, hi) > 0i32)
+    let applied = sat || !low && !high && !ld_is_inf(sum)
+    if sat && low { sum = lo } else if sat && high { sum = hi }
     if !applied {
         pulse.num.push_ext_decimal(mut out, a)
         dout.push("0")
@@ -338,7 +323,7 @@ fn raw_increx_float(cur: [u8], inc: [u8], lb: [u8], ub: [u8], flags: i64, mut ou
     pulse.num.push_ext_decimal(mut out, sum)
     let d = match ld_sub(sum, a) {
         .Val { v } => v,
-        .Inf { .. } => return -8i64,
+        .Inf { .. } => return -9i64,
         .NaN => return -8i64,
     }
     pulse.num.push_ext_decimal(mut dout, d)
@@ -460,10 +445,8 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
 @inline(always)
 fn get(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     if ctx.db.get(p.arg(buf, 1), now)? is .Some(v) {
-        ctx.keyspace_hits += 1
         pulse.resp.bulk(mut out, v)
     } else {
-        ctx.keyspace_misses += 1
         pulse.resp.null_bulk_resp(mut out, ses.resp)
     }
     .Continue
@@ -543,7 +526,9 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
         }
         expire_ms = ms
     }
-    let kind = ctx.db.kind_of(k, now)
+    let kind: Option<pulse.db.Kind> = if want_get {
+        ctx.db.read_kind(k, now)
+    } else if ctx.db.look_any(k, now) is .Some((kd, _)) { .Some(kd) } else { .None }
     let exists = kind is .Some(_)
     let old_exp: i64 = ctx.db.expiry(k, now) ?? 0
     let old: Option<Vec<u8>> = if exists {
@@ -624,7 +609,7 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
 
 fn setnx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 1)
-    if ctx.db.find(k, now) is .Some(_) {
+    if ctx.db.visit(k, now) is .Some(_) {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
@@ -795,10 +780,8 @@ fn mget(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser
             pulse.db.WrongType { .. } => Option.None,
         }
         if got is .Some(v) {
-            ctx.keyspace_hits += 1
             pulse.resp.bulk(mut out, v)
         } else {
-            ctx.keyspace_misses += 1
             pulse.resp.null_bulk_resp(mut out, ses.resp)
         }
         i += 1u64
@@ -826,7 +809,7 @@ fn msetnx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     if (argc - 1u64) % 2u64 != 0u64 { return pulse.cmd.reply_arity(mut out, "msetnx") }
     let i: u64 = 1u64
     while i < argc {
-        if ctx.db.find(p.arg(buf, i), now) is .Some(_) {
+        if ctx.db.visit(p.arg(buf, i), now) is .Some(_) {
             pulse.resp.integer(mut out, 0)
             return .Continue
         }
@@ -903,7 +886,7 @@ fn msetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     let j: u64 = 0
     while j < numkeys {
         let k = p.arg(buf, 2u64 + j * 2u64)
-        let exists = ctx.db.find(k, now) is .Some(_)
+        let exists = ctx.db.visit(k, now) is .Some(_)
         if cond == COND_NX && exists { pulse.resp.integer(mut out, 0); return .Continue }
         if cond == COND_XX && !exists { pulse.resp.integer(mut out, 0); return .Continue }
         j += 1u64
@@ -1093,6 +1076,13 @@ struct MatchRun {
 
 fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
+    let k1 = p.arg(buf, 1)
+    let k2 = p.arg(buf, 2)
+    let (is1, is2) = (ctx.db.look_any(k1, now), ctx.db.look_any(k2, now))
+    ctx.db.reads = 0
+    if is1 is .Some((kd, _)) && kd != .Str || is2 is .Some((kd, _)) && kd != .Str {
+        return pulse.cmd.fail_with(mut out, "ERR The specified keys must contain string values")
+    }
     let want_len = false
     let want_idx = false
     let with_matchlen = false
@@ -1123,20 +1113,25 @@ fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
     if want_len && want_idx {
         return pulse.cmd.fail_with(mut out, "ERR If you want both the length and indexes, please just use IDX.")
     }
-    let k1 = p.arg(buf, 1)
-    let k2 = p.arg(buf, 2)
-    if ctx.db.kind_of(k1, now) is .Some(kd) && kd != .Str {
-        return pulse.cmd.fail_with(mut out, "ERR The specified keys must contain string values")
-    }
-    if ctx.db.kind_of(k2, now) is .Some(kd) && kd != .Str {
-        return pulse.cmd.fail_with(mut out, "ERR The specified keys must contain string values")
-    }
     let a: Vec<u8> = if ctx.db.get(k1, now)? is .Some(v) { v.to_vec() } else { [] }
     let b: Vec<u8> = if ctx.db.get(k2, now)? is .Some(v) { v.to_vec() } else { [] }
     let av = a.view_of()
     let bv = b.view_of()
     let n = av.len()
     let m = bv.len()
+    // The table may use as much memory as the longest string, as in the reference.
+    let cells = (n + 1u64).saturating_mul(m + 1u64)
+    if cells.saturating_mul(4u64) > max_bulk(ctx) {
+        return pulse.cmd.fail_with(mut out, "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len")
+    }
+    // Nothing here can take back an allocation that fails, so what can't work is refused before.
+    let size = pulse.lcs.Table.size(n, m, !want_len)
+    // Some more for the reply, and for what the allocator adds.
+    let whole = size.saturating_add(size / 16 + n + m + 1_048_576)
+    let has = ctx.process.memory
+    if has != 0 && size > has.saturating_sub(ctx.db.used()) || whole > ctx.process.may_map() {
+        return pulse.cmd.fail_with(mut out, "ERR Insufficient memory, failed allocating transient memory for LCS")
+    }
     if n == 0u64 || m == 0u64 {
         if want_len {
             pulse.resp.integer(mut out, 0)
@@ -1150,11 +1145,6 @@ fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
             pulse.resp.bulk(mut out, [])
         }
         return .Continue
-    }
-    // The table may use as much memory as the longest string, as in the reference.
-    let cells = (n + 1u64).saturating_mul(m + 1u64)
-    if cells.saturating_mul(4u64) > max_bulk(ctx) {
-        return pulse.cmd.fail_with(mut out, "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len")
     }
     let table = pulse.lcs.Table.fill(av, bv, !want_len)
     let lcs_len = table.length()
@@ -1234,12 +1224,17 @@ fn delex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     let argc = p.argc()
     if argc != 2u64 && argc != 4u64 { return pulse.cmd.reply_arity(mut out, "delex") }
     let k = p.arg(buf, 1)
-    let kind = ctx.db.kind_of(k, now)
+    let kind: Option<pulse.db.Kind> = if argc == 4 {
+        ctx.db.read_kind(k, now)
+    } else if ctx.db.look_any(k, now) is .Some((kd, _)) { .Some(kd) } else { .None }
     if kind is .None {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
     if argc == 4u64 {
+        if kind != .Some(.Str) {
+            return pulse.cmd.fail_with(mut out, "ERR Key should be of string type if conditions are specified")
+        }
         if !(pulse.cmd.name_is(p.arg(buf, 2), "IFEQ") || pulse.cmd.name_is(p.arg(buf, 2), "IFNE")
             || pulse.cmd.name_is(p.arg(buf, 2), "IFDEQ") || pulse.cmd.name_is(p.arg(buf, 2), "IFDNE")) {
             return pulse.cmd.fail_with(mut out, "ERR Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE")
@@ -1272,9 +1267,6 @@ fn delex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
             pulse.resp.integer(mut out, 0)
         }
         return .Continue
-    }
-    if argc == 4u64 {
-        return pulse.cmd.fail_with(mut out, "ERR Key should be of string type if conditions are specified")
     }
     let _ = ctx.db.remove(k, now)
     ctx.changed(k)
@@ -1366,8 +1358,8 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
         } else {
             return pulse.cmd.reply_syntax(mut out)
         }
+        if enx && exp_kind == EXP_PERSIST { return pulse.cmd.reply_syntax(mut out) }
     }
-    if enx && exp_kind == EXP_PERSIST { return pulse.cmd.reply_syntax(mut out) }
     let is_float = mode == 2u8
     if !is_float {
         let lbv: i64 = if lb_i != 0u64 {
@@ -1390,8 +1382,8 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
             .Inf { .. } => return pulse.cmd.fail_with(mut out, "ERR BYFLOAT increment cannot be Infinity"),
             .Val { .. } => {},
         }
-        let mut_lo = pulse.num.Ext.zero(false)
-        let mut_hi = pulse.num.Ext.zero(false)
+        let mut_hi = pulse.num.Ext.largest()
+        let mut_lo = pulse.num.neg_ext(mut_hi)
         if lb_i != 0u64 {
             mut_lo = match ld_parse(p.arg(buf, lb_i)) {
                 .Bad => return pulse.cmd.fail_with(mut out, "ERR LBOUND is not a valid float"),
@@ -1406,10 +1398,9 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
                 .Val { v } => v,
             }
         }
-        if lb_i != 0u64 && ub_i != 0u64 && ld_cmp(mut_lo, mut_hi) > 0i32 {
+        if ld_cmp(mut_lo, mut_hi) > 0i32 {
             return pulse.cmd.fail_with(mut out, "ERR LBOUND can't be greater than UBOUND")
         }
-        let _ = (mut_lo, mut_hi)
     }
     let expire_ms: i64 = 0
     if exp_kind == EXP_EX || exp_kind == EXP_PX || exp_kind == EXP_EXAT || exp_kind == EXP_PXAT {
@@ -1423,6 +1414,7 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     }
     if enx && exp_kind == EXP_NONE { return pulse.cmd.fail_with(mut out, "ERR ENX flag requires an expiration") }
     let k = p.arg(buf, 1)
+    let _ = ctx.db.visit(k, now)
     let old_kind = ctx.db.kind_of(k, now)
     let old_bytes: Option<Vec<u8>> = if old_kind is .Some(.Str) {
         if ctx.db.get(k, now)? is .Some(v) { .Some(v.to_vec()) } else { .None }
@@ -1447,6 +1439,7 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
         if rc == -6i64 { return pulse.cmd.fail_with(mut out, "ERR UBOUND is not a valid float") }
         if rc == -7i64 { return pulse.cmd.fail_with(mut out, "ERR LBOUND can't be greater than UBOUND") }
         if rc == -8i64 { return pulse.cmd.fail_with(mut out, "ERR increment would produce NaN or Infinity") }
+        if rc == -9i64 { return pulse.cmd.fail_with(mut out, "ERR applied increment would be Infinity") }
         if rc < 0i64 { return pulse.cmd.fail_with(mut out, MSG_VALID_FLOAT) }
         let rv = std.bytes.of_str(res)
         let dv = std.bytes.of_str(del)
@@ -1454,7 +1447,7 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
         pulse.resp.double(mut out, ses.resp, rv)
         pulse.resp.double(mut out, ses.resp, dv)
         if rc == 0i64 {
-            apply_increx(mut ctx, ses, k, rv, exp_kind, expire_ms, enx, old_exp, old_kind is .Some(_), now)
+            apply_increx(mut ctx, ses, k, rv, exp_kind, expire_ms, enx, old_exp, old_kind is .Some(_), "incrbyfloat", now)
         }
         return .Continue
     }
@@ -1521,12 +1514,12 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     pulse.resp.array(mut out, 2u64)
     pulse.resp.integer(mut out, newv)
     pulse.resp.integer(mut out, delta)
-    apply_increx(mut ctx, ses, k, nbuf.view_of(), exp_kind, expire_ms, enx, old_exp, old_kind is .Some(_), now)
+    apply_increx(mut ctx, ses, k, nbuf.view_of(), exp_kind, expire_ms, enx, old_exp, old_kind is .Some(_), "incrby", now)
     .Continue
 }
 
 /// Stores the result of a successful INCREX, applying its expiration outcome.
-priv fn apply_increx(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, k: [u8], value: [u8], exp_kind: u8, expire_ms: i64, enx: bool, old_exp: i64, existed: bool, now: i64) {
+priv fn apply_increx(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, k: [u8], value: [u8], exp_kind: u8, expire_ms: i64, enx: bool, old_exp: i64, existed: bool, event: str, now: i64) {
     let _ = ses
     let set_exp: bool = if exp_kind == EXP_NONE {
         false
@@ -1555,7 +1548,7 @@ priv fn apply_increx(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, k: [u8], va
     } else {
         ctx.db.set(k, value, final_exp)
         ctx.changed(k)
-        ctx.event(pulse.ctx.EV_STRING, "incrby", k)
+        ctx.event(pulse.ctx.EV_STRING, event, k)
         if exp_kind == EXP_PERSIST {
             if existed && old_exp != 0i64 { ctx.event(pulse.ctx.EV_GENERIC, "persist", k) }
         } else if set_exp {

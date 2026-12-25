@@ -298,9 +298,12 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
     if cmd_idx == pulse.table.C_MIGRATE && vargc > 3 {
         // It has one key, or none there and any number behind KEYS.
         let i = start + 6
-        while i < p.argc() && !pulse.cmd.name_is(p.arg(buf, i), "KEYS") { i += 1 }
+        while i + 1 < p.argc() && !pulse.cmd.name_is(p.arg(buf, i), "KEYS") {
+            // A password can be the word KEYS.
+            i += if pulse.cmd.name_is(p.arg(buf, i), "AUTH") { 2 } else if pulse.cmd.name_is(p.arg(buf, i), "AUTH2") { 3 } else { 1 }
+        }
         let moved = pulse.table.KS_RW | pulse.table.KS_ACCESS | pulse.table.KS_DELETE
-        if i >= p.argc() { push_key(mut keys, start + 3, moved); return true }
+        if i + 1 >= p.argc() { push_key(mut keys, start + 3, moved); return true }
         for j in i + 1..p.argc() { push_key(mut keys, j, moved) }
         return p.arg(buf, start + 3).len() == 0
     }
@@ -372,11 +375,8 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
 
 /// Where the arguments of command `id` have its keys.
 pub fn keys_of(p: pulse.resp.Parser, buf: [u8], id: u64) -> Vec<u64> {
-    let keys: Vec<KeyRef> = []
-    let good = if pulse.table.FAMILY[id] == pulse.table.F_STREAM && pulse.table.COMMANDS[id].name.starts_with("xread") { read_keys(p, buf, 0, mut keys) }
-        else { extract_keys(p, buf, 0, id, mut keys, 0) }
     let at: Vec<u64> = []
-    if good { for k in keys { if k.flags & pulse.table.KS_NOT_KEY == 0 { at.push(k.idx) } } }
+    for k in keys_used(p, buf, 0, id) { at.push(k.0) }
     at
 }
 
@@ -457,6 +457,13 @@ fn read_keys(p: pulse.resp.Parser, buf: [u8], start: u64, mut keys: Vec<KeyRef>)
                 || pulse.cmd.name_is(t, "MAXCOUNT") || pulse.cmd.name_is(t, "MAXSIZE") { 2 } else { return false }
     }
     false
+}
+
+/// The command a client names in one word, such as `get` or `config|set`.
+fn named(name: [u8]) -> Option<u64> {
+    let bar = std.bytes.find_byte(name, 0, name.len(), '|')
+    if bar >= name.len() { return pulse.table.lookup(name) }
+    pulse.table.lookup_sub(pulse.table.lookup(name[0..bar]) ?? return .None, name[bar + 1..name.len()])
 }
 
 /// The command that starts at argument `start`, or its subcommand.
@@ -568,7 +575,7 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         pulse.resp.array(mut out, argc - 2u64)
         let i: u64 = 2
         while i < argc {
-            if pulse.table.lookup(p.arg(buf, i)) is .Some(idx) {
+            if named(p.arg(buf, i)) is .Some(idx) {
                 render_cmd_info(mut out, ses.resp, idx)
             } else {
                 pulse.resp.null_bulk_resp(mut out, ses.resp)
@@ -594,16 +601,7 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         }
         let aclbit: u32 = 0
         if mode == 2u8 {
-            // Match ACL category with or without leading '@'.
-            let raw = filt
-            let namebuf = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
-            if raw.len() > 0u64 && raw[0] == '@' {
-                namebuf.push_bytes(raw.view_of())
-            } else {
-                namebuf.push_byte('@')
-                namebuf.push_bytes(raw.view_of())
-            }
-            let cat = namebuf.to_str() ?? ""
+            let cat = "@${pulse.ctx.bytes_to_str(filt)}"
             for i in 0..22u64 {
                 if pulse.ctx.str_eq_ci(pulse.table.ACL_NAMES[i], cat) { aclbit = 1u32 << i.to_u32() }
             }
@@ -653,14 +651,14 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         let found: u64 = 0
         let k: u64 = 2
         while k < argc {
-            if pulse.table.lookup(p.arg(buf, k)) is .Some(_) { found += 1 }
+            if named(p.arg(buf, k)) is .Some(_) { found += 1 }
             k += 1
         }
         pulse.resp.map(mut out, ses.resp, found)
         let i: u64 = 2
         while i < argc {
             let nm = p.arg(buf, i)
-            if pulse.table.lookup(nm) is .Some(idx) {
+            if named(nm) is .Some(idx) {
                 pulse.resp.bulk_str(mut out, pulse.table.COMMANDS[idx].name)
                 render_docs(mut out, ses.resp, idx)
             }

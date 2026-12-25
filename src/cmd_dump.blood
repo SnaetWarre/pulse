@@ -18,13 +18,14 @@ pub fn cmd_dump(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i6
 
 /// Writes the type of the value at `k` and its bytes. Returns false when there is no such key.
 pub fn write_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64, mut out: Vec<u8>) -> bool {
+    if ctx.db.kind_of(k, now) == .Some(.Str) {
+        let v = try { ctx.db.get(k, now)? } catch { pulse.db.WrongType { .. } => return false }
+        out.push_byte(0)
+        pulse.rdb.write_string(mut out, v ?? [])
+        return true
+    }
     let (kind, id) = ctx.db.look_any(k, now) ?? return false
     match kind {
-        .Str => {
-            let v = try { ctx.db.get(k, now)? } catch { pulse.db.WrongType { .. } => return false }
-            out.push_byte(0)
-            pulse.rdb.write_string(mut out, v ?? [])
-        },
         .List => {
             out.push_byte(18)
             let w = pulse.rdb.ListWriter.new()
@@ -101,7 +102,7 @@ pub fn write_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64, mut out: Vec<u8>) ->
             out.push_byte(pulse.stream.DUMP_TYPE)
             ctx.db.streams.at[id].write(mut out)
         },
-        .Array | .Json => return false,
+        .Str | .Array | .Json => return false,
     }
     true
 }
@@ -154,16 +155,16 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
     }
     put(mut ctx, k, move v)
     if at != 0 { let _ = ctx.db.set_expiry(k, at, now) }
-    ctx.db.set_access(k, idle, freq, now)
     ctx.changed(k)
+    ctx.db.set_access(k, idle, freq, now)
     ctx.prop_start()
-    ctx.prop_array(if absolute || at == 0 { 5 } else { 6 })
+    ctx.prop_array(if at == 0 { 5 } else { 6 })
     ctx.prop_bulk(b"RESTORE")
     ctx.prop_bulk(k)
     ctx.prop_i64(at)
     ctx.prop_bulk(payload)
     ctx.prop_bulk(b"REPLACE")
-    if !(absolute || at == 0) { ctx.prop_bulk(b"ABSTTL") }
+    if at != 0 { ctx.prop_bulk(b"ABSTTL") }
     ctx.event(pulse.ctx.EV_GENERIC, "restore", k)
     pulse.resp.simple(mut out, "OK")
     .Continue

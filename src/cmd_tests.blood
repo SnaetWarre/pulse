@@ -841,7 +841,10 @@ test "every command name finds its own table entry, in any case" {
         let upper = std.bytes.Bytes.new()
         for b in lower.view_of() { upper.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
         // `a|b` is a subcommand and no name of its own on the wire.
-        if std.bytes.find_byte(lower.view_of(), 0, lower.len(), '|') < lower.len() { continue }
+        if std.bytes.find_byte(lower.view_of(), 0, lower.len(), '|') < lower.len() {
+            assert pulse.table.lookup(lower.view_of()) is .None
+            continue
+        }
         assert pulse.table.lookup(lower.view_of()) is .Some(i) && i == id
         assert pulse.table.lookup(upper.view_of()) is .Some(i) && i == id
         // In a request, with other bytes on both sides and too few after it to read eight at once.

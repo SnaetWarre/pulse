@@ -113,9 +113,9 @@ priv const TAG: u64 = 0xffff_ff00_0000_0000
 
 /// What expired: a key, or fields of a hash or members of a set.
 @derive(Copy, Eq)
-pub enum Expired { Key, Field, Member }
+pub enum Expired { Key, Field, Member, Missed }
 
-/// Something that expired, waiting for a context to tell clients about it.
+/// Something that expired, or was missed, waiting for a context to tell clients about it.
 pub struct PendingExpire {
     pub db: u64
     pub key: Vec<u8> = []
@@ -224,6 +224,14 @@ pub struct Db {
     /// Of both, how many went before any command asked for them.
     pub swept_keys: u64 = 0
     pub swept_subkeys: u64 = 0
+    /// 1 while the running command counts as a hit or a miss of the keys it uses, else 0. A command that
+    /// only changes keys doesn't. A command may set this for itself, but it stays as it is for the next one
+    /// of the same kind if that is a fast one.
+    pub reads: u64 = 0
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    /// Whether clients want to know of misses.
+    pub tell_misses: bool = false
     /// Set while the memory policy counts accesses (LFU), with its two settings.
     pub lfu: bool = false
     /// Set while it counts changes and not uses (LRM).
@@ -415,9 +423,17 @@ pub fn Db.set_quiet(mut db: Db, on: bool) {
 /// Finds the value of `k`, which must have type `kind`. An expired key is gone.
 @inline(always)
 pub fn Db.look(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found> fails { WrongType } {
+    let .Some(i) = Db.visit(mut db, k, now) else { return .None }
+    if db.entries[i].kind != kind { fail WrongType {} }
+    let id = db.entries[i].id
+    db.watch_size(kind, id)
+    .Some(Found { entry: i, id })
+}
+
+/// `look` for a key that the command has looked at already.
+pub fn Db.look_again(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found> fails { WrongType } {
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
     if db.entries[i].kind != kind { fail WrongType {} }
-    touch(mut db, i)
     let id = db.entries[i].id
     db.watch_size(kind, id)
     .Some(Found { entry: i, id })
@@ -439,14 +455,21 @@ pub fn Db.make(mut db: Db, k: [u8], kind: Kind, now: i64) -> Found fails { Wrong
 pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
     let hash = hash_of(db, k)
     let flags = 0u8
+    let used: Option<u32> = .None
     if seek(db, k, hash) is .Some(i) {
         flags = db.entries[i].flags & KEY_NO_EVICT
+        used = .Some(db.entries[i].access)
         remove_at(mut db, i)
     }
     let id = new_value(mut db, kind, hash)
     db.watch_size(kind, id)
     add(mut db, Entry { hash, klen: k.len().to_u32(), kind, flags, blob: copy_bytes(k), id })
-    Found { entry: db.entries.len() - 1, id }
+    let entry = db.entries.len() - 1
+    if used is .Some(a) {
+        db.entries[entry].access = a
+        touch(mut db, entry)
+    }
+    Found { entry, id }
 }
 
 /// Removes the key that `look` or `make` found, once its value is empty.
@@ -878,6 +901,39 @@ pub fn Db.find(mut db: Db, k: [u8], now: i64) -> Option<u64> {
     .Some(i)
 }
 
+/// `find` for a command that uses the key: it counts for eviction, and as a hit or a miss.
+@inline(always)
+pub fn Db.visit(mut db: Db, k: [u8], now: i64) -> Option<u64> {
+    let .Some(i) = Db.find(mut db, k, now) else {
+        miss(mut db, k)
+        return .None
+    }
+    db.hits = db.hits.wrapping_add(db.reads)
+    touch(mut db, i)
+    .Some(i)
+}
+
+/// `find` for a command that only asks about the key: a hit or a miss, but no use of it.
+pub fn Db.peek(mut db: Db, k: [u8], now: i64) -> Option<u64> {
+    let i = Db.find(mut db, k, now)
+    if i is .Some(_) { db.hits += db.reads } else { miss(mut db, k) }
+    i
+}
+
+/// `peek` for OBJECT, whose misses nobody hears of.
+pub fn Db.inspect(mut db: Db, k: [u8], now: i64) -> Option<u64> {
+    let was = std.mem.replace(mut db.tell_misses, false)
+    let i = db.peek(k, now)
+    db.tell_misses = was
+    i
+}
+
+priv fn miss(mut db: Db, k: [u8]) {
+    if db.reads == 0 { return }
+    db.misses += 1
+    if db.tell_misses { note_expired(mut db, k, .Missed, false) }
+}
+
 pub fn Db.remove(mut db: Db, k: [u8], now: i64) -> bool {
     let .Some(i) = Db.find(mut db, k, now) else { return false }
     remove_at(mut db, i)
@@ -974,17 +1030,15 @@ priv fn text(db: Db, i: u64) -> [u8] from { db } {
 }
 
 pub fn Db.get(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
-    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     if db.entries[i].kind != .Str { fail WrongType {} }
-    touch(mut db, i)
     .Some(text(db, i))
 }
 
 /// The string at `k`, to change in place.
 pub fn Db.str_mut(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fails { WrongType } {
-    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     if db.entries[i].kind != .Str { fail WrongType {} }
-    touch(mut db, i)
     let klen = db.entries[i].klen.to_u64()
     let blob = db.entries[i].blob.view_of_mut()
     .Some(blob[klen..blob.len()])
@@ -997,7 +1051,7 @@ pub fn Db.mark(mut db: Db, k: [u8], raw: bool) {
 
 /// Makes `v` the string at `k`, as if changed in place. It keeps its expiry.
 pub fn Db.str_put(mut db: Db, k: [u8], v: [u8], now: i64) fails { WrongType } {
-    if Db.find(mut db, k, now) is .Some(i) {
+    if Db.visit(mut db, k, now) is .Some(i) {
         if db.entries[i].kind != .Str { fail WrongType {} }
         let cap = db.entries[i].blob.cap()
         let was = db.entries[i].blob.len()
@@ -1005,7 +1059,6 @@ pub fn Db.str_put(mut db: Db, k: [u8], v: [u8], now: i64) fails { WrongType } {
         db.entries[i].blob.push_bytes(v)
         db.entries[i].flags |= KEY_RAW
         resized(mut db, i, cap, was)
-        touch(mut db, i)
         return
     }
     add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, flags: KEY_RAW, blob: join(k, v) })
@@ -1040,7 +1093,7 @@ priv fn parse_strict_i64(s: [u8]) -> Option<i64> {
 
 /// Adds `delta` to the integer at `k` (0 when missing), keeping its expiry.
 pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongType, NotInteger, WouldOverflow } {
-    let idx = Db.find(mut db, k, now)
+    let idx = Db.visit(mut db, k, now)
     if idx is .None {
         let blob: Vec<u8> = Vec.with_capacity(k.len() + 2)
         blob.push_bytes(k)
@@ -1058,7 +1111,6 @@ pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongTy
     db.entries[i].blob.push_i64(sum)
     db.entries[i].flags &= KEY_NO_EVICT
     resized(mut db, i, cap, was)
-    touch(mut db, i)
     sum
 }
 
@@ -1133,20 +1185,28 @@ pub fn Db.hash(mut db: Db, k: [u8], now: i64) -> Option<view pulse.dict.Dict> fr
 
 /// The type of the value at `k`, and its position in the pool of that type. Counts as a use.
 pub fn Db.look_any(mut db: Db, k: [u8], now: i64) -> Option<(Kind, u32)> {
-    let .Some(i) = Db.find(mut db, k, now) else { return .None }
-    touch(mut db, i)
+    let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     .Some((db.entries[i].kind, db.entries[i].id))
+}
+
+/// The type of the value at `k`, for a write command that also reads it: a hit or a miss.
+pub fn Db.read_kind(mut db: Db, k: [u8], now: i64) -> Option<Kind> {
+    let was = std.mem.replace(mut db.reads, 1)
+    let found = db.look_any(k, now)
+    db.reads = was
+    let .Some((kind, _)) = found else { return .None }
+    .Some(kind)
 }
 
 /// A key's raw metadata flags, or `.None` when it is missing.
 pub fn Db.key_flags(mut db: Db, k: [u8], now: i64) -> Option<u8> {
-    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let .Some(i) = Db.peek(mut db, k, now) else { return .None }
     .Some(db.entries[i].flags & KEY_NO_EVICT)
 }
 
 /// Adds the NO-EVICT flag. `.None` when missing, `.Some(true)` when newly added.
 pub fn Db.bless_key(mut db: Db, k: [u8], now: i64) -> Option<bool> {
-    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     let had = db.entries[i].flags & KEY_NO_EVICT != 0
     db.entries[i].flags |= KEY_NO_EVICT
     if !had { count_blessed(mut db, db.entries[i].expire_ms, true) }
@@ -1155,7 +1215,7 @@ pub fn Db.bless_key(mut db: Db, k: [u8], now: i64) -> Option<bool> {
 
 /// Removes the NO-EVICT flag. `.None` when missing, `.Some(true)` when it was present.
 pub fn Db.unbless_key(mut db: Db, k: [u8], now: i64) -> Option<bool> {
-    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let .Some(i) = Db.visit(mut db, k, now) else { return .None }
     let had = db.entries[i].flags & KEY_NO_EVICT != 0
     db.entries[i].flags &= 0xfeu8
     if had { count_blessed(mut db, db.entries[i].expire_ms, false) }
@@ -1179,6 +1239,8 @@ pub fn Db.set_access(mut db: Db, k: [u8], idle: Option<i64>, freq: Option<i64>, 
         let secs = given % 16_777_216
         let ticks = (secs.to_u64().saturating_mul(1000) / 1024).saturating_add(if secs % 128 == 0 { 0 } else { 1 })
         db.entries[i].access = if ticks >= db.clock.to_u64() { 0 } else { db.clock - ticks.to_u32() }
+    } else {
+        db.entries[i].access = db.clock
     }
 }
 
@@ -1263,11 +1325,11 @@ pub fn Db.rename_key_nx(mut db: Db, src: [u8], dst: [u8], now: i64) -> RenameRes
 }
 
 priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> RenameResult {
-    let .Some(_) = Db.find(mut db, src, now) else { return .Missing }
+    let .Some(_) = Db.visit(mut db, src, now) else { return .Missing }
     if src.eq(dst) {
         return if nx { .DestinationExists } else { .Renamed }
     }
-    if Db.find(mut db, dst, now) is .Some(di) {
+    if Db.visit(mut db, dst, now) is .Some(di) {
         if nx { return .DestinationExists }
         remove_at(mut db, di)
     }
@@ -1301,7 +1363,7 @@ pub fn Db.copy_key(mut db: Db, src: [u8], dst: [u8], dest_db: u64, replace: bool
     if dest_db >= db.databases { return .OutOfRange }
     if dest_db == db.active && src.eq(dst) { return .SameKey }
     let orig = db.active
-    let .Some(fi) = Db.find(mut db, src, now) else { return .Missing }
+    let .Some(fi) = Db.visit(mut db, src, now) else { return .Missing }
     let kind = db.entries[fi].kind
     let id = db.entries[fi].id
     let expiry = db.entries[fi].expire_ms
@@ -1309,6 +1371,7 @@ pub fn Db.copy_key(mut db: Db, src: [u8], dst: [u8], dest_db: u64, replace: bool
     let str_val: Vec<u8> = if kind == .Str { copy_bytes(text(db, fi)) } else { [] }
     if dest_db != orig { let _ = Db.use_db(mut db, dest_db) }
     if Db.find(mut db, dst, now) is .Some(di) {
+        touch(mut db, di)
         if !replace {
             if dest_db != orig { let _ = Db.use_db(mut db, orig) }
             return .Exists
@@ -1678,7 +1741,7 @@ pub fn is_redis_int(s: [u8]) -> bool {
 
 /// The OBJECT ENCODING name of the value at `k`, using the sticky encoding flags.
 pub fn Db.encoding(mut db: Db, k: [u8], now: i64) -> Option<str> {
-    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    let .Some(i) = Db.inspect(mut db, k, now) else { return .None }
     let kind = db.entries[i].kind
     if kind == .Str {
         let v = text(db, i)
@@ -1710,7 +1773,7 @@ pub struct TooLong {}
 /// The key holds another kind of value, or the string would grow past `max_len`.
 /// Appends `v` in place; an append is amortized constant time.
 pub fn Db.str_append(mut db: Db, k: [u8], v: [u8], now: i64, max_len: u64) -> u64 fails { WrongType, TooLong } {
-    let idx = Db.find(mut db, k, now)
+    let idx = Db.visit(mut db, k, now)
     if idx is .Some(i) {
         if db.entries[i].kind != .Str { fail WrongType {} }
         let klen = db.entries[i].klen.to_u64()
@@ -1721,7 +1784,6 @@ pub fn Db.str_append(mut db: Db, k: [u8], v: [u8], now: i64, max_len: u64) -> u6
         db.entries[i].blob.push_bytes(v)
         db.entries[i].flags |= KEY_RAW
         resized(mut db, i, cap, was)
-        touch(mut db, i)
         return old + v.len()
     }
     if v.len() > max_len { fail TooLong {} }
@@ -1731,7 +1793,7 @@ pub fn Db.str_append(mut db: Db, k: [u8], v: [u8], now: i64, max_len: u64) -> u6
 
 /// Writes `v` at byte `offset`, zero-filling any gap, and returns the new length.
 pub fn Db.str_setrange(mut db: Db, k: [u8], offset: u64, v: [u8], now: i64, max_len: u64) -> u64 fails { WrongType, TooLong } {
-    let idx = Db.find(mut db, k, now)
+    let idx = Db.visit(mut db, k, now)
     if v.len() == 0 {
         if idx is .Some(i) {
             if db.entries[i].kind != .Str { fail WrongType {} }
@@ -1753,7 +1815,6 @@ pub fn Db.str_setrange(mut db: Db, k: [u8], offset: u64, v: [u8], now: i64, max_
         resized(mut db, i, cap, was)
         let buf = db.entries[i].blob.view_of_mut()
         std.slice.copy_bytes(mut buf[klen + offset .. klen + offset + v.len()], v)
-        touch(mut db, i)
         return new_len
     }
     if offset > max_len || v.len() > max_len - offset { fail TooLong {} }
@@ -1778,7 +1839,7 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
     let byte = offset / 8u64
     let shift = 7u64 - offset % 8u64
     let mask = (1u8 << shift.to_u8())
-    let idx = Db.find(mut db, k, now)
+    let idx = Db.visit(mut db, k, now)
     if idx is .None {
         if byte >= max_len { fail TooLong {} }
         let need = byte + 1u64
@@ -1813,6 +1874,5 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
     } else {
         db.entries[i].blob[pos] = db.entries[i].blob[pos] & (255u8 ^ mask)
     }
-    touch(mut db, i)
     BitResult { old, grown: byte >= old_len }
 }

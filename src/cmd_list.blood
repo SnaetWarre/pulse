@@ -757,11 +757,7 @@ fn cmd_lmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 
 fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
-    let t = pulse.cmd.parse_timeout(p.arg(buf, argc - 1u64))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, argc - 1u64), now, mut out) else { return .Continue }
     let last_key = argc - 1u64
     let i: u64 = 1
     while i < last_key {
@@ -792,18 +788,14 @@ fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         keys.push(p.arg(buf, j).to_vec())
         j += 1
     }
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, until, mut out)
 }
 
 fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let from = parse_dir(p.arg(buf, 3))
     let to = parse_dir(p.arg(buf, 4))
     if from == 0u8 || to == 0u8 { return pulse.cmd.reply_syntax(mut out) }
-    let t = pulse.cmd.parse_timeout(p.arg(buf, 5))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, 5), now, mut out) else { return .Continue }
     let moved = do_lmove(mut ctx, p.arg(buf, 1), p.arg(buf, 2), from == 1u8, to == 1u8, now, mut out)?
     if moved { return .Continue }
     if ses.in_exec {
@@ -812,15 +804,11 @@ fn cmd_blmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     let keys: Vec<Vec<u8>> = []
     keys.push(p.arg(buf, 1).to_vec())
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, until, mut out)
 }
 
 fn cmd_brpoplpush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let t = pulse.cmd.parse_timeout(p.arg(buf, 3))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, 3), now, mut out) else { return .Continue }
     let moved = do_lmove(mut ctx, p.arg(buf, 1), p.arg(buf, 2), false, true, now, mut out)?
     if moved { return .Continue }
     if ses.in_exec {
@@ -829,7 +817,7 @@ fn cmd_brpoplpush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     }
     let keys: Vec<Vec<u8>> = []
     keys.push(p.arg(buf, 1).to_vec())
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, until, mut out)
 }
 
 priv fn write_lmovem_log(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool, to_left: bool, opts: MoveManyOpts) {
@@ -855,11 +843,7 @@ fn cmd_blmovem(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     let from = parse_dir(p.arg(buf, 3))
     let to = parse_dir(p.arg(buf, 4))
     if from == 0u8 || to == 0u8 { return pulse.cmd.reply_syntax(mut out) }
-    let t = pulse.cmd.parse_timeout(p.arg(buf, 5))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, 5), now, mut out) else { return .Continue }
     let pair = parse_movem_opts(p, buf, 6u64, p.argc())
     let opts = pair.0
     let bad = pair.1
@@ -871,7 +855,7 @@ fn cmd_blmovem(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     }
     let keys: Vec<Vec<u8>> = []
     keys.push(p.arg(buf, 1).to_vec())
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, until, mut out)
 }
 
 fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
@@ -898,11 +882,7 @@ fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         count = c.to_u64()
         if argc > after_keys + 3u64 { return pulse.cmd.reply_syntax(mut out) }
     }
-    let t = pulse.cmd.parse_timeout(p.arg(buf, 1))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, 1), now, mut out) else { return .Continue }
     let tried = lmpop_try(mut ctx, p, buf, 3u64, numkeys, left == 1u8, count, now, mut out)?
     if tried is .None { return pulse.cmd.reply_syntax(mut out) }
     if tried == .Some(true) { return .Continue }
@@ -912,5 +892,5 @@ fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         keys.push(p.arg(buf, 3u64 + j).to_vec())
         j += 1
     }
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .List, until, mut out)
 }

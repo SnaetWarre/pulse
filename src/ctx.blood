@@ -309,8 +309,6 @@ pub struct Ctx {
     /// Requests since the server last looked that ran no command: queued, held back or refused.
     pub not_run: u64 = 0
     pub dirty: u64 = 0
-    pub keyspace_hits: u64 = 0
-    pub keyspace_misses: u64 = 0
     /// Numbers from the configuration that commands need, refreshed by CONFIG SET.
     pub max_bulk_len: u64 = 536870912
     pub hash_lp_entries: u64 = 512
@@ -595,10 +593,12 @@ priv fn Ctx.refresh_notify(mut ctx: Ctx) {
         if c == 'x' { f |= 256u32 }
         if c == 'e' { f |= 512u32 }
         if c == 't' { f |= 1024u32 }
+        if c == 'm' { f |= EV_MISSED }
         if c == 'A' { f |= 4u32 | 8u32 | 16u32 | 32u32 | 64u32 | 128u32 | 256u32 | 512u32 | 1024u32 }
         i += 1
     }
     ctx.notify_flags = f
+    ctx.db.tell_misses = f & EV_MISSED != 0
 }
 
 /// Registers a new connection and returns its session with a fresh id.
@@ -857,6 +857,10 @@ priv fn Ctx.announce_expired(mut ctx: Ctx) {
     for i in 0..gone.len() {
         let e = gone[i]
         let k = e.key.view_of()
+        if e.what == .Missed {
+            ctx.event_in(e.db, EV_MISSED, "keymiss", k)
+            continue
+        }
         ctx.dirty += 1
         if e.what != .Key {
             ctx.wake(e.db, k)
@@ -886,6 +890,7 @@ pub const EV_ZSET: u32 = 128
 pub const EV_EXPIRED: u32 = 256
 pub const EV_EVICTED: u32 = 512
 pub const EV_STREAM: u32 = 1024
+pub const EV_MISSED: u32 = 2048
 
 /// Tells keyspace-event subscribers that `ev` happened to `key`. Costs one test while they are off.
 @inline(always)

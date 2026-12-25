@@ -67,7 +67,7 @@ fn cmd_del(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
 fn cmd_exists(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let count: i64 = 0
     for i in 1..p.argc() {
-        if ctx.db.find(p.arg(buf, i), now) is .Some(_) { count += 1 }
+        if ctx.db.peek(p.arg(buf, i), now) is .Some(_) { count += 1 }
     }
     pulse.resp.integer(mut out, count)
     .Continue
@@ -147,6 +147,8 @@ fn cmd_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
             typ = .Some(p.arg(buf, i + 1u64))
             i += 2u64
+        } else if pulse.cmd.name_is(o, "NOVALUES") {
+            return pulse.cmd.fail_with(mut out, "ERR NOVALUES option can only be used in HSCAN")
         } else {
             return pulse.cmd.reply_syntax(mut out)
         }
@@ -409,8 +411,13 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         i += 1
     }
 
-    let (kind, id) = ctx.db.look_any(p.arg(buf, 1), now) ?? (pulse.db.Kind.List, NO_VALUE)
-    if kind == .Set && pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? is .None { id = NO_VALUE }
+    let (kind, id) = (pulse.db.Kind.List, NO_VALUE)
+    if ctx.db.kind_of(p.arg(buf, 1), now) == .Some(.Set) {
+        if pulse.cmd_hash.look_live(mut ctx, p.arg(buf, 1), .Set, now)? is .Some(f) { kind = .Set; id = f.id }
+    } else if ctx.db.look_any(p.arg(buf, 1), now) is .Some((k, i)) {
+        kind = k
+        id = i
+    }
     let n: u64 = if id == NO_VALUE { 0 } else {
         match kind {
             .List => ctx.db.lists.at[id].items.len(),
@@ -557,7 +564,9 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
 
 /// The TTL family: in units of `unit` ms, and the time itself rather than what is left with `at`.
 fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, unit: i64, at: bool) -> pulse.cmd.Action {
-    let reply: i64 = match ctx.db.expiry(p.arg(buf, 1), now) {
+    let k = p.arg(buf, 1)
+    let _ = ctx.db.peek(k, now)
+    let reply: i64 = match ctx.db.expiry(k, now) {
         .None => -2,
         .Some(ms) => if ms == 0 {
             -1
@@ -574,6 +583,7 @@ fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
 
 fn cmd_persist(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 1)
+    let _ = ctx.db.visit(k, now)
     let had = (ctx.db.expiry(k, now) ?? 0) != 0
     if had {
         let _ = ctx.db.set_expiry(k, 0, now)
@@ -631,10 +641,11 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let past = expire_ms <= now
     if ctx.replay && (!at || past) { return pulse.cmd.reply_syntax(mut out) }
     let k = p.arg(buf, 1)
-    let .Some(old) = ctx.db.expiry(k, now) else {
+    let .Some(i) = ctx.db.visit(k, now) else {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
+    let old = ctx.db.entries[i].expire_ms
     if nx && old != 0i64 {
         pulse.resp.integer(mut out, 0)
         return .Continue
@@ -706,8 +717,10 @@ fn cmd_flush(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
 }
 
 fn cmd_type(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.db.kind_of(p.arg(buf, 1), now) is .Some(k) {
-        pulse.resp.simple(mut out, pulse.db.kind_name(k))
+    let k = p.arg(buf, 1)
+    let _ = ctx.db.peek(k, now)
+    if ctx.db.kind_of(k, now) is .Some(kind) {
+        pulse.resp.simple(mut out, pulse.db.kind_name(kind))
     } else {
         pulse.resp.simple(mut out, "none")
     }
@@ -729,7 +742,7 @@ fn object_encoding(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 }
 
 fn object_refcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
-    if ctx.db.find(p.arg(buf, 2), now) is .Some(_) {
+    if ctx.db.inspect(p.arg(buf, 2), now) is .Some(_) {
         pulse.resp.integer(mut out, 1)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
@@ -739,7 +752,7 @@ fn object_refcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 
 fn object_idletime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 2)
-    if ctx.db.find(k, now) is .None {
+    if ctx.db.inspect(k, now) is .None {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
@@ -753,7 +766,7 @@ fn object_idletime(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 
 fn object_freq(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let k = p.arg(buf, 2)
-    if ctx.db.find(k, now) is .None {
+    if ctx.db.inspect(k, now) is .None {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
         return .Continue
     }
@@ -843,7 +856,7 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     let count: u64 = 10u64
     let i: u64 = 4u64
     if i < argc {
-        if !pulse.cmd.name_is(p.arg(buf, i), "COUNT") || i + 1u64 >= argc {
+        if !pulse.cmd.name_is(p.arg(buf, i), "COUNT") || argc != 6 {
             return pulse.cmd.reply_syntax(mut out)
         }
         let .Some(c) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
@@ -853,8 +866,6 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
             return pulse.cmd.fail_with(mut out, "ERR value is out of range, value must between 1 and 9223372036854775807")
         }
         count = c.to_u64()
-        i += 2u64
-        if i < argc { return pulse.cmd.reply_syntax(mut out) }
     }
     let idxs: Vec<u64> = []
     let next = ctx.db.scan_into(cursor, count, mut idxs)

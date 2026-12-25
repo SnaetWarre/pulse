@@ -157,10 +157,10 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - Pulse keeps its own total of the memory that keys, their tables and client buffers take, from the sizes of what it asks the C library for. `used_memory`, `MEMORY USAGE` and `maxmemory` go by that. It leaves out subscriptions, watched and tracked keys, `SLOWLOG` and the append-only buffer. `MEMORY USAGE` takes `SAMPLES` but doesn't need it. `maxmemory-clients` has no effect.
 - To evict, Pulse looks at 32 times `maxmemory-samples` keys and gives up the best tenth of them, at most 16, before it looks again. Under an `lfu` policy, of keys that are used equally little the one not used for longest goes first. When only a few of very many keys may go, such as 10 with an expiry among a million under a `volatile` policy, one command looks at no more than 20,000 keys for them. Until they are found, Pulse accepts commands that Redis might refuse.
 - `MEMORY PURGE` does nothing, and `MEMORY DOCTOR` knows three problems: a peak in the past, a high RSS and big client buffers. Its advice is worded differently.
-- `HOTKEYS` counts a command inside `MULTI` with its own size. Redis counts it with the size of `EXEC` and of all replies so far. `HOTKEYS START` with a wrong list of metrics can get another error. Pulse remembers up to 8,192 keys and 8 MiB of names, no name over 1 MiB, and then forgets those that took least. Of `SORT` with `STORE` it counts the first key only.
+- `HOTKEYS` counts a command inside `MULTI` with its own size. Redis counts it with the size of `EXEC` and of all replies so far. `HOTKEYS START` with a wrong list of metrics can get another error. Pulse remembers up to 8,192 keys and 8 MiB of names, no name over 1 MiB, and then forgets those that took least.
 - `AUTH` with a wrong password and a user name always gets a reply. Redis 8.12.2 sends none when the client sent more commands in the same write, and doesn't count the call.
 - `PUBSUB CHANNELS` lists the channels in another order, which Redis leaves open. So do `UNSUBSCRIBE` and its relatives without arguments.
-- `DUMP` gives the same value, but not always the same bytes. Compression can pick other matches, and large hashes, sets and streams can be cut or ordered differently. Redis can `RESTORE` what Pulse dumps, and the other way round, including streams from older Redis versions.
+- `DUMP` gives the same value, but not always the same bytes. Compression can pick other matches, and large hashes, sets and streams can be cut or ordered differently. Redis can `RESTORE` what Pulse dumps, and the other way round, including streams from older Redis versions. What `XADD` with `IDMPAUTO` remembers of a message is the exception: the two servers make different IDs from the same fields, so after such a move a repeated message is added once more. IDs given with `IDMP` stay valid.
 - `RESTORE` refuses more damaged payloads than Redis, such as one with bytes left over, or a stream whose IDs fall. Redis 8.12.2 can crash on some of those.
 - `RESTORE` refuses a value that compression made so large that it would take more than about 1 GiB, plus 64 bytes for each byte of the payload. An item of a list, hash, set or sorted set counts as its bytes and 128 more. Redis has no such limit.
 - The events `new` and `overwritten` (flags `n` and `o`) are not sent yet, for any command.
@@ -170,7 +170,11 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - Set commands may return members in another order, which Redis leaves open. `SMEMBERS` on a small set of integers sorts them, as Redis does.
 - `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.
 - An expired hash field or set member that nobody has removed yet still counts in Redis for a moment, for instance in the replies of `HLEN`, `SCARD`, `HDEL` and `SREM`. Pulse removes it before the command runs, and sends the `hexpired` or `sexpired` event then. `ZUNION` and its relatives refuse a set with expiring members, and in that moment only Redis still does.
-- `OBJECT ENCODING` can differ after `SDIFFSTORE`.
+- `OBJECT ENCODING` goes by what a value is now. In Redis its history counts too, so the two can differ after:
+  - `APPEND`, `SETRANGE`, `SETBIT`, `BITFIELD` or `BITOP`, where Redis says `raw` for a short string;
+  - `SDIFFSTORE`, or `SADD` with many repeated members in one command;
+  - `HSETEX` with a time in the past and a long value, or `HIMPORT SET`, for which Redis has encodings of its own;
+  - a new score in a sorted set that is larger than limits lowered since. A score of -0 can then stay -0 where Redis makes it 0.
 - `GEOSEARCH` and the `GEORADIUS` family find places that Redis misses: near the poles, on the other side of the 180th meridian, and at exactly longitude 180 or latitude 85.05112878.
 - Without `ASC`, `DESC` or `COUNT`, geo searches return places in the order of their geohash. Redis leaves the order open. Places at the same distance can also swap, and `COUNT` with `ANY` can pick other places.
 - The last digit of a distance stored with `STOREDIST` differs in about 1 of 700 cases. A place whose distance is exactly the radius can then be in or out of the reply.
@@ -181,10 +185,16 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `PFMERGE` can split runs of equal registers in other places than Redis. The count is the same.
 - `PFADD` can leave other bytes in a HyperLogLog value that was damaged by hand, for instance with `SETRANGE`.
 - `PFDEBUG SIMD` only replies. `PFCOUNT` of several large values takes about 1.5 times as long as in Redis, and `PFMERGE` of them about twice as long.
-- `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed.
+- `XINFO STREAM` can report another number of `radix-tree-nodes` after whole blocks of a stream were removed, and of `radix-tree-keys` after `XSETID` went back below a deleted entry.
+- Stream IDs that are no plain numbers are refused, such as `1- -5` or one with a zero byte. Redis reads what it can of them.
 - `entries-read` of a consumer group stops at 2^63 - 1. In Redis it wraps to a negative number.
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
-- The largest negative count of `HRANDFIELD` and `SRANDMEMBER` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
-- `CONFIG SET` accepts only UTF-8 text, also for `requirepass`.
+- The largest negative count of `HRANDFIELD`, `SRANDMEMBER` and `ZRANDMEMBER` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
+- `CONFIG SET` accepts only UTF-8 text, also for `requirepass`. It checks a few values less strictly than Redis, such as `cluster-announce-ip` and `repl-backlog-size`, takes one word only for `cluster-slot-stats-enabled` and `oom-score-adj-values`, and never changes `dir` and `dbfilename`.
+- `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it at startup, and refuses such a number in `CONFIG SET`.
+- `LCS` takes about a bit for each pair of bytes, where Redis takes four bytes, so it can answer where Redis is out of memory.
+- A request whose arguments don't end in `\r\n` is an error, and the connection closes. Redis skips two bytes there without a look at them.
+- `FLUSHDB` and `FLUSHALL` in a transaction drop the event `expired` of a key that ran out earlier in it.
+- `subexpiry` in `INFO keyspace` counts the hashes with an expiring field at that moment. Redis still counts one after `HPERSIST`.
 - `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.
-- A floating-point argument of more than about 5,000 characters is refused.
+- `SET` with `GET` and a digest of the wrong length replies with the error only. Redis sends the old value and then the error, which is one reply too many.

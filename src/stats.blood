@@ -175,6 +175,7 @@ priv fn lap(mut ctx: pulse.ctx.Ctx, mut run: Run) {
 @inline(never)
 pub fn turn(mut ctx: pulse.ctx.Ctx, mut run: Run, id: u64, size: u64) {
     end(mut ctx, mut run)
+    ctx.db.reads = pulse.cmd.reads(id)
     if !ctx.stats.each && size <= SMALL && is_steady(id) { run.id = id }
 }
 

@@ -81,4 +81,44 @@ def build():
         cmd("COMMAND", "GETKEYSANDFLAGS"),
     ]))
 
+    cases.append(C("command-getkeys-special", "command|getkeys", [
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SORT_RO", "a", "STORE", "b"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SORT", "a", "STORE", "b", "STORE", "c"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SORT", "a", "BY", "store", "DESC", "STORE", "x"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SORT", "a", "LIMIT", "store", "b", "STORE", "x"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SORT", "a", "GET", "store", "b"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SORT", "a", "LIMIT", "0", "STORE", "x"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SORT", "a", "STORE"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SPUBLISH", "a", "b"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SPUBLISH", "a"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SSUBSCRIBE", "a", "b"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "SUNSUBSCRIBE", "a"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "CONFIG"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "OBJECT"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "CONFIG", "GET"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "OBJECT", "ENCODING"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "GEORADIUS", "a", "1", "2", "3", "m", "STORE", "b"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "GEORADIUS", "a", "1", "2", "3", "m", "STORE", "b", "STOREDIST", "c"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "GEORADIUS", "a", "1", "2", "3", "m", "STOREDIST", "c", "STORE", "b", "COUNT", "store", "x"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "GEORADIUSBYMEMBER", "a", "store", "b", "m", "STORE", "c"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "GEORADIUS_RO", "a", "1", "2", "3", "m", "STORE", "b"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "KEYS", "a", "b"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "k", "0", "10"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "k", "0", "10", "KEYS", "a", "b"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "AUTH", "KEYS", "KEYS", "a"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "AUTH2", "u", "KEYS", "KEYS", "a"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "AUTH", "KEYS"),
+        cmd("COMMAND", "GETKEYSANDFLAGS", "MIGRATE", "h", "1", "", "0", "10", "KEYS"),
+    ]))
+
+    cases.append(C("command-list-category", "command|list", [
+        cmd("COMMAND", "LIST", "FILTERBY", "ACLCAT", "@read"),
+        cmd("COMMAND", "LIST", "FILTERBY", "ACLCAT", "nosuch"),
+    ]))
+
+    cases.append(C("command-docs-order", "command|docs", [
+        cmd("COMMAND", "DOCS", "BRPOPLPUSH"),
+        cmd("COMMAND", "DOCS", "ZRANGEBYSCORE"),
+    ]))
+
     return cases
