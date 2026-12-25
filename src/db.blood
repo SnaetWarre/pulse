@@ -28,8 +28,8 @@ pub struct Hash {
     pub ints: bool = false
     /// How much of `Db.held` is this value's.
     counted: u64 = 0
-    /// The key that owns this hash, so field expiry can journal and drop it.
-    key: Vec<u8> = []
+    /// The hash of the key that owns this value, by which field expiry finds it.
+    owner: u64 = 0
     /// Generation of the latest heap index entry for this hash.
     expiry_seq: u64 = 0
     /// No field expires before this time in milliseconds; 0 when none expires at all. Removing the
@@ -135,12 +135,47 @@ struct HashHeap {
     limit: u64 = 0
 }
 
+/// What `tend` knows of when keys expire, so that it can leave a keyspace alone until one does.
+@derive(Copy)
+struct Due {
+    /// No key expires before this time, as the last round through all entries found.
+    soonest: i64 = 0
+    /// The earliest expiry among what this round has seen, and what changed meanwhile.
+    seen: i64 = std.i64.MAX
+    /// The next round doesn't start before this time, since the last one found little.
+    rest: i64 = 0
+    /// How many keys this round removed.
+    removed: u64 = 0
+    /// Whether a round has started and not reached the last entry yet.
+    busy: bool = false
+}
+
+/// Notes that a key expires at `at`.
+@inline(always)
+priv fn Due.hear(mut d: Due, at: i64) {
+    if at < d.soonest { d.soonest = at }
+    if at < d.seen { d.seen = at }
+}
+
+/// The slot table that takes over when the current one is full. `add` fills it bit by bit, because
+/// linking millions of keys at once would keep every client waiting. Lookups use only the current
+/// table, so growing costs them nothing.
+@derive(std.Default)
+struct Next {
+    /// Empty until the current table is half full.
+    slots: Vec<u64> = []
+    /// How many entries it holds: all those before this one.
+    linked: u64 = 0
+}
+
 @derive(std.Default)
 struct Saved {
     entries: Vec<Entry> = []
     slots: Vec<u64> = []
+    next: Next = Next {}
     volatile: u64 = 0
     cursor: u64 = 0
+    due: Due = Due {}
     hash_heap: HashHeap = HashHeap {}
 }
 
@@ -200,11 +235,15 @@ pub struct Db {
     entries: Vec<Entry> = []
     /// Open-addressing table over `entries`: a power of two long, at most 3/4 full, 0 when empty.
     slots: Vec<u64> = []
+    next: Next = Next {}
     key: std.crypto.SipKey
     /// How many entries have an expiry, so `sweep` can skip a keyspace without any.
     volatile: u64 = 0
     /// Where the next `sweep` starts.
     cursor: u64 = 0
+    /// Values that `free_some` still has to free.
+    waste: Waste = Waste {}
+    due: Due = Due {}
     /// RESP requests that repeat every change since the server last wrote them to the AOF.
     journal: std.bytes.Bytes
     /// Scratch for `warm`.
@@ -254,15 +293,23 @@ pub fn Db.new(key: std.crypto.SipKey) -> Db {
 /// Keys held, counting expired ones nothing has removed yet (as Redis's DBSIZE does).
 pub fn Db.len(db: Db) -> u64 { db.entries.len() }
 
-/// Frees the value of an entry that goes away or changes type.
+/// Frees the value of an entry that goes away or changes type. A large one goes in steps.
 priv fn release(mut db: Db, kind: Kind, id: u32) {
     if db.open_id == id && same_pool(db.open_kind, kind) { db.open_kind = .Str }
     db.held -= counted(db, kind, id)
     match kind {
         .Str | .Array | .Json => {},
         .List => { db.lists.at[id] = List {}; db.lists.free.push(id) },
-        .Hash | .Set => { db.hashes.at[id] = Hash { map: pulse.dict.Dict.new(db.key) }; db.hashes.free.push(id) },
-        .ZSet => { db.zsets.at[id] = empty_zset(db.key); db.zsets.free.push(id) },
+        .Hash | .Set => {
+            let gone = std.mem.replace(mut db.hashes.at[id], Hash { map: pulse.dict.Dict.new(db.key) })
+            db.hashes.free.push(id)
+            if db.waste.takes(gone.map.len()) { db.waste.hashes.push(move gone) }
+        },
+        .ZSet => {
+            let gone = std.mem.replace(mut db.zsets.at[id], empty_zset(db.key))
+            db.zsets.free.push(id)
+            if db.waste.takes(gone.scores.len()) { db.waste.zsets.push(move gone) }
+        },
         .Stream => { db.streams.at[id] = pulse.stream.Stream.new(db.key); db.streams.free.push(id) },
     }
 }
@@ -271,14 +318,14 @@ fn empty_zset(key: std.crypto.SipKey) -> ZSet {
     ZSet { scores: pulse.dict.Dict.new(key), order: pulse.zset.ZSet.new() }
 }
 
-/// A new empty value of type `kind`, and its position.
-priv fn new_value(mut db: Db, kind: Kind, k: [u8]) -> u32 {
+/// A new empty value of type `kind` for the key with hash `owner`, and its position.
+priv fn new_value(mut db: Db, kind: Kind, owner: u64) -> u32 {
     let key = db.key
     match kind {
         .Str | .Array | .Json => 0,
         .List => db.lists.put(List {}),
-        .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), key: copy_bytes(k) }),
-        .Set => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), key: copy_bytes(k), set: true, ints: true }),
+        .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), owner }),
+        .Set => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), owner, set: true, ints: true }),
         .ZSet => db.zsets.put(empty_zset(key)),
         .Stream => db.streams.put(pulse.stream.Stream.new(key)),
     }
@@ -346,9 +393,10 @@ pub fn Db.look(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found> fails
 /// in it: an empty list, hash, set or sorted set must not stay in the keyspace.
 pub fn Db.make(mut db: Db, k: [u8], kind: Kind, now: i64) -> Found fails { WrongType } {
     if Db.look(mut db, k, kind, now)? is .Some(f) { return f }
-    let id = new_value(mut db, kind, k)
+    let hash = hash_of(db, k)
+    let id = new_value(mut db, kind, hash)
     db.watch_size(kind, id)
-    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
+    add(mut db, Entry { hash, klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
     Found { entry: db.entries.len() - 1, id }
 }
 
@@ -361,7 +409,7 @@ pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
         flags = db.entries[i].flags
         remove_at(mut db, i)
     }
-    let id = new_value(mut db, kind, k)
+    let id = new_value(mut db, kind, hash)
     db.watch_size(kind, id)
     add(mut db, Entry { hash, klen: k.len().to_u32(), kind, flags, blob: copy_bytes(k), id })
     Found { entry: db.entries.len() - 1, id }
@@ -388,9 +436,13 @@ pub fn Db.flush(mut db: Db) {
             release(mut db, gone[i].kind, gone[i].id)
         }
     }
+    db.waste.waiting += gone.len()
+    pile(mut db.waste.entries, move gone)
     db.slots = []
+    db.next = Next {}
     db.volatile = 0
     db.cursor = 0
+    db.due = Due {}
     db.hash_heap = HashHeap {}
     db.pending_expired = []
 }
@@ -402,10 +454,7 @@ priv fn drop_pools(mut db: Db) {
     db.blessed_volatile = 0
     db.open_kind = .Str
     db.victims = []
-    db.lists = Pool { at: [] }
-    db.hashes = Pool { at: [] }
-    db.zsets = Pool { at: [] }
-    db.streams = Pool { at: [] }
+    waste_pools(mut db)
 }
 
 /// Loads database `n` into the active keyspace fields.
@@ -423,8 +472,10 @@ priv fn save_active(mut db: Db, n: u64) {
     db.saved[db.active] = Saved {
         entries: std.mem.take(mut db.entries)
         slots: std.mem.take(mut db.slots)
+        next: std.mem.take(mut db.next)
         volatile: db.volatile
         cursor: db.cursor
+        due: db.due
         hash_heap: std.mem.take(mut db.hash_heap)
     }
 }
@@ -434,8 +485,10 @@ priv fn load(mut db: Db, n: u64) {
     let next = std.mem.take(mut db.saved[n])
     db.entries = move next.entries
     db.slots = move next.slots
+    db.next = std.mem.take(mut next.next)
     db.volatile = next.volatile
     db.cursor = next.cursor
+    db.due = next.due
     db.hash_heap = move next.hash_heap
     db.active = n
 }
@@ -452,11 +505,17 @@ pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
 
 /// Clears every database.
 pub fn Db.flush_all(mut db: Db) {
-    db.entries = []
+    let gone = std.mem.take(mut db.saved)
+    gone.push(Saved { entries: std.mem.take(mut db.entries) })
+    for i in 0..gone.len() {
+        db.waste.waiting += gone[i].entries.len()
+        pile(mut db.waste.entries, std.mem.take(mut gone[i].entries))
+    }
     db.slots = []
+    db.next = Next {}
     db.volatile = 0
     db.cursor = 0
-    db.saved = []
+    db.due = Due {}
     db.hash_heap = HashHeap {}
     db.pending_expired = []
     drop_pools(mut db)
@@ -562,12 +621,48 @@ fn seek(db: Db, k: [u8], h: u64) -> Option<u64> {
     }
 }
 
-/// The slot that points at entry `i`.
-priv fn slot_of(db: Db, i: u64) -> u64 {
-    let mask = db.slots.len() - 1
-    let s = db.entries[i].hash & mask
-    while db.slots[s] & INDEX != i + 1 { s = (s + 1) & mask }
+/// The slot that points at entry `i`, whose hash is `h`.
+priv fn slot_of(slots: Vec<u64>, h: u64, i: u64) -> u64 {
+    let mask = slots.len() - 1
+    let s = h & mask
+    while slots[s] & INDEX != i + 1 { s = (s + 1) & mask }
     s
+}
+
+/// Takes entry `i` out of `slots`. The slots after it move up, so that lookups still find them.
+priv fn unlink(mut slots: Vec<u64>, entries: Vec<Entry>, i: u64) {
+    let cap = slots.len()
+    let mask = cap - 1
+    let gap = slot_of(slots, entries[i].hash, i)
+    let s = (gap + 1) & mask
+    while slots[s] != 0 {
+        let home = entries[(slots[s] & INDEX) - 1].hash & mask
+        if (s + cap - home) & mask >= (s + cap - gap) & mask {
+            slots[gap] = slots[s]
+            gap = s
+        }
+        s = (s + 1) & mask
+    }
+    slots[gap] = 0
+}
+
+/// Makes the slot of entry `from` point at entry `to`, where it is about to move.
+priv fn relink(mut slots: Vec<u64>, h: u64, from: u64, to: u64) {
+    let s = slot_of(slots, h, from)
+    slots[s] = (slots[s] & TAG) | (to + 1)
+}
+
+/// `detach_at` for the next table, while it holds some of the entries. Entry `last` moves to `i`.
+@inline(never)
+priv fn detach_next(mut db: Db, i: u64, last: u64) {
+    if i >= db.next.linked { return }
+    unlink(mut db.next.slots, db.entries, i)
+    if last < db.next.linked {
+        if i != last { relink(mut db.next.slots, db.entries[last].hash, last, i) }
+        db.next.linked = last
+    } else {
+        link(mut db.next.slots, db.entries[last].hash, i)
+    }
 }
 
 @inline(always)
@@ -578,14 +673,52 @@ fn link(mut slots: Vec<u64>, h: u64, i: u64) {
     slots[s] = (h & TAG) | (i + 1)
 }
 
+/// A table with fewer slots than this is replaced at once, which takes a few microseconds.
+priv const GROW_AT_ONCE: u64 = 4096
+/// Every `TURN` keys, `add` links so many entries in the next table. That starts when the current one
+/// is half full and has to be done when it is three quarters full. Four per key is enough: it catches
+/// up after `cap / 6` keys, and there are `cap / 4`.
+priv const TURN: u64 = 16
+priv const LINKS: u64 = TURN * 4
+
+/// The C library moves a block to its own mapping when it grows past 32 MiB, and grows it without
+/// copying from then on. That move takes long for so much, so from `EARLY` entries on they get room
+/// for `MAPPED` at once. The part without entries is not in memory yet.
+const EARLY: u64 = 90_000
+const MAPPED: u64 = 33_685_504 / std.mem.size_of<Entry>()
+
+/// Works on the next table, now that `n` entries are in one of `cap` slots.
+@inline(never)
+priv fn grow(mut db: Db, n: u64, cap: u64) {
+    if cap < GROW_AT_ONCE {
+        if n < cap / 4 * 3 { return }
+        let slots: Vec<u64> = Vec.filled(if cap == 0 { 8 } else { cap * 2 }, 0)
+        for i in 0..n { link(mut slots, db.entries[i].hash, i) }
+        db.slots = move slots
+        return
+    }
+    // The system gives a large block zeroed, so this takes little time.
+    if db.next.slots.len() == 0 { db.next.slots = Vec.filled(cap * 2, 0) }
+    let end = pulse.cmd.least(db.next.linked + LINKS, n)
+    for i in db.next.linked..end { link(mut db.next.slots, db.entries[i].hash, i) }
+    db.next.linked = end
+    if n < cap / 4 * 3 { return }
+    for i in end..n { link(mut db.next.slots, db.entries[i].hash, i) }
+    db.slots = std.mem.take(mut db.next.slots)
+    db.next = Next {}
+}
+
 /// Adds an entry for a key that has none. `blob` starts with the key.
 priv fn add(mut db: Db, move e: Entry) {
     let n = db.entries.len()
     let cap = db.slots.len()
-    if n >= cap / 4 * 3 || n == db.entries.cap() { grow_table(mut db) }
+    if n >= cap / 4 * 3 || n == db.entries.cap() || n % TURN == 0 && n >= cap / 2 { grow_table(mut db) }
     db.held += pulse.dict.block_size(e.blob.cap())
     link(mut db.slots, e.hash, n)
-    if e.expire_ms != 0 { db.volatile += 1 }
+    if e.expire_ms != 0 {
+        db.volatile += 1
+        db.due.hear(e.expire_ms)
+    }
     if e.flags & KEY_NO_EVICT != 0 { count_blessed(mut db, e.expire_ms, true) }
     e.access = if db.lfu { lfu_minutes(db) << 8 | LFU_NEW } else { db.clock }
     db.entries.push(move e)
@@ -597,15 +730,14 @@ priv fn grow_table(mut db: Db) {
     let before = table_size(db)
     let n = db.entries.len()
     let cap = db.slots.len()
-    if n >= cap / 4 * 3 {
-        let slots: Vec<u64> = Vec.filled(if cap == 0 { 8 } else { cap * 2 }, 0)
-        for i in 0..n { link(mut slots, db.entries[i].hash, i) }
-        db.slots = move slots
+    if n >= cap / 4 * 3 || n % TURN == 0 && n >= cap / 2 { grow(mut db, n, cap) }
+    if n == db.entries.cap() {
+        if db.limit != NO_LIMIT { resize(mut db.entries, room_for(n)) } else if n >= EARLY && n < MAPPED { resize(mut db.entries, MAPPED) } else { db.entries.reserve(1) }
     }
-    if db.limit == NO_LIMIT { db.entries.reserve(1) } else if n == db.entries.cap() { resize(mut db.entries, room_for(n)) }
-    let added = table_size(db) - before
-    db.held += added
-    db.tables += added
+    // Less than before when the old slots go.
+    let after = table_size(db)
+    db.held = db.held + after - before
+    db.tables = db.tables + after - before
 }
 
 /// `k` followed by `v`, in one allocation of that size.
@@ -627,24 +759,14 @@ priv fn detach_at(mut db: Db, i: u64) -> Entry {
     if db.entries[i].expire_ms != 0 { db.volatile -= 1 }
     db.held -= pulse.dict.block_size(db.entries[i].blob.cap())
     if db.entries[i].flags & KEY_NO_EVICT != 0 { count_blessed(mut db, db.entries[i].expire_ms, false) }
-    let cap = db.slots.len()
-    let mask = cap - 1
-    let gap = slot_of(db, i)
-    let s = (gap + 1) & mask
-    while db.slots[s] != 0 {
-        let home = db.entries[(db.slots[s] & INDEX) - 1].hash & mask
-        if (s + cap - home) & mask >= (s + cap - gap) & mask {
-            db.slots[gap] = db.slots[s]
-            gap = s
-        }
-        s = (s + 1) & mask
-    }
-    db.slots[gap] = 0
+    unlink(mut db.slots, db.entries, i)
     let last = db.entries.len() - 1
     if i != last {
-        let t = slot_of(db, last)
-        db.slots[t] = (db.slots[t] & TAG) | (i + 1)
+        relink(mut db.slots, db.entries[last].hash, last, i)
+        // The round may have passed `i` already.
+        if db.entries[last].expire_ms != 0 { db.due.hear(db.entries[last].expire_ms) }
     }
+    if db.next.linked > 0 { detach_next(mut db, i, last) }
     let e = try { db.entries.pop()? } catch { std.NotFound { .. } => return Entry { hash: 0, klen: 0, kind: .Str, blob: [] } }
     if i != last {
         std.mem.replace(mut db.entries[i], move e)
@@ -784,6 +906,7 @@ priv fn note_expiry(mut db: Db, i: u64, expire_ms: i64) {
     if blessed { count_blessed(mut db, old, false) }
     db.entries[i].expire_ms = expire_ms
     if blessed { count_blessed(mut db, expire_ms, true) }
+    if expire_ms != 0 { db.due.hear(expire_ms) }
 }
 
 /// Counts a key that may not be evicted, or one less.
@@ -1098,7 +1221,7 @@ priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> Re
     } else {
         e.blob = copy_bytes(dst)
         db.watch_size(e.kind, e.id)
-        if e.kind == .Hash || e.kind == .Set { db.hashes.at[e.id].key = copy_bytes(dst) }
+        if e.kind == .Hash || e.kind == .Set { db.hashes.at[e.id].owner = hash_of(db, dst) }
     }
     e.hash = hash_of(db, dst)
     e.klen = dst.len().to_u32()
@@ -1157,7 +1280,7 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
         .List => db.lists.put(db.lists.at[id].clone()),
         .Hash | .Set => {
             let h = db.hashes.at[id].clone()
-            h.key = copy_bytes(k)
+            h.owner = hash_of(db, k)
             let new = db.hashes.put(move h)
             hash_index(mut db, new)
             new
@@ -1185,9 +1308,13 @@ pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
         let exp = db.entries[i].expire_ms
         if exp != 0 && exp <= now {
             let key = copy_bytes(db.entries[i].blob[0..db.entries[i].klen.to_u64()])
+            // The entry that takes its place is looked at next, so `due` needn't hear of it.
+            let due = db.due
             drop_expired(mut db, key, i)
+            db.due = due
             removed += 1
         } else {
+            if exp != 0 && exp < db.due.seen { db.due.seen = exp }
             i += 1
         }
     }
@@ -1317,6 +1444,19 @@ pub fn Db.journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>, set: boo
     }
 }
 
+/// The key of hash or set `id`, which is in the active database.
+priv fn owner_of(db: Db, id: u32) -> Vec<u8> {
+    if db.slots.len() == 0 { return [] }
+    let mask = db.slots.len() - 1
+    let s = db.hashes.at[id].owner & mask
+    while db.slots[s] != 0 {
+        let i = (db.slots[s] & INDEX) - 1
+        if db.entries[i].id == id && (db.entries[i].kind == .Hash || db.entries[i].kind == .Set) { return copy_bytes(db.entry_key(i)) }
+        s = (s + 1) & mask
+    }
+    []
+}
+
 /// Drops the key of hash `id` when its map is empty. Returns true when it was dropped.
 priv fn drop_hash_if_empty(mut db: Db, id: u32, key: [u8]) -> bool {
     if id.to_u64() >= db.hashes.at.len() { return false }
@@ -1341,7 +1481,7 @@ pub fn Db.hash_expire_fields(mut db: Db, id: u32, now: i64) -> Vec<Vec<u8>> {
     let budget = db.hashes.at[id].map.len() + 1u64
     let _ = db.hashes.at[id].map.expire_collect(now, budget, mut fields)
     if fields.len() == 0 { hash_index(mut db, id); return fields }
-    let key = copy_bytes(db.hashes.at[id].key)
+    let key = owner_of(db, id)
     db.journal_hash_del(key.view_of(), fields, db.hashes.at[id].set)
     if !drop_hash_if_empty(mut db, id, key.view_of()) { hash_index(mut db, id) }
     fields
@@ -1355,7 +1495,7 @@ pub fn Db.tick(mut db: Db, now: i64) {
         let .Some(e) = heap_pop(mut db.hash_heap.at) else { break }
         if !live(db.hashes, e) { continue }
         db.watch_size(.Hash, e.id)
-        let key = copy_bytes(db.hashes.at[e.id].key)
+        let key = owner_of(db, e.id)
         let fields: Vec<Vec<u8>> = []
         let _ = db.hashes.at[e.id].map.expire_collect(now, left, mut fields)
         if fields.len() == 0 {
@@ -1381,20 +1521,59 @@ pub fn Db.expiring(db: Db) -> bool {
     false
 }
 
-/// Expires keys and hash fields that nobody reads, in every database. Socket loops call this
-/// about ten times a second.
-pub fn Db.tend(mut db: Db, now: i64, budget: u64) {
+/// Expires keys and hash fields that nobody reads, in every database. Socket loops call this about
+/// ten times a second, and sooner when it returns true: then there was more to do than `budget`,
+/// the number of keys it may remove from each database.
+pub fn Db.tend(mut db: Db, now: i64, budget: u64) -> bool {
     let home = db.active
-    let _ = Db.sweep(mut db, now, budget)
-    Db.tick(mut db, now)
+    let more = tend_active(mut db, now, budget)
     for n in 0..db.saved.len() {
         if n == home { continue }
         if db.saved[n].volatile == 0 && db.saved[n].hash_heap.at.len() == 0 { continue }
         let _ = Db.use_db(mut db, n)
-        let _ = Db.sweep(mut db, now, budget)
-        Db.tick(mut db, now)
+        if tend_active(mut db, now, budget) { more = true }
     }
     if db.active != home { let _ = Db.use_db(mut db, home) }
+    more
+}
+
+/// Entries that `sweep` looks at in one go, and how many looks take as long as one removal.
+priv const STEP: u64 = 1024
+priv const STEPS_PER_REMOVAL: u64 = 16
+/// How long `tend` leaves the keys alone after a round that found few to remove.
+priv const REST_MS: i64 = 500
+
+/// `tend` for the active database.
+priv fn tend_active(mut db: Db, now: i64, budget: u64) -> bool {
+    let left = budget
+    let more = false
+    while db.volatile > 0 && now != 0 {
+        if !db.due.busy {
+            // A rest that ends far from now means that the clock was set back.
+            if now < db.due.soonest || now < db.due.rest && db.due.rest - now <= REST_MS { break }
+            db.due.busy = true
+            db.due.seen = std.i64.MAX
+            db.due.removed = 0
+            db.cursor = 0
+        }
+        // Other removals may have left nothing behind the cursor. `hear` saw what they moved before it.
+        let ahead = db.entries.len() - pulse.cmd.least(db.cursor, db.entries.len())
+        let looks = pulse.cmd.least(ahead, STEP)
+        let removed = Db.sweep(mut db, now, looks)
+        db.due.removed += removed
+        if looks == ahead {
+            db.due.busy = false
+            db.due.soonest = db.due.seen
+            // Looking at every key again and again for a few would cost more than it gives back.
+            db.due.rest = if db.due.removed < db.entries.len() / 256 { now + REST_MS } else { 0 }
+            break
+        }
+        let work = removed + STEP / STEPS_PER_REMOVAL
+        if work >= left { more = true; break }
+        left -= work
+    }
+    Db.tick(mut db, now)
+    more || now != 0 && db.hash_heap.at.len() > 0 && db.hash_heap.at[0].at <= now
 }
 
 /// Whether `tick` left keyspace events waiting to be emitted.
