@@ -15,6 +15,10 @@ pub shareable extern service Sys {
     priv fn getrlimit(what: i32, mut out: Limit) -> i32 = "getrlimit";
     priv fn getrusage(who: i32, mut out: Usage) -> i32 = "getrusage";
     priv fn uname(mut out: Names) -> i32 = "uname";
+    priv fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    priv fn read(fd: i32, mut to: [u8]) -> i64 = "read";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn getpagesize() -> i32 = "getpagesize";
     priv fn readlink(path: std.ffi.CStr, mut to: [u8]) -> i64 = "readlink";
 }
 
@@ -33,8 +37,9 @@ pub struct Facts {
     pub dir: str = ""
     /// Of this machine, in bytes.
     pub memory: u64 = 0
-    /// How many bytes this process may map.
-    pub may_map: u64 = std.u64.MAX
+    /// How many more bytes this process could map, and how many it used, at the last `refresh`.
+    left: u64 = std.u64.MAX
+    resident: u64 = 0
     pub all: CpuTime = CpuTime {}
     pub main: CpuTime = CpuTime {}
 }
@@ -53,9 +58,6 @@ pub fn Facts.read() -> Facts needs { Sys } {
     }
     f.executable = target(c"/proc/self/exe")
     f.dir = target(c"/proc/self/cwd")
-    // RLIMIT_AS
-    let l = Limit { soft: 0, hard: 0 }
-    if Sys.getrlimit(9, mut l) == 0 { f.may_map = l.soft }
     f.refresh()
     f
 }
@@ -67,10 +69,37 @@ fn target(path: std.ffi.CStr) -> str needs { Sys } {
     if len > 0 { std.text.from_utf8_slice(to[0..len.to_u64()]) ?? "" } else { "" }
 }
 
-/// Reads the CPU time again.
+/// How many more bytes this process may map now. It takes what `refresh` saw, less what was used since.
+pub fn Facts.may_map(f: Facts) -> u64 {
+    if f.left == std.u64.MAX { return f.left }
+    f.left.saturating_sub((std.perf.rss_bytes() ?? f.resident).saturating_sub(f.resident))
+}
+
+/// Reads how much RLIMIT_AS leaves.
+fn read_left(mut f: Facts) needs { Sys } {
+    f.left = std.u64.MAX
+    let l = Limit { soft: 0, hard: 0 }
+    if Sys.getrlimit(9, mut l) != 0 || l.soft == std.u64.MAX { return }
+    let fd = Sys.open(c"/proc/self/statm", 0)
+    if fd < 0 { return }
+    let text = [0u8; 128]
+    let len = Sys.read(fd, mut text[..])
+    let _ = Sys.close(fd)
+    // The first number is what is mapped, in pages.
+    let (pages, i): (u64, u64) = (0, 0)
+    while i < 128 && i.to_i64() < len && text[i] >= '0' && text[i] <= '9' {
+        pages = pages * 10 + (text[i] - '0').to_u64()
+        i += 1
+    }
+    f.left = l.soft.saturating_sub(pages * Sys.getpagesize().to_u64())
+    f.resident = std.perf.rss_bytes() ?? 0
+}
+
+/// Reads the CPU time and the memory again.
 pub fn Facts.refresh(mut f: Facts) needs { Sys } {
     f.all = cpu_time(0)
     f.main = cpu_time(1)
+    read_left(mut f)
 }
 
 /// Of the whole process (0), or of the thread that asks (1).

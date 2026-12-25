@@ -256,13 +256,19 @@ fn cmd_smove(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, 
     let src = p.arg(buf, 1)
     let dst = p.arg(buf, 2)
     let m = p.arg(buf, 3)
+    if (ctx.db.kind_of(src, now) ?? .Set) != .Set {
+        // Redis looks at both keys before it checks their types.
+        let _ = ctx.db.visit(src, now)
+        let _ = ctx.db.visit(dst, now)
+        fail pulse.db.WrongType {}
+    }
     let .Some(s) = pulse.cmd_hash.look_live(mut ctx, src, .Set, now)? else {
         let _ = ctx.db.visit(dst, now)
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
     // This may move `s.entry`, but not what `s.id` stands for.
-    let _ = pulse.cmd_hash.look_live(mut ctx, dst, .Set, now)?
+    let to = pulse.cmd_hash.look_live(mut ctx, dst, .Set, now)?
     let expiry = ctx.db.hashes.at[s.id].map.expiry(m)
     pulse.resp.integer(mut out, if expiry is .Some(_) { 1 } else { 0 })
     let .Some(at) = expiry else { return .Continue }
@@ -274,7 +280,8 @@ fn cmd_smove(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now: i64, 
     ctx.changed(src)
     ctx.event(pulse.ctx.EV_SET, "srem", src)
     if emptied { ctx.event(pulse.ctx.EV_GENERIC, "del", src) }
-    let id = open(mut ctx, dst, 1, now)?
+    let id = if to is .Some(t) { t.id } else { open(mut ctx, dst, 1, now)? }
+    ctx.db.watch_size(.Set, id)
     let added = add(mut ctx, id, m)
     if added { ctx.event(pulse.ctx.EV_SET, "sadd", dst) }
     if at != 0i64 {

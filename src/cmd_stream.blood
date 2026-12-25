@@ -864,14 +864,12 @@ fn cmd_xsetid(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         } else if pulse.cmd.name_is(t, "MAXDELETEDID") {
             if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
             let .Some(idv) = pulse.stream.Id.parse_incomplete(p.arg(buf, i + 1u64), false) else { return err_id(mut out) }
+            if idv > last { return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id") }
             max_deleted = .Some(idv)
             i += 2u64
         } else {
             return pulse.cmd.reply_syntax(mut out)
         }
-    }
-    if max_deleted is .Some(md) && md > last {
-        return pulse.cmd.fail_with(mut out, "ERR The ID specified in XSETID is smaller than the provided max_deleted_entry_id")
     }
     let k = p.arg(buf, 1)
     let .Some(f) = ctx.db.look(k, .Stream, now)? else {
@@ -1083,8 +1081,8 @@ fn cmd_xpending(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
     let i: u64 = 3
     let min_idle: Option<i64> = .None
     if pulse.cmd.name_is(p.arg(buf, i), "IDLE") {
-        if argc < 8u64 { return pulse.cmd.reply_syntax(mut out) }
         let .Some(iv) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else { return pulse.cmd.reply_not_integer(mut out) }
+        if argc < 8u64 { return pulse.cmd.reply_syntax(mut out) }
         min_idle = .Some(iv)
         i += 2u64
     }

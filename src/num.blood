@@ -1065,6 +1065,9 @@ const EXT_EMAX: i32 = 16383
 const EXT_PREC: u64 = 64u64
 const MAX_DEC_DIGITS: u64 = 12000u64
 
+/// The largest finite value.
+pub fn Ext.largest() -> Ext { Ext { neg: false, exp: EXT_EMAX, sig: std.u64.MAX, kind: 1u8 } }
+
 pub fn Ext.zero(neg: bool) -> Ext { Ext { neg, exp: 0i32, sig: 0u64, kind: 0u8 } }
 
 pub fn Ext.is_zero(x: Ext) -> bool { x.kind == 0u8 }

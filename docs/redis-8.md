@@ -189,7 +189,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - With `BYLEX` on members that have different scores, the result may differ. Redis documents it as unspecified.
 - The largest negative count of `HRANDFIELD`, `SRANDMEMBER` and `ZRANDMEMBER` is -10,000,000. Pulse refuses more, because it builds the whole reply in memory.
 - `CONFIG SET` accepts only UTF-8 text, also for `requirepass`. It checks a few values less strictly than Redis, such as `cluster-announce-ip` and `repl-backlog-size`, takes one word only for `cluster-slot-stats-enabled` and `oom-score-adj-values`, and never changes `dir` and `dbfilename`.
-- `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it.
+- `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it at startup, and refuses such a number in `CONFIG SET`.
 - `LCS` takes about a bit for each pair of bytes, where Redis takes four bytes, so it can answer where Redis is out of memory.
 - A request whose arguments don't end in `\r\n` is an error, and the connection closes. Redis skips two bytes there without a look at them.
 - `FLUSHDB` and `FLUSHALL` in a transaction drop the event `expired` of a key that ran out earlier in it.

@@ -1925,7 +1925,7 @@ def blocking_timeouts(ctx):
         ctx.check("same", ours == theirs, f"{command}: pulse {ours!r} redis {theirs!r}")
 
 
-@test("lcs_memory", checks=("bounded", "refused", "alive"), pulse_only=True, timeout=60)
+@test("lcs_memory", checks=("bounded", "refused", "alive", "close"), pulse_only=True, timeout=60)
 def lcs_memory(ctx):
     """LCS takes little for a short string and a long one, and refuses what can't be allocated."""
     srv = ctx.start_target()
@@ -1948,6 +1948,22 @@ def lcs_memory(ctx):
     r = c.command("LCS", "a", "b")[0]
     ctx.check("refused", r == b"-ERR Insufficient memory, failed allocating transient memory for LCS\r\n", repr(r)[:200])
     ctx.check("alive", c.command("PING")[0] == b"+PONG\r\n")
+    c.close()
+
+    # Around the limit it answers or refuses, but it goes on. All 256 bytes are in both strings.
+    srv = ctx.start_target()
+    c = ctx.conn(srv, timeout=30.0)
+    size = lambda: int(re.search(r"VmSize:\s+(\d+)", open(f"/proc/{srv.proc.pid}/status").read())[1]) * 1024
+    n, table, start = 8_000_000, 258 * 1_000_000, size()
+    c.command("CONFIG", "SET", "proto-max-bulk-len", str(2**40))
+    c.command("SET", "a", bytes(range(256)))
+    c.command("SET", "b", random.Random(1).randbytes(n))
+    got = []
+    for factor in (0.5, 1.0, 1.05, 1.1, 1.2, 1.4, 2.0):
+        resource.prlimit(srv.proc.pid, resource.RLIMIT_AS, (int(start + 2 * n + factor * table), resource.RLIM_INFINITY))
+        time.sleep(0.3)
+        got.append(c.command("LCS", "a", "b", "LEN")[0])
+    ctx.check("close", got[0].startswith(b"-ERR Insufficient") and got[-1] == b":256\r\n" and c.command("PING")[0] == b"+PONG\r\n", repr(got))
     c.close()
 
 
