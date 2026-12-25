@@ -15,7 +15,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/blood
+      # Pushes to main compile everything again and save the objects. Pull requests reuse the ones that still fit.
+      # The results of tests are not in here, so every test still runs.
+      - if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/objs
+          key: objects-0.0.21-build-${{ github.sha }}
+          restore-keys: objects-0.0.21-build-
       - run: blood build pulse.main --lto thin -o pulse
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/objs
+          key: objects-0.0.21-build-${{ github.sha }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pulse
@@ -40,9 +53,20 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/blood
+      - if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/objs
+          key: objects-0.0.21-${{ matrix.mode }}-${{ github.sha }}
+          restore-keys: objects-0.0.21-${{ matrix.mode }}-
       - if: matrix.mode == '--dev'
         run: blood check && blood lint
       - run: blood test ${{ matrix.mode }}
+      - if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/objs
+          key: objects-0.0.21-${{ matrix.mode }}-${{ github.sha }}
 
   integration:
     needs: [build, redis]
