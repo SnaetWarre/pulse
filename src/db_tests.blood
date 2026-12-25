@@ -1093,3 +1093,51 @@ test "tend leaves the same keys as looking at all of them" (seed: u64) {
     }
     assert db.len() == want
 }
+
+/// Every entry has its slot, in the current table and as far as it goes in the next one.
+priv fn check_slots(db: Db) needs { std.test.Asserts } {
+    let used: u64 = 0
+    for w in db.slots { if w != 0 { used += 1 } }
+    assert used == db.entries.len()
+    used = 0
+    for w in db.next.slots { if w != 0 { used += 1 } }
+    assert used == db.next.linked
+    assert used <= db.entries.len()
+    for i in 0..db.entries.len() {
+        assert seek(db, db.entries[i].blob[0..db.entries[i].klen.to_u64()], db.entries[i].hash) == Option.Some(i)
+        let h = db.entries[i].hash
+        if i < used { assert db.next.slots[slot_of(db.next.slots, h, i)] & TAG == h & TAG }
+    }
+}
+
+test "the slot table grows bit by bit while keys come and go" (seed: u64) {
+    let db = fresh()
+    let rng = seed | 1
+    let sizes = 0u64
+    let caught = 0u64
+    let cap: u64 = 0
+    // Three keys added for each one removed, past two steps of growth.
+    for step in 0..40_000u64 {
+        let k: Vec<u8> = []
+        k.push_u64(roll(mut rng, 1_000_000))
+        if roll(mut rng, 4) > 0 || db.len() == 0 {
+            db.set(k, b"v", 0)
+        } else {
+            remove_at(mut db, roll(mut rng, db.len()))
+        }
+        assert db.len() <= db.slots.len() / 4 * 3
+        if db.slots.len() != cap { cap = db.slots.len(); sizes += 1; check_slots(db) }
+        if step % 499 == 0 {
+            if db.next.linked > 0 { caught += 1 }
+            check_slots(db)
+        }
+    }
+    assert db.len() > 15_000
+    assert sizes >= 13
+    assert caught > 3
+    // Empty again, with a next table half done.
+    while db.len() > 0 { remove_at(mut db, roll(mut rng, db.len())) }
+    check_slots(db)
+    db.set(b"a", b"v", 0)
+    assert str_is(mut db, b"a", 0, b"v")?
+}

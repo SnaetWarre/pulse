@@ -157,10 +157,22 @@ priv fn Due.hear(mut d: Due, at: i64) {
     if at < d.seen { d.seen = at }
 }
 
+/// The slot table that takes over when the current one is full. `add` fills it bit by bit, because
+/// linking millions of keys at once would keep every client waiting. Lookups use only the current
+/// table, so growing costs them nothing.
+@derive(std.Default)
+struct Next {
+    /// Empty until the current table is half full.
+    slots: Vec<u64> = []
+    /// How many entries it holds: all those before this one.
+    linked: u64 = 0
+}
+
 @derive(std.Default)
 struct Saved {
     entries: Vec<Entry> = []
     slots: Vec<u64> = []
+    next: Next = Next {}
     volatile: u64 = 0
     cursor: u64 = 0
     due: Due = Due {}
@@ -223,6 +235,7 @@ pub struct Db {
     entries: Vec<Entry> = []
     /// Open-addressing table over `entries`: a power of two long, at most 3/4 full, 0 when empty.
     slots: Vec<u64> = []
+    next: Next = Next {}
     key: std.crypto.SipKey
     /// How many entries have an expiry, so `sweep` can skip a keyspace without any.
     volatile: u64 = 0
@@ -413,6 +426,7 @@ pub fn Db.flush(mut db: Db) {
         }
     }
     db.slots = []
+    db.next = Next {}
     db.volatile = 0
     db.cursor = 0
     db.due = Due {}
@@ -448,6 +462,7 @@ priv fn save_active(mut db: Db, n: u64) {
     db.saved[db.active] = Saved {
         entries: std.mem.take(mut db.entries)
         slots: std.mem.take(mut db.slots)
+        next: std.mem.take(mut db.next)
         volatile: db.volatile
         cursor: db.cursor
         due: db.due
@@ -460,6 +475,7 @@ priv fn load(mut db: Db, n: u64) {
     let next = std.mem.take(mut db.saved[n])
     db.entries = move next.entries
     db.slots = move next.slots
+    db.next = std.mem.take(mut next.next)
     db.volatile = next.volatile
     db.cursor = next.cursor
     db.due = next.due
@@ -481,6 +497,7 @@ pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
 pub fn Db.flush_all(mut db: Db) {
     db.entries = []
     db.slots = []
+    db.next = Next {}
     db.volatile = 0
     db.cursor = 0
     db.due = Due {}
@@ -590,12 +607,48 @@ fn seek(db: Db, k: [u8], h: u64) -> Option<u64> {
     }
 }
 
-/// The slot that points at entry `i`.
-priv fn slot_of(db: Db, i: u64) -> u64 {
-    let mask = db.slots.len() - 1
-    let s = db.entries[i].hash & mask
-    while db.slots[s] & INDEX != i + 1 { s = (s + 1) & mask }
+/// The slot that points at entry `i`, whose hash is `h`.
+priv fn slot_of(slots: Vec<u64>, h: u64, i: u64) -> u64 {
+    let mask = slots.len() - 1
+    let s = h & mask
+    while slots[s] & INDEX != i + 1 { s = (s + 1) & mask }
     s
+}
+
+/// Takes entry `i` out of `slots`. The slots after it move up, so that lookups still find them.
+priv fn unlink(mut slots: Vec<u64>, entries: Vec<Entry>, i: u64) {
+    let cap = slots.len()
+    let mask = cap - 1
+    let gap = slot_of(slots, entries[i].hash, i)
+    let s = (gap + 1) & mask
+    while slots[s] != 0 {
+        let home = entries[(slots[s] & INDEX) - 1].hash & mask
+        if (s + cap - home) & mask >= (s + cap - gap) & mask {
+            slots[gap] = slots[s]
+            gap = s
+        }
+        s = (s + 1) & mask
+    }
+    slots[gap] = 0
+}
+
+/// Makes the slot of entry `from` point at entry `to`, where it is about to move.
+priv fn relink(mut slots: Vec<u64>, h: u64, from: u64, to: u64) {
+    let s = slot_of(slots, h, from)
+    slots[s] = (slots[s] & TAG) | (to + 1)
+}
+
+/// `detach_at` for the next table, while it holds some of the entries. Entry `last` moves to `i`.
+@inline(never)
+priv fn detach_next(mut db: Db, i: u64, last: u64) {
+    if i >= db.next.linked { return }
+    unlink(mut db.next.slots, db.entries, i)
+    if last < db.next.linked {
+        if i != last { relink(mut db.next.slots, db.entries[last].hash, last, i) }
+        db.next.linked = last
+    } else {
+        link(mut db.next.slots, db.entries[last].hash, i)
+    }
 }
 
 @inline(always)
@@ -606,11 +659,46 @@ fn link(mut slots: Vec<u64>, h: u64, i: u64) {
     slots[s] = (h & TAG) | (i + 1)
 }
 
+/// A table with fewer slots than this is replaced at once, which takes a few microseconds.
+priv const GROW_AT_ONCE: u64 = 4096
+/// Every `TURN` keys, `add` links so many entries in the next table. That starts when the current one
+/// is half full and has to be done when it is three quarters full. Four per key is enough: it catches
+/// up after `cap / 6` keys, and there are `cap / 4`.
+priv const TURN: u64 = 16
+priv const LINKS: u64 = TURN * 4
+
+/// The C library moves a block to its own mapping when it grows past 32 MiB, and grows it without
+/// copying from then on. That move takes long for so much, so from `EARLY` entries on they get room
+/// for `MAPPED` at once. The part without entries is not in memory yet.
+const EARLY: u64 = 90_000
+const MAPPED: u64 = 33_685_504 / std.mem.size_of<Entry>()
+
+/// Works on the next table, now that `n` entries are in one of `cap` slots.
+@inline(never)
+priv fn grow(mut db: Db, n: u64, cap: u64) {
+    if cap < GROW_AT_ONCE {
+        if n < cap / 4 * 3 { return }
+        let slots: Vec<u64> = Vec.filled(if cap == 0 { 8 } else { cap * 2 }, 0)
+        for i in 0..n { link(mut slots, db.entries[i].hash, i) }
+        db.slots = move slots
+        return
+    }
+    // The system gives a large block zeroed, so this takes little time.
+    if db.next.slots.len() == 0 { db.next.slots = Vec.filled(cap * 2, 0) }
+    let end = pulse.cmd.least(db.next.linked + LINKS, n)
+    for i in db.next.linked..end { link(mut db.next.slots, db.entries[i].hash, i) }
+    db.next.linked = end
+    if n < cap / 4 * 3 { return }
+    for i in end..n { link(mut db.next.slots, db.entries[i].hash, i) }
+    db.slots = std.mem.take(mut db.next.slots)
+    db.next = Next {}
+}
+
 /// Adds an entry for a key that has none. `blob` starts with the key.
 priv fn add(mut db: Db, move e: Entry) {
     let n = db.entries.len()
     let cap = db.slots.len()
-    if n >= cap / 4 * 3 || n == db.entries.cap() { grow_table(mut db) }
+    if n >= cap / 4 * 3 || n == db.entries.cap() || n % TURN == 0 && n >= cap / 2 { grow_table(mut db) }
     db.held += pulse.dict.block_size(e.blob.cap())
     link(mut db.slots, e.hash, n)
     if e.expire_ms != 0 {
@@ -628,15 +716,14 @@ priv fn grow_table(mut db: Db) {
     let before = table_size(db)
     let n = db.entries.len()
     let cap = db.slots.len()
-    if n >= cap / 4 * 3 {
-        let slots: Vec<u64> = Vec.filled(if cap == 0 { 8 } else { cap * 2 }, 0)
-        for i in 0..n { link(mut slots, db.entries[i].hash, i) }
-        db.slots = move slots
+    if n >= cap / 4 * 3 || n % TURN == 0 && n >= cap / 2 { grow(mut db, n, cap) }
+    if n == db.entries.cap() {
+        if db.limit != NO_LIMIT { resize(mut db.entries, room_for(n)) } else if n >= EARLY && n < MAPPED { resize(mut db.entries, MAPPED) } else { db.entries.reserve(1) }
     }
-    if db.limit == NO_LIMIT { db.entries.reserve(1) } else if n == db.entries.cap() { resize(mut db.entries, room_for(n)) }
-    let added = table_size(db) - before
-    db.held += added
-    db.tables += added
+    // Less than before when the old slots go.
+    let after = table_size(db)
+    db.held = db.held + after - before
+    db.tables = db.tables + after - before
 }
 
 /// `k` followed by `v`, in one allocation of that size.
@@ -658,26 +745,14 @@ priv fn detach_at(mut db: Db, i: u64) -> Entry {
     if db.entries[i].expire_ms != 0 { db.volatile -= 1 }
     db.held -= pulse.dict.block_size(db.entries[i].blob.cap())
     if db.entries[i].flags & KEY_NO_EVICT != 0 { count_blessed(mut db, db.entries[i].expire_ms, false) }
-    let cap = db.slots.len()
-    let mask = cap - 1
-    let gap = slot_of(db, i)
-    let s = (gap + 1) & mask
-    while db.slots[s] != 0 {
-        let home = db.entries[(db.slots[s] & INDEX) - 1].hash & mask
-        if (s + cap - home) & mask >= (s + cap - gap) & mask {
-            db.slots[gap] = db.slots[s]
-            gap = s
-        }
-        s = (s + 1) & mask
-    }
-    db.slots[gap] = 0
+    unlink(mut db.slots, db.entries, i)
     let last = db.entries.len() - 1
     if i != last {
-        let t = slot_of(db, last)
-        db.slots[t] = (db.slots[t] & TAG) | (i + 1)
+        relink(mut db.slots, db.entries[last].hash, last, i)
         // The round may have passed `i` already.
         if db.entries[last].expire_ms != 0 { db.due.hear(db.entries[last].expire_ms) }
     }
+    if db.next.linked > 0 { detach_next(mut db, i, last) }
     let e = try { db.entries.pop()? } catch { std.NotFound { .. } => return Entry { hash: 0, klen: 0, kind: .Str, blob: [] } }
     if i != last {
         std.mem.replace(mut db.entries[i], move e)
