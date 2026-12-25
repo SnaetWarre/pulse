@@ -11,9 +11,9 @@ test "geo encode and decode reference points" {
     assert encode(180.0, 85.05112878) == 13510798882111488u64
     let p = decode(0x892cc84f8c752u64)
     let out: str = ""
-    push_coord(mut out, p.lon)
+    pulse.num.push_double(mut out, p.lon)
     out.push(" ")
-    push_coord(mut out, p.lat)
+    pulse.num.push_double(mut out, p.lat)
     eqp(out, "54.336412847042084 -72.72955392943828")
     let q = decode(0x2be99e2a44bf93u64)
     // score above 2^53 is first rounded to double by ZADD; decode(integer) still supports it
@@ -26,10 +26,10 @@ test "geo distance and geohash" {
     let out: str = ""
     push_distance(mut out, distance(a, b), .Meters)
     eqp(out, "166274.1516")
-    assert geohash(3479099956230698u64) == "sqc8b49rny0"
-    assert geohash(3479447370796909u64) == "sqdtr74hyu0"
-    assert geohash_lonlat(0.0, 0.0) == "s0000000000"
-    assert geohash_lonlat(180.0, 85.05112878) == "bp05b5048p0"
+    assert geohash_score(3479099956230698.0) == "sqc8b49rny0"
+    assert geohash_score(3479447370796909.0) == "sqdtr74hyu0"
+    assert geohash_score(encode(0.0, 0.0).to_f64()) == "s0000000000"
+    assert geohash_score(encode(180.0, 85.05112878).to_f64()) == "bp05b5048p0"
 }
 
 test "geo shapes" {

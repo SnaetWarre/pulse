@@ -13,7 +13,7 @@ priv fn wrap_dump(body: [u8]) -> Vec<u8> {
     out.push_byte(0x11u8)
     out.push_byte(0u8)
     let c = pulse.crc.crc64(out)
-    push_u64_le(mut out, c)
+    out.push_u64_le(c)
     out
 }
 
@@ -23,7 +23,7 @@ priv fn wrap_rdb(body: [u8]) -> Vec<u8> {
     out.push_bytes(body)
     out.push_byte(0xffu8)
     let c = pulse.crc.crc64(out)
-    push_u64_le(mut out, c)
+    out.push_u64_le(c)
     out
 }
 
@@ -265,7 +265,7 @@ test "rdb file reads aux resize expiry and idle opcodes" {
     body.push_byte(5u8)
     body.push_bytes(b"8.0.0")
     body.push_byte(0xfcu8)
-    push_u64_le(mut body, 1798078000123u64)
+    body.push_u64_le(1798078000123u64)
     body.push_byte(0u8)
     body.push_byte(1u8)
     body.push_byte(107u8) // "k"

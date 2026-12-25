@@ -46,12 +46,6 @@ pub struct Parser {
 pub fn Parser.new() -> Parser { Parser {} }
 
 @derive(Copy)
-priv struct Number {
-    neg: bool
-    mag: u64
-}
-
-@derive(Copy)
 priv enum CrlfScan {
     Need
     TooBig
@@ -64,33 +58,6 @@ priv enum LfScan {
     Need
     TooBig
     Found { end: u64, next: u64 }
-}
-
-/// Strict decimal with an optional '-', matching Redis's string2ll (no leading zeros, no -0).
-priv fn parse_number(d: [u8]) -> Option<Number> {
-    let n = d.len()
-    if n == 0u64 { return .None }
-    let neg = d[0] == 45u8
-    let i: u64 = if neg { 1u64 } else { 0u64 }
-    if neg && n == 1u64 { return .None }
-    let first = d[i]
-    if first < 48u8 || first > 57u8 { return .None }
-    if first == 48u8 {
-        if neg || i + 1u64 != n { return .None }
-        return .Some(Number { neg: false, mag: 0u64 })
-    }
-    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
-    let j = i
-    let mag: u64 = 0u64
-    while j < n {
-        let c = d[j]
-        if c < 48u8 || c > 57u8 { return .None }
-        let digit = (c - 48u8).to_u64()
-        if mag > (limit - digit) / 10u64 { return .None }
-        mag = mag * 10u64 + digit
-        j += 1u64
-    }
-    .Some(Number { neg, mag })
 }
 
 /// A CRLF-terminated line whose content holds at most MAX_LINE bytes.
@@ -251,20 +218,20 @@ priv fn slow_next(mut p: Parser, buf: [u8], guest: bool) -> Step {
                     .TooBig => return .Bad("Protocol error: too big bulk count string"),
                     .BadEol => return .Bad("Protocol error: invalid bulk length"),
                     .Found { end, next } => {
-                        let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
+                        let .Some(num) = pulse.num.parse_i64(buf[p.pos + 1u64 .. end]) else {
                             return .Bad("Protocol error: invalid bulk length")
                         }
-                        if guest && !num.neg && num.mag > GUEST_ARG {
+                        if guest && num > GUEST_ARG.to_i64() {
                             return .Bad("Protocol error: unauthenticated bulk length")
                         }
-                        if num.neg || num.mag > p.max {
+                        if num < 0 || num.to_u64() > p.max {
                             return .Bad("Protocol error: invalid bulk length")
                         }
-                        let total: u64 = (next - p.start) + num.mag + 2u64
+                        let total: u64 = (next - p.start) + num.to_u64() + 2u64
                         if total > p.max {
                             return .Bad("Protocol error: request too large")
                         }
-                        p.bulk = .Some(num.mag)
+                        p.bulk = .Some(num.to_u64())
                         p.pos = next
                     }
                 }
@@ -277,20 +244,20 @@ priv fn slow_next(mut p: Parser, buf: [u8], guest: bool) -> Step {
                     .TooBig => return .Bad("Protocol error: too big mbulk count string"),
                     .BadEol => return .Bad("Protocol error: invalid multibulk length"),
                     .Found { end, next } => {
-                        let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
+                        let .Some(num) = pulse.num.parse_i64(buf[p.pos + 1u64 .. end]) else {
                             return .Bad("Protocol error: invalid multibulk length")
                         }
-                        if !num.neg && num.mag > p.max_args {
+                        if num > 0 && num.to_u64() > p.max_args {
                             return .Bad("Protocol error: invalid multibulk length")
                         }
-                        if guest && !num.neg && num.mag > GUEST_ARGS {
+                        if guest && num > GUEST_ARGS.to_i64() {
                             return .Bad("Protocol error: unauthenticated multibulk length")
                         }
-                        if num.neg || num.mag == 0u64 {
+                        if num <= 0 {
                             p.start = next
                             p.pos = next
                         } else {
-                            p.left = num.mag
+                            p.left = num.to_u64()
                             p.pos = next
                         }
                     }
@@ -484,12 +451,6 @@ pub fn null(mut out: std.bytes.Bytes, resp: u8) {
     if resp >= 3u8 { out.push_bytes(b"_\r\n") } else { out.push_bytes(b"$-1\r\n") }
 }
 
-/// Null bulk string: `$-1` in RESP2, `_` in RESP3.
-@inline(always)
-pub fn null_bulk_resp(mut out: std.bytes.Bytes, resp: u8) {
-    null(mut out, resp)
-}
-
 /// Null array: `*-1` in RESP2, `_` in RESP3.
 @inline(always)
 pub fn null_array_resp(mut out: std.bytes.Bytes, resp: u8) {
@@ -569,30 +530,11 @@ pub fn verbatim(mut out: std.bytes.Bytes, resp: u8, fmt: [u8], text: [u8]) {
     }
 }
 
-/// Big number: `(<digits>` in RESP3, bulk in RESP2.
-pub fn big_number(mut out: std.bytes.Bytes, resp: u8, digits: [u8]) {
-    if resp >= 3u8 {
-        out.push_byte(40u8)
-        out.push_bytes(digits)
-        out.push_u16_le(0x0a0du16)
-    } else {
-        bulk(mut out, digits)
-    }
+/// Null bulk string: `$-1` in RESP2, `_` in RESP3.
+@inline(always)
+pub fn null_bulk_resp(mut out: std.bytes.Bytes, resp: u8) {
+    null(mut out, resp)
 }
-
-/// Blob error: `!<len>\r\n<text>\r\n` in RESP3, plain error in RESP2.
-pub fn blob_error(mut out: std.bytes.Bytes, resp: u8, text: [u8]) {
-    if resp >= 3u8 {
-        out.push_byte(33u8)
-        push_dec(mut out, text.len())
-        out.push_u16_le(0x0a0du16)
-        out.push_bytes(text)
-        out.push_u16_le(0x0a0du16)
-    } else {
-        error(mut out, text)
-    }
-}
-
 
 /// `$len\r\ndata\r\n` for an owned `str` without allocating a byte vector.
 pub fn bulk_str(mut out: std.bytes.Bytes, s: str) {
@@ -607,7 +549,6 @@ pub fn bulk_str(mut out: std.bytes.Bytes, s: str) {
     out.push_u16_le(0x0a0du16)
 }
 
-
 /// `+s\r\n` for an owned `str` without allocating.
 pub fn simple_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte(43u8)
@@ -619,9 +560,13 @@ pub fn simple_str(mut out: std.bytes.Bytes, s: str) {
     out.push_u16_le(0x0a0du16)
 }
 
-
-/// Alias for [[boolean]] using the name from the RESP3 contract.
-@inline(always)
-pub fn bool(mut out: std.bytes.Bytes, resp: u8, v: bool) {
-    boolean(mut out, resp, v)
+/// Big number: `(<digits>` in RESP3, bulk in RESP2.
+pub fn big_number(mut out: std.bytes.Bytes, resp: u8, digits: [u8]) {
+    if resp >= 3u8 {
+        out.push_byte(40u8)
+        out.push_bytes(digits)
+        out.push_u16_le(0x0a0du16)
+    } else {
+        bulk(mut out, digits)
+    }
 }

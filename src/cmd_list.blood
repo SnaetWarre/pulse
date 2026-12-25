@@ -86,49 +86,22 @@ fn list_pop_item(mut ctx: pulse.ctx.Ctx, id: u32, front: bool) -> Option<Vec<u8>
     item
 }
 
-fn reverse_vec(move xs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = []
-    while xs.len() > 0 {
-        let item: Option<Vec<u8>> = try { .Some(xs.pop()?) } catch { std.NotFound { .. } => .None }
-        let .Some(x) = move item else { break }
-        out.push(move x)
-    }
-    move out
-}
-
 /// Removes `n` items (or as many as are there) in source order (front to back in the original list).
 fn extract_source_order(mut ctx: pulse.ctx.Ctx, id: u32, from_left: bool, n: u64) -> Vec<Vec<u8>> {
     let tmp: Vec<Vec<u8>> = []
-    let i: u64 = 0
-    while i < n {
-        let item = list_pop_item(mut ctx, id, from_left)
-        if item is .None { break }
-        let .Some(v) = move item else { break }
-        tmp.push(move v)
-        i += 1
+    for _ in 0..n {
+        if list_pop_item(mut ctx, id, from_left) is .Some(v) { tmp.push(move v) }
     }
-    if from_left { return move tmp }
-    reverse_vec(move tmp)
+    if !from_left { tmp.reverse() }
+    move tmp
 }
 
 /// Inserts `block` as a contiguous segment at the head (`to_left`) or tail, keeping its order and
 /// consuming the vector.
 fn insert_block(mut ctx: pulse.ctx.Ctx, id: u32, move block: Vec<Vec<u8>>, to_left: bool, cfg: i64) {
     let left = block
-    if to_left {
-        while left.len() > 0 {
-            let item: Option<Vec<u8>> = try { .Some(left.pop()?) } catch { std.NotFound { .. } => .None }
-            let .Some(v) = move item else { break }
-            list_push_copy(mut ctx, id, v, true, cfg)
-        }
-    } else {
-        let rev = reverse_vec(move left)
-        while rev.len() > 0 {
-            let item: Option<Vec<u8>> = try { .Some(rev.pop()?) } catch { std.NotFound { .. } => .None }
-            let .Some(v) = move item else { break }
-            list_push_copy(mut ctx, id, v, false, cfg)
-        }
-    }
+    if !to_left { left.reverse() }
+    while left.try_pop() is .Some(v) { list_push_copy(mut ctx, id, v, to_left, cfg) }
 }
 
 @inline(always)
@@ -170,19 +143,11 @@ fn push(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser
 }
 
 fn pushx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, front: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let k = p.arg(buf, 1)
-    let .Some(f) = ctx.db.look(k, .List, now)? else {
+    if ctx.db.kind_of(p.arg(buf, 1), now) is .None {
         pulse.resp.integer(mut out, 0)
         return .Continue
     }
-    let cfg = ctx.list_lp_size
-    for i in 2..p.argc() {
-        let item = p.arg(buf, i)
-        list_push_copy(mut ctx, f.id, item, front, cfg)
-    }
-    note_push(mut ctx, k, front)
-    pulse.resp.integer(mut out, ctx.db.lists.at[f.id].items.len().to_i64())
-    .Continue
+    push(mut ctx, mut ses, p, buf, now, mut out, front)?
 }
 
 @inline(always)
@@ -219,12 +184,7 @@ fn pop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
     let len = ctx.db.lists.at[f.id].items.len()
     let take = if count < len { count } else { len }
     pulse.resp.array(mut out, take)
-    let cfg = ctx.list_lp_size
-    for _ in 0..take { pop_item(mut ctx.db.lists.at[f.id], front, mut out) }
-    let left = ctx.db.lists.at[f.id].items.len()
-    list_recalc(mut ctx, f.id, cfg)
-    if left == 0u64 { ctx.db.drop_found(f) }
-    note_pop(mut ctx, k, front, left)
+    pop_from_list(mut ctx, k, f, front, take, mut out)
     .Continue
 }
 
@@ -530,20 +490,31 @@ priv fn drop_empty_list(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) fails { pulse
     if ctx.db.look(k, .List, now)? is .Some(f) { ctx.db.drop_found(f) }
 }
 
+/// Puts `block`, taken from list `sid` at `src`, into `dst`, and records both changes.
+priv fn put_block(mut ctx: pulse.ctx.Ctx, sid: u32, move block: Vec<Vec<u8>>, src: [u8], dst: [u8], from_left: bool, to_left: bool, now: i64) fails { pulse.db.WrongType } {
+    let cfg = ctx.list_lp_size
+    let left = ctx.db.lists.at[sid].items.len()
+    list_recalc(mut ctx, sid, cfg)
+    if src.eq(dst) {
+        insert_block(mut ctx, sid, move block, to_left, cfg)
+        note_push(mut ctx, dst, to_left)
+        note_pop(mut ctx, src, from_left, ctx.db.lists.at[sid].items.len())
+    } else {
+        if left == 0u64 { drop_empty_list(mut ctx, src, now)? }
+        let did = ctx.db.make(dst, .List, now)?.id
+        ctx.db.watch_size(.List, did)
+        insert_block(mut ctx, did, move block, to_left, cfg)
+        note_push(mut ctx, dst, to_left)
+        note_pop(mut ctx, src, from_left, left)
+    }
+}
+
 /// Performs one LMOVE; writes the reply bulk and returns true, or returns false when source is
 /// missing/empty without touching `out`.
 priv fn do_lmove(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool, to_left: bool, now: i64, mut out: std.bytes.Bytes) -> bool fails { pulse.db.WrongType } {
     let .Some(sf) = ctx.db.look(src, .List, now)? else { return false }
     if ctx.db.lists.at[sf.id].items.len() == 0u64 { return false }
-    let same = src.eq(dst)
-    let have_dst = false
-    let dst_id: u32 = 0
-    if !same {
-        if ctx.db.look(dst, .List, now)? is .Some(df) {
-            have_dst = true
-            dst_id = df.id
-        }
-    }
+    if (ctx.db.kind_of(dst, now) ?? .List) != .List { fail pulse.db.WrongType {} }
     ctx.db.watch_size(.List, sf.id)
     let block = extract_source_order(mut ctx, sf.id, from_left, 1)
     if block.len() == 0u64 { return false }
@@ -555,21 +526,7 @@ priv fn do_lmove(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool, 
     ctx.prop_bulk(dst)
     if from_left { ctx.prop_bulk("LEFT") } else { ctx.prop_bulk("RIGHT") }
     if to_left { ctx.prop_bulk("LEFT") } else { ctx.prop_bulk("RIGHT") }
-    let cfg = ctx.list_lp_size
-    let left = ctx.db.lists.at[sf.id].items.len()
-    list_recalc(mut ctx, sf.id, cfg)
-    if same {
-        insert_block(mut ctx, sf.id, move block, to_left, cfg)
-        note_push(mut ctx, dst, to_left)
-        note_pop(mut ctx, src, from_left, ctx.db.lists.at[sf.id].items.len())
-    } else {
-        if left == 0u64 { drop_empty_list(mut ctx, src, now)? }
-        let did: u32 = if have_dst { dst_id } else { ctx.db.make(dst, .List, now)?.id }
-        ctx.db.watch_size(.List, did)
-        insert_block(mut ctx, did, move block, to_left, cfg)
-        note_push(mut ctx, dst, to_left)
-        note_pop(mut ctx, src, from_left, left)
-    }
+    put_block(mut ctx, sf.id, move block, src, dst, from_left, to_left, now)?
     true
 }
 
@@ -633,39 +590,15 @@ priv fn do_lmovem(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool,
     if nsrc == 0u64 { return false }
     if opts.exact && nsrc < opts.count { return false }
     let take = if opts.count < nsrc { opts.count } else { nsrc }
-    let same = src.eq(dst)
-    let have_dst = false
-    let dst_id: u32 = 0
-    if !same {
-        if ctx.db.look(dst, .List, now)? is .Some(df) {
-            have_dst = true
-            dst_id = df.id
-        }
-    }
+    if (ctx.db.kind_of(dst, now) ?? .List) != .List { fail pulse.db.WrongType {} }
     ctx.db.watch_size(.List, sf.id)
-    let raw = extract_source_order(mut ctx, sf.id, from_left, take)
-    if raw.len() == 0u64 { return false }
-    let mut_block = raw
-    let block = if !opts.bulk && from_left == to_left { reverse_vec(move mut_block) } else { move mut_block }
+    let block = extract_source_order(mut ctx, sf.id, from_left, take)
+    if !opts.bulk && from_left == to_left { block.reverse() }
     pulse.resp.array(mut out, block.len())
     for i in 0..block.len() {
         pulse.resp.bulk(mut out, block[i].view_of())
     }
-    let cfg = ctx.list_lp_size
-    let left = ctx.db.lists.at[sf.id].items.len()
-    list_recalc(mut ctx, sf.id, cfg)
-    if same {
-        insert_block(mut ctx, sf.id, move block, to_left, cfg)
-        note_push(mut ctx, dst, to_left)
-        note_pop(mut ctx, src, from_left, ctx.db.lists.at[sf.id].items.len())
-    } else {
-        if left == 0u64 { drop_empty_list(mut ctx, src, now)? }
-        let did: u32 = if have_dst { dst_id } else { ctx.db.make(dst, .List, now)?.id }
-        ctx.db.watch_size(.List, did)
-        insert_block(mut ctx, did, move block, to_left, cfg)
-        note_push(mut ctx, dst, to_left)
-        note_pop(mut ctx, src, from_left, left)
-    }
+    put_block(mut ctx, sf.id, move block, src, dst, from_left, to_left, now)?
     true
 }
 
@@ -717,32 +650,48 @@ fn lmpop_try(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], first: u64
     false
 }
 
-fn cmd_lmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+/// The arguments LMPOP and BLMPOP share.
+@derive(Copy)
+struct MultiPop {
+    keys: u64
+    left: bool
+    count: u64 = 1
+}
+
+/// Reads them from argument `at` on. None when the error is in `out`.
+fn parse_lmpop(p: pulse.resp.Parser, buf: [u8], at: u64, mut out: std.bytes.Bytes) -> Option<MultiPop> {
     let argc = p.argc()
-    let .Some(nk) = pulse.cmd.parse_int(p.arg(buf, 1)) else {
-        return pulse.cmd.fail_with(mut out, "ERR numkeys should be greater than 0")
+    let nk = pulse.cmd.parse_int(p.arg(buf, at)) ?? 0
+    if nk <= 0i64 {
+        let _ = pulse.cmd.fail_with(mut out, "ERR numkeys should be greater than 0")
+        return .None
     }
-    if nk <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR numkeys should be greater than 0") }
-    let numkeys = nk.to_u64()
-    let after_keys = 2u64 + numkeys
-    if argc < after_keys + 1u64 { return pulse.cmd.reply_syntax(mut out) }
-    let dir = p.arg(buf, after_keys)
-    let left = parse_dir(dir)
-    if left == 0u8 { return pulse.cmd.reply_syntax(mut out) }
-    let count: u64 = 1
-    if argc >= after_keys + 2u64 {
-        if !pulse.cmd.name_is(p.arg(buf, after_keys + 1u64), "COUNT") {
-            return pulse.cmd.reply_syntax(mut out)
-        }
-        if argc < after_keys + 3u64 { return pulse.cmd.reply_syntax(mut out) }
-        let .Some(c) = pulse.cmd.parse_int(p.arg(buf, after_keys + 2u64)) else {
-            return pulse.cmd.fail_with(mut out, "ERR count should be greater than 0")
-        }
-        if c <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR count should be greater than 0") }
-        count = c.to_u64()
-        if argc > after_keys + 3u64 { return pulse.cmd.reply_syntax(mut out) }
+    let next = at + 1u64 + nk.to_u64()
+    let dir: u8 = if next < argc { parse_dir(p.arg(buf, next)) } else { 0u8 }
+    let counted = argc > next + 1u64
+    if dir == 0u8 || counted && (argc < next + 3u64 || !pulse.cmd.name_is(p.arg(buf, next + 1u64), "COUNT")) {
+        let _ = pulse.cmd.reply_syntax(mut out)
+        return .None
     }
-    let moved = lmpop_try(mut ctx, p, buf, 2u64, numkeys, left == 1u8, count, now, mut out)?
+    let a = MultiPop { keys: nk.to_u64(), left: dir == 1u8 }
+    if counted {
+        let c = pulse.cmd.parse_int(p.arg(buf, next + 2u64)) ?? 0
+        if c <= 0i64 {
+            let _ = pulse.cmd.fail_with(mut out, "ERR count should be greater than 0")
+            return .None
+        }
+        a.count = c.to_u64()
+    }
+    if argc > next + 3u64 {
+        let _ = pulse.cmd.reply_syntax(mut out)
+        return .None
+    }
+    .Some(a)
+}
+
+fn cmd_lmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
+    let .Some(a) = parse_lmpop(p, buf, 1, mut out) else { return .Continue }
+    let moved = lmpop_try(mut ctx, p, buf, 2u64, a.keys, a.left, a.count, now, mut out)?
     if !moved { pulse.resp.null_array_resp(mut out, ses.resp) }
     .Continue
 }
@@ -757,22 +706,14 @@ fn cmd_bpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let i: u64 = 1
     while i < last_key {
         let k = p.arg(buf, i)
-        let maybe = ctx.db.list(k, now)?
-        if maybe is .Some(list) && list.len() > 0u64 {
-            let .Some(f) = ctx.db.look(k, .List, now)? else { return .Continue }
-            let cfg = ctx.list_lp_size
-            let item = list_pop_item(mut ctx, f.id, front)
-            let left = ctx.db.lists.at[f.id].items.len()
-            list_recalc(mut ctx, f.id, cfg)
-            if left == 0u64 { ctx.db.drop_found(f) }
-            note_pop(mut ctx, k, front, left)
+        if ctx.db.look(k, .List, now)? is .Some(f) {
+            pulse.resp.array(mut out, 2)
+            pulse.resp.bulk(mut out, k)
+            pop_from_list(mut ctx, k, f, front, 1, mut out)
             ctx.prop_start()
             ctx.prop_array(2)
             if front { ctx.prop_bulk("LPOP") } else { ctx.prop_bulk("RPOP") }
             ctx.prop_bulk(k)
-            pulse.resp.array(mut out, 2)
-            pulse.resp.bulk(mut out, k)
-            if item is .Some(v) { pulse.resp.bulk(mut out, v.view_of()) } else { pulse.resp.null_bulk(mut out) }
             return .Continue
         }
         i += 1
@@ -854,35 +795,13 @@ fn cmd_blmovem(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
 }
 
 fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
-    let argc = p.argc()
-    let .Some(nk) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
-        return pulse.cmd.fail_with(mut out, "ERR numkeys should be greater than 0")
-    }
-    if nk <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR numkeys should be greater than 0") }
-    let numkeys = nk.to_u64()
-    let after_keys = 3u64 + numkeys
-    if argc < after_keys + 1u64 { return pulse.cmd.reply_syntax(mut out) }
-    let left = parse_dir(p.arg(buf, after_keys))
-    if left == 0u8 { return pulse.cmd.reply_syntax(mut out) }
-    let count: u64 = 1
-    if argc >= after_keys + 2u64 {
-        if !pulse.cmd.name_is(p.arg(buf, after_keys + 1u64), "COUNT") {
-            return pulse.cmd.reply_syntax(mut out)
-        }
-        if argc < after_keys + 3u64 { return pulse.cmd.reply_syntax(mut out) }
-        let .Some(c) = pulse.cmd.parse_int(p.arg(buf, after_keys + 2u64)) else {
-            return pulse.cmd.fail_with(mut out, "ERR count should be greater than 0")
-        }
-        if c <= 0i64 { return pulse.cmd.fail_with(mut out, "ERR count should be greater than 0") }
-        count = c.to_u64()
-        if argc > after_keys + 3u64 { return pulse.cmd.reply_syntax(mut out) }
-    }
+    let .Some(a) = parse_lmpop(p, buf, 2, mut out) else { return .Continue }
     let .Some(until) = pulse.cmd.deadline(p.arg(buf, 1), now, mut out) else { return .Continue }
-    let tried = lmpop_try(mut ctx, p, buf, 3u64, numkeys, left == 1u8, count, now, mut out)?
+    let tried = lmpop_try(mut ctx, p, buf, 3u64, a.keys, a.left, a.count, now, mut out)?
     if tried { return .Continue }
-    let keys: Vec<Vec<u8>> = Vec.with_capacity(numkeys)
+    let keys: Vec<Vec<u8>> = Vec.with_capacity(a.keys)
     let j: u64 = 0
-    while j < numkeys {
+    while j < a.keys {
         keys.push(p.arg(buf, 3u64 + j).to_vec())
         j += 1
     }
