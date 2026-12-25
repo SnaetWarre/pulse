@@ -135,12 +135,35 @@ struct HashHeap {
     limit: u64 = 0
 }
 
+/// What `tend` knows of when keys expire, so that it can leave a keyspace alone until one does.
+@derive(Copy)
+struct Due {
+    /// No key expires before this time, as the last round through all entries found.
+    soonest: i64 = 0
+    /// The earliest expiry among what this round has seen, and what changed meanwhile.
+    seen: i64 = std.i64.MAX
+    /// The next round doesn't start before this time, since the last one found little.
+    rest: i64 = 0
+    /// How many keys this round removed.
+    removed: u64 = 0
+    /// Whether a round has started and not reached the last entry yet.
+    busy: bool = false
+}
+
+/// Notes that a key expires at `at`.
+@inline(always)
+priv fn Due.hear(mut d: Due, at: i64) {
+    if at < d.soonest { d.soonest = at }
+    if at < d.seen { d.seen = at }
+}
+
 @derive(std.Default)
 struct Saved {
     entries: Vec<Entry> = []
     slots: Vec<u64> = []
     volatile: u64 = 0
     cursor: u64 = 0
+    due: Due = Due {}
     hash_heap: HashHeap = HashHeap {}
 }
 
@@ -205,6 +228,7 @@ pub struct Db {
     volatile: u64 = 0
     /// Where the next `sweep` starts.
     cursor: u64 = 0
+    due: Due = Due {}
     /// RESP requests that repeat every change since the server last wrote them to the AOF.
     journal: std.bytes.Bytes
     /// Scratch for `warm`.
@@ -391,6 +415,7 @@ pub fn Db.flush(mut db: Db) {
     db.slots = []
     db.volatile = 0
     db.cursor = 0
+    db.due = Due {}
     db.hash_heap = HashHeap {}
     db.pending_expired = []
 }
@@ -425,6 +450,7 @@ priv fn save_active(mut db: Db, n: u64) {
         slots: std.mem.take(mut db.slots)
         volatile: db.volatile
         cursor: db.cursor
+        due: db.due
         hash_heap: std.mem.take(mut db.hash_heap)
     }
 }
@@ -436,6 +462,7 @@ priv fn load(mut db: Db, n: u64) {
     db.slots = move next.slots
     db.volatile = next.volatile
     db.cursor = next.cursor
+    db.due = next.due
     db.hash_heap = move next.hash_heap
     db.active = n
 }
@@ -456,6 +483,7 @@ pub fn Db.flush_all(mut db: Db) {
     db.slots = []
     db.volatile = 0
     db.cursor = 0
+    db.due = Due {}
     db.saved = []
     db.hash_heap = HashHeap {}
     db.pending_expired = []
@@ -585,7 +613,10 @@ priv fn add(mut db: Db, move e: Entry) {
     if n >= cap / 4 * 3 || n == db.entries.cap() { grow_table(mut db) }
     db.held += pulse.dict.block_size(e.blob.cap())
     link(mut db.slots, e.hash, n)
-    if e.expire_ms != 0 { db.volatile += 1 }
+    if e.expire_ms != 0 {
+        db.volatile += 1
+        db.due.hear(e.expire_ms)
+    }
     if e.flags & KEY_NO_EVICT != 0 { count_blessed(mut db, e.expire_ms, true) }
     e.access = if db.lfu { lfu_minutes(db) << 8 | LFU_NEW } else { db.clock }
     db.entries.push(move e)
@@ -644,6 +675,8 @@ priv fn detach_at(mut db: Db, i: u64) -> Entry {
     if i != last {
         let t = slot_of(db, last)
         db.slots[t] = (db.slots[t] & TAG) | (i + 1)
+        // The round may have passed `i` already.
+        if db.entries[last].expire_ms != 0 { db.due.hear(db.entries[last].expire_ms) }
     }
     let e = try { db.entries.pop()? } catch { std.NotFound { .. } => return Entry { hash: 0, klen: 0, kind: .Str, blob: [] } }
     if i != last {
@@ -784,6 +817,7 @@ priv fn note_expiry(mut db: Db, i: u64, expire_ms: i64) {
     if blessed { count_blessed(mut db, old, false) }
     db.entries[i].expire_ms = expire_ms
     if blessed { count_blessed(mut db, expire_ms, true) }
+    if expire_ms != 0 { db.due.hear(expire_ms) }
 }
 
 /// Counts a key that may not be evicted, or one less.
@@ -1185,9 +1219,13 @@ pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
         let exp = db.entries[i].expire_ms
         if exp != 0 && exp <= now {
             let key = copy_bytes(db.entries[i].blob[0..db.entries[i].klen.to_u64()])
+            // The entry that takes its place is looked at next, so `due` needn't hear of it.
+            let due = db.due
             drop_expired(mut db, key, i)
+            db.due = due
             removed += 1
         } else {
+            if exp != 0 && exp < db.due.seen { db.due.seen = exp }
             i += 1
         }
     }
@@ -1381,20 +1419,59 @@ pub fn Db.expiring(db: Db) -> bool {
     false
 }
 
-/// Expires keys and hash fields that nobody reads, in every database. Socket loops call this
-/// about ten times a second.
-pub fn Db.tend(mut db: Db, now: i64, budget: u64) {
+/// Expires keys and hash fields that nobody reads, in every database. Socket loops call this about
+/// ten times a second, and sooner when it returns true: then there was more to do than `budget`,
+/// the number of keys it may remove from each database.
+pub fn Db.tend(mut db: Db, now: i64, budget: u64) -> bool {
     let home = db.active
-    let _ = Db.sweep(mut db, now, budget)
-    Db.tick(mut db, now)
+    let more = tend_active(mut db, now, budget)
     for n in 0..db.saved.len() {
         if n == home { continue }
         if db.saved[n].volatile == 0 && db.saved[n].hash_heap.at.len() == 0 { continue }
         let _ = Db.use_db(mut db, n)
-        let _ = Db.sweep(mut db, now, budget)
-        Db.tick(mut db, now)
+        if tend_active(mut db, now, budget) { more = true }
     }
     if db.active != home { let _ = Db.use_db(mut db, home) }
+    more
+}
+
+/// Entries that `sweep` looks at in one go, and how many looks take as long as one removal.
+priv const STEP: u64 = 1024
+priv const STEPS_PER_REMOVAL: u64 = 16
+/// How long `tend` leaves the keys alone after a round that found few to remove.
+priv const REST_MS: i64 = 500
+
+/// `tend` for the active database.
+priv fn tend_active(mut db: Db, now: i64, budget: u64) -> bool {
+    let left = budget
+    let more = false
+    while db.volatile > 0 && now != 0 {
+        if !db.due.busy {
+            // A rest that ends far from now means that the clock was set back.
+            if now < db.due.soonest || now < db.due.rest && db.due.rest - now <= REST_MS { break }
+            db.due.busy = true
+            db.due.seen = std.i64.MAX
+            db.due.removed = 0
+            db.cursor = 0
+        }
+        // Other removals may have left nothing behind the cursor. `hear` saw what they moved before it.
+        let ahead = db.entries.len() - pulse.cmd.least(db.cursor, db.entries.len())
+        let looks = pulse.cmd.least(ahead, STEP)
+        let removed = Db.sweep(mut db, now, looks)
+        db.due.removed += removed
+        if looks == ahead {
+            db.due.busy = false
+            db.due.soonest = db.due.seen
+            // Looking at every key again and again for a few would cost more than it gives back.
+            db.due.rest = if db.due.removed < db.entries.len() / 256 { now + REST_MS } else { 0 }
+            break
+        }
+        let work = removed + STEP / STEPS_PER_REMOVAL
+        if work >= left { more = true; break }
+        left -= work
+    }
+    Db.tick(mut db, now)
+    more || now != 0 && db.hash_heap.at.len() > 0 && db.hash_heap.at[0].at <= now
 }
 
 /// Whether `tick` left keyspace events waiting to be emitted.
