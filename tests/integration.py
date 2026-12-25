@@ -1958,6 +1958,33 @@ def memory(ctx):
                 ctx.check("evicted", ours == theirs, f"tracking {mode}: {ours} {theirs}")
             both("evicted", "CLIENT", "TRACKING", "OFF", who=others)
             both("evicted", "CONFIG", "SET", "maxmemory", "")
+        # The same for CLIENT REPLY, which has a way of its own, and for one that hears for two others.
+        both("evicted", "SET", "t", "1")
+        both("evicted", "CLIENT", "TRACKING", "ON", who=others)
+        both("evicted", "GET", "t", who=others)
+        both("evicted", "CONFIG", "SET", "maxmemory", "1")
+        for c in others:
+            c.send(resp("CLIENT", "REPLY", "ON"))
+        for _ in range(2):
+            ours, theirs = (c.read_reply_raw()[0] for c in others)
+            ctx.check("evicted", ours == theirs, f"CLIENT REPLY: {ours} {theirs}")
+        both("evicted", "PING")
+        both("evicted", "CONFIG", "SET", "maxmemory", "0")
+        both("evicted", "SET", "t", "1")
+        for srv, c in zip(servers, others):
+            to = c.command("CLIENT", "ID")[1][1].decode()
+            readers = [ctx.conn(srv) for _ in range(2)]
+            for r in readers:
+                r.command("CLIENT", "TRACKING", "ON", "REDIRECT", str(to))
+                r.command("GET", "t")
+            lines += readers
+        both("evicted", "CONFIG", "SET", "maxmemory", "1")
+        for c in others:
+            c.send(resp("PING"))
+        for _ in range(3):
+            ours, theirs = (c.read_reply_raw()[0] for c in others)
+            ctx.check("evicted", ours == theirs, f"REDIRECT: {ours} {theirs}")
+        both("evicted", "CONFIG", "SET", "maxmemory", "0")
         # Nothing goes during a pause.
         both("evicted", "SET", "p", "1")
         both("evicted", "CLIENT", "PAUSE", "60000", "WRITE")
@@ -1985,6 +2012,15 @@ def memory(ctx):
             # The buffers of this connection count too, and shrink later.
             size, used = c.command("DBSIZE")[1], info(c, "used_memory") - info(c, "mem_not_counted_for_evict")
             ctx.check("limit", used < limit + 200_000 and info(c, "evicted_keys") > 10_000, f"used {used} of {limit}, keys {size}")
+        # With less room keys go without any command, and about the right number of them.
+        for c in conns:
+            size = int(c.command("DBSIZE")[1][1])
+            c.command("CONFIG", "SET", "maxmemory", str(info(c, "used_memory_startup") + 2_000_000))
+        time.sleep(1.5)
+        for c in conns:
+            left = int(c.command("DBSIZE")[1][1])
+            ctx.check("limit", size / 4 < left < size, f"{left} keys left of {size}")
+            ctx.check("limit", c.command("SET", "one", "more")[0] == b"+OK\r\n", "SET after that")
         if PULSE_BIN:
             conns[0].command("CONFIG", "SET", "maxmemory", "0")
             keys = sorted(conns[0].command("KEYS", "*")[0].split(b"\r\n"))

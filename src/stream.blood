@@ -610,9 +610,9 @@ pub struct Stream {
     priv group_index: std.SecureMap<Vec<u8>, u64>
     priv group_free: Vec<u64> = []
     /// Of all groups together: pending entries, consumers, and bytes of names. `size` goes by these.
-    priv pending: u64 = 0
-    priv members: u64 = 0
-    priv group_names: u64 = 0
+    pending: u64 = 0
+    members: u64 = 0
+    group_names: u64 = 0
     priv idmp_duration: u64 = 100
     priv idmp_maxsize: u64 = 100
     priv producers: std.SecureMap<Vec<u8>, Producer>

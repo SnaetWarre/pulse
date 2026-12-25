@@ -201,7 +201,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let stopped = false
 
     while true {
-        let base_timeout = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
+        let base_timeout: Option<u64> = if ctx.evicting { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -216,9 +216,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         send_list.clear()
         closed_batch.clear()
 
+        if ctx.evicting || now_ns >= next_sweep { ctx.tend_memory() }
         if now_ns >= next_sweep {
             ctx.process.refresh()
-            if ctx.pause_until_ms == 0 { ctx.tend_memory() }
             if ctx.pause_until_ms == 0 && ctx.sweeping { ctx.db.tend(now_ms, 20000) }
             next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
             if !listener_watched {

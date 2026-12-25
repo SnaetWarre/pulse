@@ -388,6 +388,8 @@ pub struct Ctx {
     pub requirepass: str = ""
     /// What Pulse used before there were any keys or clients, and the most since.
     pub startup_bytes: u64 = 0
+    /// There is more to evict than there was time for. The event loop doesn't wait then.
+    pub evicting: bool = false
     pub peak: u64 = 0
     pub peak_ms: i64 = 0
     /// Since when Pulse uses more than `maxmemory`, 0 when it doesn't, and how long it did before that.
@@ -532,7 +534,7 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
     if eq_ci(name, "maxmemory-policy") { ctx.db.set_policy(value) }
-    if eq_ci(name, "maxmemory") { ctx.db.set_limit(ctx.config_u64(name)) }
+    if eq_ci(name, "maxmemory") { ctx.db.set_limit(ctx.config_u64(name)); ctx.evicting = true }
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
     if name.len() > 7 && (eq_ci(name[0..7], "slowlog") || eq_ci(name[0..7], "latency")) { pulse.stats.configure(mut ctx) }
@@ -642,6 +644,9 @@ pub fn Ctx.note_peak(mut ctx: Ctx) {
 /// `sid` is the client whose command needs the room, 0 for none.
 pub fn Ctx.make_room(mut ctx: Ctx, sid: u64) -> bool {
     if ctx.over_since == 0 { ctx.over_since = ctx.now_ms }
+    ctx.evicting = false
+    // Room that deleted keys left is free to give.
+    ctx.db.fit_tables(true)
     if ctx.db.policy is .None { return false }
     let samples = ctx.config_u64(b"maxmemory-samples")
     let tenacity = ctx.config_u64(b"maxmemory-eviction-tenacity")
@@ -668,12 +673,16 @@ pub fn Ctx.make_room(mut ctx: Ctx, sid: u64) -> bool {
     if n > 0 && ctx.track.news { pulse.track.broadcast(mut ctx) }
     ctx.actor = actor
     ctx.track.first = 0
+    ctx.evicting = r && ctx.db.over()
     if !ctx.db.over() { ctx.over_ms += ctx.now_ms - ctx.over_since; ctx.over_since = 0 }
     r
 }
 
-/// What to do about memory ten times a second.
+/// What to do about memory ten times a second, and in every turn of the event loop while `evicting`.
 pub fn Ctx.tend_memory(mut ctx: Ctx) {
+    ctx.evicting = false
+    if ctx.pause_until_ms != 0 { return }
+    ctx.db.fit_tables(false)
     ctx.note_peak()
     if ctx.db.over() { let _ = ctx.make_room(0) } else if ctx.over_since != 0 { ctx.over_ms += ctx.now_ms - ctx.over_since; ctx.over_since = 0 }
 }

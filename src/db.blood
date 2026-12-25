@@ -571,7 +571,7 @@ priv fn slot_of(db: Db, i: u64) -> u64 {
 }
 
 @inline(always)
-priv fn link(mut slots: Vec<u64>, h: u64, i: u64) {
+fn link(mut slots: Vec<u64>, h: u64, i: u64) {
     let mask = slots.len() - 1
     let s = h & mask
     while slots[s] != 0 { s = (s + 1) & mask }
@@ -602,7 +602,7 @@ priv fn grow_table(mut db: Db) {
         for i in 0..n { link(mut slots, db.entries[i].hash, i) }
         db.slots = move slots
     }
-    db.entries.reserve(1)
+    if db.limit == NO_LIMIT { db.entries.reserve(1) } else if n == db.entries.cap() { resize(mut db.entries, room_for(n)) }
     let added = table_size(db) - before
     db.held += added
     db.tables += added

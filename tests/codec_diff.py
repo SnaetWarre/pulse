@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULES = ["num", "glob", "crc", "sha1", "hll", "geo", "bits", "lzf", "stream", "stream_dump", "rdb"]
+MODULES = ["dict", "num", "glob", "crc", "sha1", "hll", "geo", "bits", "lzf", "stream", "stream_dump", "rdb"]
 REDIS_VERSION_BYTES = b"\x11\x00"  # RDB v17
 
 

@@ -451,6 +451,15 @@ fn admit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
 
 fn about_client(id: u64) -> bool { id > pulse.table.C_CLIENT && id <= pulse.table.C_CLIENT_TRACKING }
 
+/// Puts the messages about keys that went to make room for a command before its reply, which begins at `before`.
+fn put_early(mut ctx: pulse.ctx.Ctx, mut out: std.bytes.Bytes, before: u64) {
+    if ctx.track.early.len() == 0 { return }
+    let all = std.mem.replace(mut ctx.track.early, std.bytes.Bytes.new())
+    all.push_bytes(out.view_of()[before..out.len()])
+    out.truncate(before)
+    out.push_bytes(all.view_of())
+}
+
 /// The path for everything but a plain command from a client in no special state.
 fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, top: Option<u64>) -> Action {
     let before = out.len()
@@ -467,6 +476,7 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
             if id == pulse.table.C_CLIENT_REPLY {
                 act = timed(mut ctx, mut ses, p, buf, now, mut out, id)
                 if silent && out.len() > before && out.view_of()[before] == '-' { out.truncate(before); ses.skip_replies = 0 }
+                put_early(mut ctx, mut out, before)
                 return act
             }
             act = timed(mut ctx, mut ses, p, buf, now, mut out, id)
@@ -498,12 +508,7 @@ fn run_checked(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         ses.silent_wait = ses.blocked
         if skipped { ses.skip_replies = 0 }
     }
-    if ctx.track.early.len() > 0 {
-        let reply = std.mem.replace(mut ctx.track.early, std.bytes.Bytes.new())
-        reply.push_bytes(out.view_of()[before..out.len()])
-        out.truncate(before)
-        out.push_bytes(reply.view_of())
-    }
+    put_early(mut ctx, mut out, before)
     act
 }
 

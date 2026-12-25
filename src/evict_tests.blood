@@ -1,10 +1,15 @@
 namespace pulse.db
 
 fn send(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, line: str, now: i64) -> Vec<u8> {
+    let words: Vec<Vec<u8>> = []
+    for w in line.split(" ") { words.push(std.bytes.of_str(w)) }
+    send_all(mut ctx, mut ses, words, now)
+}
+
+fn send_all(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, words: Vec<Vec<u8>>, now: i64) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
-    let words = line.split(" ")
     pulse.resp.array(mut b, words.len())
-    for w in words { pulse.resp.bulk_str(mut b, w) }
+    for w in words { pulse.resp.bulk(mut b, w.view_of()) }
     let p = pulse.resp.Parser.new()
     let _ = p.next(b.view_of())
     ctx.now_ms = now
@@ -82,6 +87,18 @@ test "the memory total follows every change" (seed: u64) {
         if send(mut ctx, mut ses, b.to_str() ?? "", now)[0] != '-' { done += 1 }
         now += 1
         if round % 10 == 0 { ctx.db.tend(now, 1000) }
+        // Now and then a value goes through DUMP and RESTORE.
+        if round % 9 == 0 {
+            let from = "k${pulse.ctx.mix(mut rng) % 12}"
+            let dump = send(mut ctx, mut ses, "DUMP $from", now)
+            if dump[0] == '$' && dump[1] != '-' {
+                let at: u64 = 1
+                while dump[at - 1] != '\n' { at += 1 }
+                let payload = dump.view_of()[at..dump.len() - 2]
+                assert send_all(mut ctx, mut ses, [b"RESTORE".to_vec(), std.bytes.of_str("k${pulse.ctx.mix(mut rng) % 12}"), b"0".to_vec(), payload.to_vec(), b"REPLACE".to_vec()], now)[0] == '+'
+            }
+        }
+        if round % 70 == 0 { ctx.db.fit_tables(round % 140 == 0); if round % 700 == 0 { ctx.db.set_limit(if round % 1400 == 0 { 1_000_000_000 } else { 0 }) } }
         if round % 50 == 0 { audit(mut ctx.db) }
     }
     audit(mut ctx.db)
@@ -163,5 +180,22 @@ test "a changed value is counted before it is copied" {
     let ses = pulse.ctx.Session.new()
     for i in 0..100 { let _ = send(mut ctx, mut ses, "RPUSH l item$i", 1000) }
     let _ = send(mut ctx, mut ses, "COPY l m", 1000)
+    audit(mut ctx.db)
+}
+
+test "half the memory keeps about half the keys" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    for i in 0..50_000u64 { ctx.db.set(std.bytes.of_str("k$i"), b"0123456789012345678901234567890123456789", 0) }
+    ctx.db.set_policy("allkeys-lru")
+    ctx.db.set_limit(ctx.db.used() / 2)
+    while ctx.db.over() { let _ = ctx.make_room(0) }
+    audit(mut ctx.db)
+    assert ctx.db.len() > 20_000 && ctx.db.len() < 45_000
+    // New keys push out old ones one by one, also when the table must grow.
+    for i in 0..60_000u64 {
+        ctx.db.set(std.bytes.of_str("n$i"), b"0123456789012345678901234567890123456789", 0)
+        while ctx.db.over() { let _ = ctx.make_room(0) }
+        assert ctx.db.len() > 15_000
+    }
     audit(mut ctx.db)
 }

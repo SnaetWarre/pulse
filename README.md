@@ -168,7 +168,7 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - Arrays, vector sets, Lua, `ACL`, replication, clustering and TLS are not supported yet.
 - `CONFIG SET` accepts every Redis setting, but most of them do nothing yet.
 - The append-only file is never rewritten, so it only grows.
-- The key table never shrinks. After most keys are deleted, it keeps its memory until `FLUSHDB` or a restart.
+- The key table shrinks only when three quarters of it are empty, or a quarter when memory is short under `maxmemory`.
 - Without `maxmemory` Pulse keeps accepting keys until the machine runs out of memory. With it, Pulse evicts keys or refuses writes, as `maxmemory-policy` says. It goes by its own total of what keys and client buffers take, which was 1% to 33% below what the system counted in our tests.
 - Collections take more memory than in Redis. 200,000 fields in one hash took 46 MB instead of 16 MB, and 50,000 hashes of three short fields 36 MB instead of 5 MB. Strings of 100 bytes took 48 MB instead of 34 MB.
 - If writing the append-only file fails, for example because the disk is full, Pulse stops.

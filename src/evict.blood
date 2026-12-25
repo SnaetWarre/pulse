@@ -121,6 +121,49 @@ fn table_size(db: Db) -> u64 {
     pulse.dict.block_size(db.entries.cap() * std.mem.size_of<Entry>()) + pulse.dict.block_size(db.slots.cap() * 8)
 }
 
+/// How many places a table of `n` keys gets when memory is short. Doubling it could take more than there is.
+fn room_for(n: u64) -> u64 { n + n / 8 + 16 }
+
+fn resize(mut entries: Vec<Entry>, cap: u64) {
+    let next: Vec<Entry> = Vec.with_capacity(cap)
+    let old = std.mem.replace(mut entries, [])
+    for e in move old { next.push(move e) }
+    entries = move next
+}
+
+/// Makes the table of the active database smaller when most of it is empty, or with `tight` when a quarter is.
+fn fit(mut db: Db, tight: bool) {
+    let n = db.entries.len()
+    let much = db.entries.cap() > (if tight { n + n / 3 } else { n * 4 }) + 64
+    // What `slots` needs to be at most 5/8 full.
+    let need: u64 = 8
+    while n >= need / 8 * 5 { need *= 2 }
+    let sparse = need < db.slots.len() && (tight || n < db.slots.len() / 8)
+    if !much && !sparse { return }
+    let before = table_size(db)
+    if much { resize(mut db.entries, room_for(n)) }
+    if sparse {
+        let slots: Vec<u64> = Vec.filled(need, 0)
+        for i in 0..n { link(mut slots, db.entries[i].hash, i) }
+        db.slots = move slots
+    }
+    let less = before - table_size(db)
+    db.held -= less
+    db.tables -= less
+}
+
+/// `fit` for every database.
+pub fn Db.fit_tables(mut db: Db, tight: bool) {
+    let home = db.active
+    fit(mut db, tight)
+    for n in 0..db.saved.len() {
+        if n == home || db.saved[n].entries.cap() == 0 { continue }
+        let _ = db.use_db(n)
+        fit(mut db, tight)
+    }
+    let _ = db.use_db(home)
+}
+
 /// About how much memory Pulse uses.
 @inline(always)
 pub fn Db.used(mut db: Db) -> u64 {
@@ -262,6 +305,7 @@ pub fn Db.evict(mut db: Db, samples: u64, mut seed: u64) -> Option<(u64, Vec<u8>
                     journal_del(mut db, v.key.view_of())
                     remove_at(mut db, i)
                     db.evicted += 1
+                    fit(mut db, true)
                 }
             }
             let _ = db.use_db(home)

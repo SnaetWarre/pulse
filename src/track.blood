@@ -240,13 +240,13 @@ priv fn no_name(ctx: pulse.ctx.Ctx, slot: u64) -> std.bytes.Bytes {
 
 priv fn send(mut ctx: pulse.ctx.Ctx, move to: Vec<Listener>, move what: std.bytes.Bytes) {
     if ctx.track.first != 0 {
-        for i in 0..to.len() {
-            if to[i].sid != ctx.track.first { continue }
-            write(mut ctx.track.early, to[i].push, what.view_of())
-            let _ = to.try_remove(i)
-            break
+        // Several clients can send theirs to the same one.
+        let others: Vec<Listener> = []
+        for l in to {
+            if l.sid == ctx.track.first { write(mut ctx.track.early, l.push, what.view_of()) } else { others.push(l) }
         }
-        if to.len() == 0 { return }
+        if others.len() == 0 { return }
+        to = move others
     }
     ctx.db.news = true
     ctx.pushes.push_back(.Keys(Notice { to: move to, what: move what }))
