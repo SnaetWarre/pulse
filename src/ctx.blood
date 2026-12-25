@@ -262,6 +262,8 @@ pub struct Session {
     pub multi_queue: Vec<Queued> = []
     /// A queued command can change data, so a pause for writes holds back the EXEC.
     pub multi_writes: bool = false
+    /// Whether a queued command may need more memory.
+    pub multi_grows: bool = false
     pub in_exec: bool = false
     /// How many commands EXEC is running.
     pub exec_len: u64 = 0
@@ -384,6 +386,15 @@ pub struct Ctx {
     pub loading: bool = false
     pub shutdown: bool = false
     pub requirepass: str = ""
+    /// What Pulse used before there were any keys or clients, and the most since.
+    pub startup_bytes: u64 = 0
+    /// There is more to evict than there was time for. The event loop doesn't wait then.
+    pub evicting: bool = false
+    pub peak: u64 = 0
+    pub peak_ms: i64 = 0
+    /// Since when Pulse uses more than `maxmemory`, 0 when it doesn't, and how long it did before that.
+    pub over_since: i64 = 0
+    pub over_ms: i64 = 0
     /// Clients that connected and could not stay.
     pub refused: u64 = 0
     pub override: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -410,10 +421,13 @@ pub fn Ctx.new_run_id(mut ctx: Ctx) -> str {
     b.to_str() ?? ""
 }
 
-/// A pseudo-random number (splitmix64), for commands that pick random elements.
-pub fn Ctx.rand(mut ctx: Ctx) -> u64 {
-    ctx.rng = ctx.rng.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
-    let x = ctx.rng
+/// A pseudo-random number, for commands that pick random elements.
+pub fn Ctx.rand(mut ctx: Ctx) -> u64 { mix(mut ctx.rng) }
+
+/// The next number of a sequence (splitmix64).
+pub fn mix(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let x = state
     x = (x ^ (x >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
     x = (x ^ (x >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
     x ^ (x >> 31u64)
@@ -519,7 +533,8 @@ priv fn config_changed(mut ctx: Ctx, name: [u8], value: str) {
     if eq_ci(name, "zset-max-listpack-entries") { ctx.zset_max_entries = ctx.config_u64(name) }
     if eq_ci(name, "zset-max-listpack-value") { ctx.zset_max_value = ctx.config_u64(name) }
     if eq_ci(name, "list-max-listpack-size") { ctx.list_lp_size = pulse.num.parse_i64(std.bytes.of_str(value)) ?? -2 }
-    if eq_ci(name, "maxmemory-policy") { ctx.db.lfu = str_eq_ci(value, "allkeys-lfu") || str_eq_ci(value, "volatile-lfu"); ctx.db.set_quiet(false) }
+    if eq_ci(name, "maxmemory-policy") { ctx.db.set_policy(value) }
+    if eq_ci(name, "maxmemory") { ctx.db.set_limit(ctx.config_u64(name)); ctx.evicting = true }
     if eq_ci(name, "lfu-log-factor") { ctx.db.lfu_factor = ctx.config_u64(name) }
     if eq_ci(name, "lfu-decay-time") { ctx.db.lfu_decay = ctx.config_u64(name) }
     if name.len() > 7 && (eq_ci(name[0..7], "slowlog") || eq_ci(name[0..7], "latency")) { pulse.stats.configure(mut ctx) }
@@ -600,6 +615,7 @@ pub fn Ctx.note(mut ctx: Ctx, ses: Session, active: bool) {
     ctx.net.bytes_out += ses.traffic.bytes_out - was.bytes_out
     ctx.net.reads += ses.traffic.reads - was.reads
     ctx.net.writes += ses.traffic.writes - was.writes
+    ctx.db.other = ctx.db.other + ses.traffic.input_cap + ses.traffic.output_cap - was.input_cap - was.output_cap
     ctx.clients[i].traffic = ses.traffic
     if active { ctx.clients[i].active_ms = ctx.now_ms }
 }
@@ -612,8 +628,63 @@ pub fn Ctx.remove_client(mut ctx: Ctx, slot: u64, sid: u64) {
     for kind in [CHANNEL, PATTERN, SHARD] { let _ = ctx.unsubscribe_all(slot, kind) }
     pulse.track.stop(mut ctx, slot)
     ctx.stop_monitor(sid)
+    ctx.db.other -= ctx.clients[slot].traffic.input_cap + ctx.clients[slot].traffic.output_cap
     ctx.clients[slot] = Client {}
     ctx.free_clients.push(slot)
+}
+
+/// Remembers the most memory that Pulse used.
+pub fn Ctx.note_peak(mut ctx: Ctx) {
+    let used = ctx.db.used()
+    if used > ctx.peak { ctx.peak = used; ctx.peak_ms = ctx.now_ms }
+}
+
+/// Evicts keys until Pulse uses no more than `maxmemory`. False when that takes keys that must stay.
+/// It stops for now when it takes long, as `maxmemory-eviction-tenacity` says, and tells true.
+/// `sid` is the client whose command needs the room, 0 for none.
+pub fn Ctx.make_room(mut ctx: Ctx, sid: u64) -> bool {
+    if ctx.over_since == 0 { ctx.over_since = ctx.now_ms }
+    ctx.evicting = false
+    // Room that deleted keys left is free to give.
+    ctx.db.fit_tables(true)
+    if ctx.db.policy is .None { return false }
+    let samples = ctx.config_u64(b"maxmemory-samples")
+    let tenacity = ctx.config_u64(b"maxmemory-eviction-tenacity")
+    let end: u64 = if tenacity >= 100 { std.u64.MAX } else {
+        let us = 50 * pulse.cmd.least(tenacity, 10)
+        for _ in 10..pulse.cmd.most(tenacity, 10) { us += us * 15 / 100 }
+        std.perf.now_ns() + us * 1000
+    }
+    // Everyone who tracks the key wants to know, also the client whose command needs the room.
+    let actor = ctx.actor
+    ctx.actor = 0
+    ctx.track.first = sid
+    let n: u64 = 0
+    let r = true
+    while ctx.db.over() {
+        let .Some((db, key)) = ctx.db.evict(samples, mut ctx.rng) else { r = ctx.db.may_evict(); break }
+        if ctx.db.hooked {
+            ctx.wake(db, key.view_of())
+            ctx.event_in(db, EV_EVICTED, "evicted", key.view_of())
+        }
+        n += 1
+        if n % 16 == 0 && std.perf.now_ns() > end { break }
+    }
+    if n > 0 && ctx.track.news { pulse.track.broadcast(mut ctx) }
+    ctx.actor = actor
+    ctx.track.first = 0
+    ctx.evicting = r && ctx.db.over()
+    if !ctx.db.over() { ctx.over_ms += ctx.now_ms - ctx.over_since; ctx.over_since = 0 }
+    r
+}
+
+/// What to do about memory ten times a second, and in every turn of the event loop while `evicting`.
+pub fn Ctx.tend_memory(mut ctx: Ctx) {
+    ctx.evicting = false
+    if ctx.pause_until_ms != 0 { return }
+    ctx.db.fit_tables(false)
+    ctx.note_peak()
+    if ctx.db.over() { let _ = ctx.make_room(0) } else if ctx.over_since != 0 { ctx.over_ms += ctx.now_ms - ctx.over_since; ctx.over_since = 0 }
 }
 
 /// Counts a turn of the event loop.
@@ -712,6 +783,7 @@ pub fn Ctx.changed(mut ctx: Ctx, key: [u8]) { ctx.changed_in(ctx.db.active, key)
 pub fn Ctx.changed_in(mut ctx: Ctx, db: u64, key: [u8]) {
     ctx.touched()
     if ctx.db.hooked { ctx.wake(db, key) }
+    if ctx.db.lrm && db == ctx.db.active { ctx.db.stamp(key) }
 }
 
 /// Records a change that a client watching the key does not count as one, such as what a consumer

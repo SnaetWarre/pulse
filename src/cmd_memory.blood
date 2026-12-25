@@ -1,0 +1,230 @@
+/// MEMORY and the memory section of INFO.
+namespace pulse.cmd_memory
+
+const HELP: [str; 14] = [
+    "MEMORY <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+    "DOCTOR",
+    "    Return memory problems reports.",
+    "MALLOC-STATS",
+    "    Return internal statistics report from the memory allocator.",
+    "PURGE",
+    "    Attempt to purge dirty pages for reclamation by the allocator.",
+    "STATS",
+    "    Return information about the memory usage of the server.",
+    "USAGE <key> [SAMPLES <count>]",
+    "    Return memory in bytes used by <key> and its value. Nested values are",
+    "    sampled up to <count> times (default: 5, 0 means sample all).",
+    "HELP",
+    "    Print this help.",
+]
+
+/// Where the memory goes.
+@derive(Copy)
+struct Use {
+    used: u64
+    peak: u64
+    /// Before there were any keys or clients.
+    startup: u64
+    clients: u64
+    /// Changes that are not in the append-only file yet.
+    journal: u64
+    /// The tables of keys.
+    tables: u64
+    /// Everything but the keys and values.
+    overhead: u64
+    dataset: u64
+    /// What the system says that the process takes.
+    rss: u64
+}
+
+fn measure(mut ctx: pulse.ctx.Ctx) -> Use {
+    ctx.note_peak()
+    let (held, tables) = ctx.db.held_size()
+    let journal = ctx.db.journal_size()
+    let used = held + ctx.db.other + journal
+    let overhead = ctx.db.other + tables + journal
+    Use {
+        used, peak: pulse.cmd.most(ctx.peak, used), startup: ctx.startup_bytes, clients: ctx.db.other.saturating_sub(ctx.startup_bytes), journal, tables, overhead
+        dataset: used - overhead, rss: std.perf.rss_bytes() ?? used
+    }
+}
+
+/// `a / b` in hundredths.
+fn ratio(a: u64, b: u64) -> u64 { if b == 0 { 0 } else { (a.to_f64() * 100.0 / b.to_f64()).to_u64() } }
+
+/// Bytes as `826.28K`.
+fn human(n: u64) -> str {
+    let units = ["K", "M", "G", "T", "P", "E"]
+    if n < 1024 { return "${n}B" }
+    let size = n.to_f64() / 1024.0
+    let i: u64 = 0
+    while size >= 1024.0 && i < 5 { size /= 1024.0; i += 1 }
+    let b = std.bytes.Bytes.new()
+    pulse.cmd_stats.push_hundredths(mut b, (size * 100.0).round_ties_even().to_u64())
+    "${b.to_str() ?? ""}${units[i]}"
+}
+
+fn field(mut b: std.bytes.Bytes, name: str, n: u64) { b.push_str("$name:$n\r\n") }
+
+/// The number, and the same for people to read.
+fn both(mut b: std.bytes.Bytes, name: str, n: u64) { b.push_str("$name:$n\r\n${name}_human:${human(n)}\r\n") }
+
+fn hundredths(mut b: std.bytes.Bytes, name: str, n: u64, unit: str) {
+    b.push_str("$name:")
+    pulse.cmd_stats.push_hundredths(mut b, n)
+    b.push_str("$unit\r\n")
+}
+
+pub fn info(mut b: std.bytes.Bytes, mut ctx: pulse.ctx.Ctx) {
+    let m = measure(mut ctx)
+    b.push_str("# Memory\r\n")
+    both(mut b, "used_memory", m.used)
+    both(mut b, "used_memory_rss", m.rss)
+    both(mut b, "used_memory_peak", m.peak)
+    field(mut b, "used_memory_peak_time", (ctx.peak_ms / 1000).to_u64())
+    hundredths(mut b, "used_memory_peak_perc", ratio(m.used * 100, m.peak), "%")
+    field(mut b, "used_memory_overhead", m.overhead)
+    field(mut b, "used_memory_startup", m.startup)
+    field(mut b, "used_memory_dataset", m.dataset)
+    hundredths(mut b, "used_memory_dataset_perc", ratio(m.dataset * 100, m.used.saturating_sub(m.startup)), "%")
+    field(mut b, "allocator_allocated", m.used)
+    field(mut b, "allocator_active", m.used)
+    field(mut b, "allocator_resident", m.rss)
+    field(mut b, "allocator_muzzy", 0)
+    both(mut b, "total_system_memory", ctx.process.memory)
+    b.push_str("used_memory_lua:0\r\nused_memory_vm_eval:0\r\nused_memory_lua_human:0B\r\nused_memory_scripts_eval:0\r\nnumber_of_cached_scripts:0\r\nnumber_of_functions:0\r\nnumber_of_libraries:0\r\n")
+    b.push_str("used_memory_vm_functions:0\r\nused_memory_vm_total:0\r\nused_memory_vm_total_human:0B\r\nused_memory_functions:0\r\nused_memory_hash_templates:0\r\nused_memory_scripts:0\r\nused_memory_scripts_human:0B\r\n")
+    both(mut b, "maxmemory", ctx.config_u64(b"maxmemory"))
+    b.push_str("maxmemory_policy:${ctx.config_get(b"maxmemory-policy") ?? "noeviction"}\r\n")
+    hundredths(mut b, "allocator_frag_ratio", 100, "")
+    field(mut b, "allocator_frag_bytes", 0)
+    hundredths(mut b, "allocator_rss_ratio", ratio(m.rss, m.used), "")
+    b.push_str("allocator_rss_bytes:${m.rss.to_i64() - m.used.to_i64()}\r\n")
+    hundredths(mut b, "rss_overhead_ratio", 100, "")
+    field(mut b, "rss_overhead_bytes", 0)
+    hundredths(mut b, "mem_fragmentation_ratio", ratio(m.rss, m.used), "")
+    b.push_str("mem_fragmentation_bytes:${m.rss.to_i64() - m.used.to_i64()}\r\n")
+    field(mut b, "mem_not_counted_for_evict", m.journal)
+    b.push_str("mem_replication_backlog:0\r\nmem_total_replication_buffers:0\r\nmem_replica_full_sync_buffer:0\r\nmem_clients_slaves:0\r\n")
+    field(mut b, "mem_clients_normal", m.clients)
+    field(mut b, "mem_clients_normal_shared", 0)
+    field(mut b, "mem_clients_normal_unshared", m.clients)
+    b.push_str("mem_cluster_slot_migration_output_buffer:0\r\nmem_cluster_slot_migration_input_buffer:0\r\nmem_cluster_slot_migration_input_buffer_peak:0\r\nmem_cluster_links:0\r\n")
+    field(mut b, "mem_aof_buffer", m.journal)
+    b.push_str("mem_allocator:libc\r\nmem_overhead_db_hashtable_rehashing:0\r\nactive_defrag_running:0\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n")
+}
+
+pub fn dispatch(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, id: u64) -> pulse.cmd.Action {
+    match id {
+        pulse.table.C_MEMORY_HELP => return pulse.cmd.reply_lines(mut out, HELP[..]),
+        pulse.table.C_MEMORY_USAGE => return usage(mut ctx, ses, p, buf, now, mut out),
+        pulse.table.C_MEMORY_STATS => stats(mut ctx, ses, mut out),
+        pulse.table.C_MEMORY_DOCTOR => doctor(mut ctx, ses, mut out),
+        pulse.table.C_MEMORY_MALLOC_STATS => pulse.resp.bulk(mut out, b"Stats not supported for the current allocator"),
+        // The C library gives memory back by itself.
+        pulse.table.C_MEMORY_PURGE => pulse.resp.simple(mut out, "OK"),
+        _ => pulse.cmd.unsupported(mut out, id),
+    }
+    .Continue
+}
+
+fn usage(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let i: u64 = 3
+    while i < p.argc() {
+        if !pulse.cmd.name_is(p.arg(buf, i), "SAMPLES") || i + 1 == p.argc() { return pulse.cmd.fail_with(mut out, "ERR syntax error") }
+        let .Some(n) = pulse.cmd.parse_int(p.arg(buf, i + 1)) else { return pulse.cmd.fail_with(mut out, "ERR value is not an integer or out of range") }
+        if n < 0 { return pulse.cmd.fail_with(mut out, "ERR syntax error") }
+        i += 2
+    }
+    if ctx.db.key_size(p.arg(buf, 2), now) is .Some(n) { pulse.resp.integer(mut out, n.to_i64()) } else { pulse.resp.null_bulk_resp(mut out, ses.resp) }
+    .Continue
+}
+
+fn count(mut out: std.bytes.Bytes, name: str, n: u64) {
+    pulse.resp.bulk_str(mut out, name)
+    pulse.resp.integer(mut out, n.to_i64())
+}
+
+fn part(mut out: std.bytes.Bytes, resp: u8, name: str, a: u64, b: u64) {
+    pulse.resp.bulk_str(mut out, name)
+    pulse.resp.double(mut out, resp, std.bytes.of_str(pulse.num.format_double(if b == 0 { 0.0 } else { a.to_f64() / b.to_f64() })))
+}
+
+fn stats(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) {
+    let m = measure(mut ctx)
+    let r = ses.resp
+    let used: Vec<u64> = []
+    let keys: u64 = 0
+    for n in 0..ctx.db.databases {
+        let len = ctx.db.db_len(n)
+        if len > 0 { used.push(n); keys += len }
+    }
+    pulse.resp.map(mut out, r, 36 + used.len())
+    count(mut out, "peak.allocated", m.peak)
+    count(mut out, "total.allocated", m.used)
+    count(mut out, "startup.allocated", m.startup)
+    for name in ["replication.backlog", "replica.fullsync.buffer", "clients.slaves"] { count(mut out, name, 0) }
+    count(mut out, "clients.normal", m.clients)
+    count(mut out, "clients.normal.shared", 0)
+    count(mut out, "clients.normal.unshared", m.clients)
+    count(mut out, "cluster.links", 0)
+    count(mut out, "aof.buffer", m.journal)
+    for name in ["lua.caches", "functions.caches", "script.VMs", "hash.templates"] { count(mut out, name, 0) }
+    for n in used {
+        pulse.resp.bulk_str(mut out, "db.$n")
+        pulse.resp.map(mut out, r, 3)
+        count(mut out, "overhead.hashtable.main", ctx.db.table_of(n))
+        // When a key expires and whether it is blessed is in the same table.
+        count(mut out, "overhead.hashtable.expires", 0)
+        count(mut out, "overhead.hashtable.blessed", 0)
+    }
+    count(mut out, "overhead.db.hashtable.lut", m.tables)
+    count(mut out, "overhead.db.hashtable.rehashing", 0)
+    count(mut out, "overhead.total", m.overhead)
+    count(mut out, "db.dict.rehashing.count", 0)
+    count(mut out, "keys.count", keys)
+    let rest = m.used.saturating_sub(m.startup)
+    count(mut out, "keys.bytes-per-key", if keys == 0 { 0 } else { rest / keys })
+    count(mut out, "dataset.bytes", m.dataset)
+    part(mut out, r, "dataset.percentage", m.dataset * 100, rest)
+    part(mut out, r, "peak.percentage", m.used * 100, m.peak)
+    count(mut out, "allocator.allocated", m.used)
+    count(mut out, "allocator.active", m.used)
+    count(mut out, "allocator.resident", m.rss)
+    count(mut out, "allocator.muzzy", 0)
+    part(mut out, r, "allocator-fragmentation.ratio", 1, 1)
+    count(mut out, "allocator-fragmentation.bytes", 0)
+    let extra = m.rss.to_i64() - m.used.to_i64()
+    part(mut out, r, "allocator-rss.ratio", m.rss, m.used)
+    pulse.resp.bulk_str(mut out, "allocator-rss.bytes")
+    pulse.resp.integer(mut out, extra)
+    part(mut out, r, "rss-overhead.ratio", 1, 1)
+    count(mut out, "rss-overhead.bytes", 0)
+    part(mut out, r, "fragmentation", m.rss, m.used)
+    pulse.resp.bulk_str(mut out, "fragmentation.bytes")
+    pulse.resp.integer(mut out, extra)
+}
+
+fn doctor(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, mut out: std.bytes.Bytes) {
+    let m = measure(mut ctx)
+    let b = std.bytes.Bytes.new()
+    if m.used < 5 * 1024 * 1024 {
+        b.push_str("Hi Sam, this instance is empty or is using very little memory, my issues detector can't be used in these conditions. Please, leave for your mission on Earth and fill it with some data. The new Sam and I will be back to our programming as soon as I finished rebooting.\n")
+        return pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
+    }
+    if m.peak / 3 > m.used / 2 {
+        b.push_str(" * Peak memory: In the past this instance used more than 150% of the memory that it uses now. The C library may keep some of that for new data, which shows as a high fragmentation ratio and does no harm. A restart gives it back.\n\n")
+    }
+    if m.rss > m.used + 10 * 1024 * 1024 && m.rss / 7 > m.used / 5 {
+        b.push_str(" * High total RSS: The process takes more than 1.4 times the memory that its data needs. That comes from a peak in the past (see above, if it is listed), or from data that changes size a lot and leaves gaps.\n\n")
+    }
+    if m.clients / pulse.cmd.most(1, ctx.client_count()) > 200 * 1024 {
+        b.push_str(" * Big client buffers: The buffers of the clients are larger than 200K on average. Subscribers may be too slow for what they are sent, or clients ask for large replies, or send very long pipelines. CLIENT LIST shows which ones.\n\n")
+    }
+    let text = if b.len() == 0 {
+        "Hi Sam, I can't find any memory issue in your instance. I can only account for what occurs on this base.\n"
+    } else {
+        "Sam, I detected a few issues in this Redis instance memory implants:\n\n${b.to_str() ?? ""}I'm here to keep you safe, Sam. I want to help you.\n"
+    }
+    pulse.resp.verbatim(mut out, ses.resp, b"txt", std.bytes.of_str(text))
+}

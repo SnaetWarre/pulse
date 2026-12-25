@@ -17,6 +17,7 @@ pub fn abandon(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session) {
     ses.multi = false
     ses.multi_error = false
     ses.multi_writes = false
+    ses.multi_grows = false
     ses.multi_queue.clear()
     ctx.remove_watches(ses.slot)
 }
@@ -76,6 +77,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     ses.multi = false
     ses.multi_error = false
     ses.multi_writes = false
+    ses.multi_grows = false
     ctx.remove_watches(ses.slot)
     let n = queue.len()
     pulse.resp.array(mut out, n)

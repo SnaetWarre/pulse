@@ -968,3 +968,10 @@ test "expiries follow fields that are removed, added again and moved" {
         assert (d.next_expiry() ?? 0) == first
     }
 }
+
+/// Whether `heap` is what the entries take.
+pub fn Dict.heap_ok(d: Dict) -> bool {
+    let sum: u64 = 0
+    for e in d.entries { sum += block_size(e.blob.cap()) }
+    sum == d.heap
+}

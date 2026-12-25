@@ -1,0 +1,328 @@
+/// How much memory the keys take, and which ones go when it is too much.
+namespace pulse.db
+
+/// No `maxmemory`.
+pub const NO_LIMIT: u64 = 18_446_744_073_709_551_615
+
+/// Which keys go first when memory runs out.
+@derive(Copy, Eq)
+pub enum Order {
+    /// The one that was not used for longest.
+    Lru
+    /// The one used least often.
+    Lfu
+    /// The one that did not change for longest.
+    Lrm
+    /// The one that expires first.
+    Ttl
+    Random
+}
+
+@derive(Copy, Eq)
+pub enum Policy {
+    None
+    /// `volatile`: only keys that expire.
+    Evict { order: Order, volatile: bool }
+}
+
+pub fn Policy.parse(name: str) -> Policy {
+    let volatile = name.starts_with("volatile-")
+    if name.ends_with("-lru") { return .Evict { order: .Lru, volatile } }
+    if name.ends_with("-lfu") { return .Evict { order: .Lfu, volatile } }
+    if name.ends_with("-lrm") { return .Evict { order: .Lrm, volatile } }
+    if name.ends_with("-ttl") { return .Evict { order: .Ttl, volatile } }
+    if name.ends_with("-random") { return .Evict { order: .Random, volatile } }
+    .None
+}
+
+/// A key to evict, and when it was last used as `Entry.access` has it: if that changed, it stays.
+struct Victim {
+    db: u64
+    key: Vec<u8>
+    access: u32
+}
+
+/// Keys are looked at in groups of this many times `maxmemory-samples`, and the best ones of a group go.
+const LOOKS: u64 = 32
+/// One in so many of a group goes, and at most `BATCH`.
+const SHARE: u64 = 10
+const BATCH: u64 = 16
+/// How many keys one search looks at when only few may go. The next one goes on from there.
+const STEPS: u64 = 20_000
+
+fn same_pool(a: Kind, b: Kind) -> bool {
+    a == b || (a == .Hash || a == .Set) && (b == .Hash || b == .Set)
+}
+
+/// What `held` has for the value at `id` of its pool.
+fn counted(db: Db, kind: Kind, id: u32) -> u64 {
+    match kind {
+        .Str | .Array | .Json => 0,
+        .List => db.lists.at[id].counted,
+        .Hash | .Set => db.hashes.at[id].counted,
+        .ZSet => db.zsets.at[id].counted,
+        .Stream => db.streams.at[id].counted,
+    }
+}
+
+/// The memory that a value takes now, without what is in its key's entry.
+fn value_size(db: Db, kind: Kind, id: u32) -> u64 {
+    match kind {
+        .Str | .Array | .Json => 0,
+        .List => std.mem.size_of<List>() + pulse.dict.block_size(db.lists.at[id].items.capacity() * std.mem.size_of<Vec<u8>>())
+            + pulse.dict.strings_size(db.lists.at[id].items.len(), db.lists.at[id].bytes),
+        .Hash | .Set => std.mem.size_of<Hash>() + pulse.dict.block_size(db.hashes.at[id].key.cap()) + db.hashes.at[id].map.size(),
+        .ZSet => std.mem.size_of<ZSet>() + db.zsets.at[id].scores.size() + db.zsets.at[id].order.size(),
+        .Stream => std.mem.size_of<pulse.stream.Stream>() + db.streams.at[id].size(),
+    }
+}
+
+/// Brings `held` up to date for one value.
+fn recount(mut db: Db, kind: Kind, id: u32) {
+    let size = value_size(db, kind, id)
+    db.held = db.held + size - counted(db, kind, id)
+    match kind {
+        .Str | .Array | .Json => {},
+        .List => db.lists.at[id].counted = size,
+        .Hash | .Set => db.hashes.at[id].counted = size,
+        .ZSet => db.zsets.at[id].counted = size,
+        .Stream => db.streams.at[id].counted = size,
+    }
+}
+
+/// Call before a command changes the value at `id`: `held` follows when the next one is looked at.
+@inline(always)
+fn Db.watch_size(mut db: Db, kind: Kind, id: u32) {
+    if kind == .Str || db.open_id == id && db.open_kind == kind { return }
+    db.watch_other(kind, id)
+}
+
+@inline(never)
+fn Db.watch_other(mut db: Db, kind: Kind, id: u32) {
+    db.count_open()
+    db.open_kind = kind
+    db.open_id = id
+}
+
+@inline(always)
+fn Db.count_open(mut db: Db) {
+    if db.open_kind != .Str { recount(mut db, db.open_kind, db.open_id) }
+}
+
+/// A string at entry `i` changed, whose buffer had room for `cap` bytes.
+@inline(always)
+fn resized(mut db: Db, i: u64, cap: u64) {
+    let now = db.entries[i].blob.cap()
+    if now != cap { db.held = db.held + pulse.dict.block_size(now) - pulse.dict.block_size(cap) }
+}
+
+/// The memory of the table of keys of the active database.
+fn table_size(db: Db) -> u64 {
+    pulse.dict.block_size(db.entries.cap() * std.mem.size_of<Entry>()) + pulse.dict.block_size(db.slots.cap() * 8)
+}
+
+/// How many places a table of `n` keys gets when memory is short. Doubling it could take more than there is.
+fn room_for(n: u64) -> u64 { n + n / 8 + 16 }
+
+fn resize(mut entries: Vec<Entry>, cap: u64) {
+    let next: Vec<Entry> = Vec.with_capacity(cap)
+    let old = std.mem.replace(mut entries, [])
+    for e in move old { next.push(move e) }
+    entries = move next
+}
+
+/// Makes the table of the active database smaller when most of it is empty, or with `tight` when a quarter is.
+fn fit(mut db: Db, tight: bool) {
+    let n = db.entries.len()
+    let much = db.entries.cap() > (if tight { n + n / 3 } else { n * 4 }) + 64
+    // What `slots` needs to be at most 5/8 full.
+    let need: u64 = 8
+    while n >= need / 8 * 5 { need *= 2 }
+    let sparse = need < db.slots.len() && (tight || n < db.slots.len() / 8)
+    if !much && !sparse { return }
+    let before = table_size(db)
+    if much { resize(mut db.entries, room_for(n)) }
+    if sparse {
+        let slots: Vec<u64> = Vec.filled(need, 0)
+        for i in 0..n { link(mut slots, db.entries[i].hash, i) }
+        db.slots = move slots
+    }
+    let less = before - table_size(db)
+    db.held -= less
+    db.tables -= less
+}
+
+/// `fit` for every database.
+pub fn Db.fit_tables(mut db: Db, tight: bool) {
+    let home = db.active
+    fit(mut db, tight)
+    for n in 0..db.saved.len() {
+        if n == home || db.saved[n].entries.cap() == 0 { continue }
+        let _ = db.use_db(n)
+        fit(mut db, tight)
+    }
+    let _ = db.use_db(home)
+}
+
+/// About how much memory Pulse uses.
+@inline(always)
+pub fn Db.used(mut db: Db) -> u64 {
+    db.count_open()
+    db.held + db.other
+}
+
+/// Whether that is more than `maxmemory`.
+@inline(always)
+pub fn Db.over(mut db: Db) -> bool { db.limit != NO_LIMIT && db.used() > db.limit }
+
+/// The memory that the keys and values take, and of that the tables of keys.
+pub fn Db.held_size(mut db: Db) -> (u64, u64) {
+    db.count_open()
+    (db.held, db.tables)
+}
+
+pub fn Db.set_limit(mut db: Db, bytes: u64) { db.limit = if bytes == 0 { NO_LIMIT } else { bytes } }
+
+pub fn Db.set_policy(mut db: Db, name: str) {
+    db.policy = Policy.parse(name)
+    db.lfu = false
+    db.lrm = false
+    if db.policy is .Evict { order, .. } { db.lfu = order == .Lfu; db.lrm = order == .Lrm }
+    db.victims = []
+    db.set_quiet(false)
+}
+
+/// Records that the value at `k` changed, for a policy that goes by that.
+pub fn Db.stamp(mut db: Db, k: [u8]) {
+    if seek(db, k, hash_of(db, k)) is .Some(i) { db.entries[i].access = db.clock }
+}
+
+/// The memory that the key `k` and its value take, or `.None` when missing.
+pub fn Db.key_size(mut db: Db, k: [u8], now: i64) -> Option<u64> {
+    let .Some(i) = Db.find(mut db, k, now) else { return .None }
+    .Some(std.mem.size_of<Entry>() + 8 + pulse.dict.block_size(db.entries[i].blob.cap()) + value_size(db, db.entries[i].kind, db.entries[i].id))
+}
+
+/// How readily entry `i` of a database goes, the highest first, or `.None` when it must stay.
+fn Db.rank(db: Db, e: Entry, order: Order, volatile: bool, dice: u64) -> Option<u64> {
+    if e.flags & KEY_NO_EVICT != 0 || volatile && e.expire_ms == 0 { return .None }
+    .Some(match order {
+        .Lru | .Lrm => db.clock.saturating_sub(e.access).to_u64(),
+        // The least used one, and of those the one not used for longest.
+        .Lfu => {
+            let (count, idle) = lfu_state(db, e.access)
+            (255 - count.to_u64()) << 32 | idle
+        },
+        .Ttl => if e.expire_ms <= 0 { 0 } else { std.u64.MAX - e.expire_ms.to_u64() },
+        .Random => dice,
+    })
+}
+
+/// Entry `i` of database `n`, if it may go.
+fn Db.weigh(db: Db, n: u64, i: u64, order: Order, volatile: bool, dice: u64) -> Option<(u64, u64, u64)> {
+    let rank = if n == db.active { db.rank(db.entries[i], order, volatile, dice) } else { db.rank(db.saved[n].entries[i], order, volatile, dice) }
+    .Some((rank ?? return .None, n, i))
+}
+
+/// Whether the policy lets any key go.
+pub fn Db.may_evict(db: Db) -> bool {
+    let .Evict { volatile, .. } = db.policy else { return false }
+    let all: u64 = 0
+    for n in 0..pulse.cmd.most(db.saved.len(), db.active + 1) { all += if volatile { db.db_volatile(n) } else { db.db_len(n) } }
+    all > (if volatile { db.blessed_volatile } else { db.blessed })
+}
+
+/// Picks the next keys to go. It may find none and have to go on another time.
+fn choose(mut db: Db, order: Order, volatile: bool, samples: u64, mut seed: u64) {
+    // Where the keys of each database begin when all are counted in a row.
+    let starts: Vec<(u64, u64)> = []
+    let total: u64 = 0
+    for n in 0..pulse.cmd.most(db.saved.len(), db.active + 1) {
+        if (if volatile { db.db_volatile(n) } else { db.db_len(n) }) == 0 { continue }
+        starts.push((total, n))
+        total += db.db_len(n)
+    }
+    if total == 0 || !db.may_evict() { return }
+    let want = samples * LOOKS
+    let found: Vec<(u64, u64, u64)> = Vec.with_capacity(pulse.cmd.least(want, total))
+    if total > want {
+        for _ in 0..(if volatile { want * 4 } else { want }) {
+            let dice = pulse.ctx.mix(mut seed)
+            let (n, i) = place(starts, dice % total)
+            if db.weigh(n, i, order, volatile, dice) is .Some(one) {
+                found.push(one)
+                if found.len() == want { break }
+            }
+        }
+    }
+    // Few keys, or few that may go: look at one after the other.
+    if found.len() < want / 8 || total <= want {
+        found.clear()
+        let from = if total > STEPS { db.search_from } else { pulse.ctx.mix(mut seed) % total }
+        for step in 0..pulse.cmd.least(total, STEPS) {
+            db.search_from = (from + step + 1) % total
+            let (n, i) = place(starts, (from + step) % total)
+            if db.weigh(n, i, order, volatile, pulse.ctx.mix(mut seed)) is .Some(one) {
+                found.push(one)
+                if found.len() == want { break }
+            }
+        }
+    }
+    if found.len() == 0 { return }
+    found.sort_by(|a: (u64, u64, u64), b: (u64, u64, u64)| -> std.Ordering { if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } })
+    let count = pulse.cmd.most(1, pulse.cmd.least(BATCH, found.len() / SHARE))
+    for j in 0..count {
+        let (_, n, i) = found[count - 1 - j]
+        let e = if n == db.active { db.victim_of(n, db.entries[i]) } else { db.victim_of(n, db.saved[n].entries[i]) }
+        db.victims.push(e)
+    }
+}
+
+fn Db.victim_of(db: Db, n: u64, e: Entry) -> Victim {
+    Victim { db: n, key: copy_bytes(e.blob[0..e.klen.to_u64()]), access: e.access }
+}
+
+/// The database and the index in it of the key at `at` when all are counted in a row.
+fn place(starts: Vec<(u64, u64)>, at: u64) -> (u64, u64) {
+    let j = starts.len() - 1
+    while starts[j].0 > at { j -= 1 }
+    (starts[j].1, at - starts[j].0)
+}
+
+/// Removes the key that the policy gives up first, and tells which one it was. `.None` when none was
+/// found: `may_evict` tells whether there is one.
+pub fn Db.evict(mut db: Db, samples: u64, mut seed: u64) -> Option<(u64, Vec<u8>)> {
+    let .Evict { order, volatile } = db.policy else { return .None }
+    for _ in 0..4 {
+        while db.victims.try_pop() is .Some(v) {
+            let home = db.active
+            if !db.use_db(v.db) { continue }
+            let gone = false
+            if seek(db, v.key.view_of(), hash_of(db, v.key.view_of())) is .Some(i) {
+                let e = db.entries[i]
+                gone = e.access == v.access && e.flags & KEY_NO_EVICT == 0 && (!volatile || e.expire_ms != 0)
+                if gone {
+                    journal_del(mut db, v.key.view_of())
+                    remove_at(mut db, i)
+                    db.evicted += 1
+                    fit(mut db, true)
+                }
+            }
+            let _ = db.use_db(home)
+            if gone { return .Some((v.db, v.key.clone())) }
+        }
+        choose(mut db, order, volatile, samples, mut seed)
+        if db.victims.len() == 0 { return .None }
+    }
+    .None
+}
+
+/// The changes that are not written to the append-only file yet.
+pub fn Db.journal_size(db: Db) -> u64 { db.journal.cap() }
+
+/// The memory of the table of keys of database `n`.
+pub fn Db.table_of(db: Db, n: u64) -> u64 {
+    if n == db.active { return table_size(db) }
+    if n >= db.saved.len() { return 0 }
+    pulse.dict.block_size(db.saved[n].entries.cap() * std.mem.size_of<Entry>()) + pulse.dict.block_size(db.saved[n].slots.cap() * 8)
+}

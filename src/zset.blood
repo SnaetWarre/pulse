@@ -98,6 +98,19 @@ pub struct ZSet {
     nodes: Vec<Node>
     free_nodes: Vec<u32>
     root: u32
+    /// The length of all members together.
+    bytes: u64 = 0
+}
+
+/// About the memory that it takes, without the struct itself, from its counts alone.
+pub fn ZSet.size(z: ZSet) -> u64 {
+    if z.root == NO_NODE {
+        let n = z.small_members.len()
+        let members = pulse.dict.strings_size(n, z.bytes)
+        return members + pulse.dict.block_size(z.small_scores.cap() * 8) + pulse.dict.block_size(z.small_members.cap() * std.mem.size_of<Vec<u8>>())
+    }
+    // The members of a node share a buffer that grows by doubling. Nodes above the leaves repeat a few.
+    pulse.dict.block_size(z.nodes.cap() * std.mem.size_of<Node>()) + z.nodes.len() * 24 + z.bytes + z.bytes / 2
 }
 
 pub fn ZSet.new() -> ZSet {
@@ -761,6 +774,7 @@ priv fn demote_tree(mut z: ZSet) {
 // Public modification
 
 pub fn ZSet.insert(mut z: ZSet, score: f64, member: [u8]) {
+    z.bytes += member.len()
     if z.root == NO_NODE {
         if z.small_scores.len() < SMALL_MAX {
             let pos: u64 = small_lower(z, score, member)
@@ -1487,9 +1501,11 @@ pub fn ZSet.remove(mut z: ZSet, score: f64, member: [u8]) -> bool {
             return false
         }
         let _ = small_remove_at(mut z, pos)
+        z.bytes -= member.len()
         return true
     }
     let ok: bool = tree_delete(mut z, score, member)
+    if ok { z.bytes -= member.len() }
     if ok && ZSet.len(z) <= DEMOTE {
         demote_tree(mut z)
     } else if ok {
@@ -1532,6 +1548,12 @@ pub fn ZSet.pop_max(mut z: ZSet) -> Option<(f64, Vec<u8>)> {
 
 /// Removes ranks `[from, to)` and returns the removed pairs in order.
 pub fn ZSet.remove_range(mut z: ZSet, from: u64, to: u64) -> Vec<(f64, Vec<u8>)> {
+    let gone = cut(mut z, from, to)
+    for i in 0..gone.len() { z.bytes -= gone[i].1.len() }
+    gone
+}
+
+priv fn cut(mut z: ZSet, from: u64, to: u64) -> Vec<(f64, Vec<u8>)> {
     let out: Vec<(f64, Vec<u8>)> = []
     let n: u64 = ZSet.len(z)
     let lo: u64 = if from < n { from } else { n }

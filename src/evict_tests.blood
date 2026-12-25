@@ -1,0 +1,201 @@
+namespace pulse.db
+
+fn send(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, line: str, now: i64) -> Vec<u8> {
+    let words: Vec<Vec<u8>> = []
+    for w in line.split(" ") { words.push(std.bytes.of_str(w)) }
+    send_all(mut ctx, mut ses, words, now)
+}
+
+fn send_all(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, words: Vec<Vec<u8>>, now: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    pulse.resp.array(mut b, words.len())
+    for w in words { pulse.resp.bulk(mut b, w.view_of()) }
+    let p = pulse.resp.Parser.new()
+    let _ = p.next(b.view_of())
+    ctx.now_ms = now
+    ctx.db.set_clock(now)
+    let out = std.bytes.Bytes.new()
+    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, b.view_of(), now, mut out)
+    out.into_vec()
+}
+
+fn tally(db: Db, entries: Vec<Entry>, mut blessed: u64) -> u64 needs { std.test.Asserts } {
+    let sum: u64 = 0
+    for e in entries {
+        sum += pulse.dict.block_size(e.blob.cap()) + counted(db, e.kind, e.id)
+        // Also those that were not looked at last.
+        assert counted(db, e.kind, e.id) == value_size(db, e.kind, e.id)
+        if e.flags & KEY_NO_EVICT != 0 { blessed += if e.expire_ms != 0 { 1_000_001 } else { 1 } }
+        match e.kind {
+            .Hash | .Set => assert db.hashes.at[e.id].map.heap_ok(),
+            .ZSet => assert db.zsets.at[e.id].scores.heap_ok() && db.zsets.at[e.id].order.bytes_ok(),
+            .Stream => assert db.streams.at[e.id].groups_ok(),
+            _ => {},
+        }
+    }
+    sum
+}
+
+/// Counts everything again and compares it with what `held` says.
+fn audit(mut db: Db) needs { std.test.Asserts } {
+    db.count_open()
+    let blessed: u64 = 0
+    let tables: u64 = 0
+    for n in 0..db.databases { tables += db.table_of(n) }
+    let sum = tables + tally(db, db.entries, mut blessed)
+    for s in db.saved { sum += tally(db, s.entries, mut blessed) }
+    assert db.tables == tables
+    assert db.held == sum
+    assert db.blessed + db.blessed_volatile * 1_000_000 == blessed
+}
+
+const CHANGES: [str; 67] = [
+    "SET K V", "SET K V", "SET K V PX 30", "APPEND K V", "SETRANGE K 90 V", "SETBIT K 999 1", "INCR N", "DEL K", "DEL N", "GETSET K V", "MSET K V L V",
+    "RPUSH K V V V", "LPUSH K V", "LPOP K 2", "RPOP K", "LSET K 0 V", "LINSERT K BEFORE V V", "LREM K 0 V", "LTRIM K 1 5", "LMOVE K L LEFT RIGHT",
+    "HSET K F V G V", "HSET K F V", "HDEL K F G", "HINCRBY K N 5", "HPEXPIRE K 20 FIELDS 1 F", "HGETDEL K FIELDS 1 F",
+    "SADD K V V N", "SREM K V", "SPOP K 2", "SMOVE K L V", "SUNIONSTORE K L K", "SINTERSTORE K L K",
+    "ZADD K 1 V 2 G 3 V", "ZREM K V", "ZPOPMIN K 2", "ZUNIONSTORE K 2 L K", "ZREMRANGEBYRANK K 0 3", "ZINCRBY K 5 V", "ZADD K 9 G",
+    "XADD K * F V", "XADD K MAXLEN 3 * F V", "XTRIM K MAXLEN 0", "XGROUP CREATE K g 0 MKSTREAM", "XREADGROUP GROUP g c STREAMS K >",
+    "RENAME K L", "COPY K L REPLACE", "COPY K L DB 2 REPLACE", "MOVE K 1", "SORT K ALPHA STORE L", "SWAPDB 0 1", "SELECT 0", "SELECT 1", "SELECT 2",
+    "PEXPIRE K 25", "BLESS SET K NO-EVICT", "BLESS CLEAR K NO-EVICT", "PERSIST K", "FLUSHDB",
+    "LMOVEM K L LEFT RIGHT COUNT 5 BULK", "ZMOVE K L MIN COUNT 4", "XREADGROUP GROUP g d STREAMS K >", "XGROUP CREATECONSUMER K g e", "XGROUP DELCONSUMER K g c",
+    "XGROUP DESTROY K g", "XCLAIM K g d 0 1000-0", "XAUTOCLAIM K g d 0 0", "XTRIM K MAXLEN 1 ACKED",
+]
+
+test "the memory total follows every change" (seed: u64) {
+    let db = Db.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let ctx = pulse.cmd.lend(mut db, 1000)
+    let ses = pulse.ctx.Session.new()
+    let rng = seed
+    let now: i64 = 1000
+    let done: u64 = 0
+    for round in 0..6000u64 {
+        let line = CHANGES[pulse.ctx.mix(mut rng) % CHANGES.len]
+        // Few keys, so that they often exist and have the right type.
+        if line == "FLUSHDB" && pulse.ctx.mix(mut rng) % 8 != 0 { continue }
+        let b = std.bytes.Bytes.new()
+        for w in line.split(" ") {
+            if b.len() > 0 { b.push_byte(' ') }
+            match w {
+                "K" | "L" => { b.push_byte('k'); b.push_u64(pulse.ctx.mix(mut rng) % 12) },
+                "N" => b.push_u64(pulse.ctx.mix(mut rng) % 50),
+                "V" => for _ in 0..1 + pulse.ctx.mix(mut rng) % (if pulse.ctx.mix(mut rng) % 5 == 0 { 300 } else { 12 }) { b.push_byte('a' + (pulse.ctx.mix(mut rng) % 6).to_u8()) },
+                "F" | "G" => { b.push_byte('f'); b.push_u64(pulse.ctx.mix(mut rng) % 200) },
+                _ => b.push_str(w),
+            }
+        }
+        if send(mut ctx, mut ses, b.to_str() ?? "", now)[0] != '-' { done += 1 }
+        now += 1
+        if round % 10 == 0 { ctx.db.tend(now, 1000) }
+        // Now and then a value goes through DUMP and RESTORE.
+        if round % 9 == 0 {
+            let from = "k${pulse.ctx.mix(mut rng) % 12}"
+            let dump = send(mut ctx, mut ses, "DUMP $from", now)
+            if dump[0] == '$' && dump[1] != '-' {
+                let at: u64 = 1
+                while dump[at - 1] != '\n' { at += 1 }
+                let payload = dump.view_of()[at..dump.len() - 2]
+                assert send_all(mut ctx, mut ses, [b"RESTORE".to_vec(), std.bytes.of_str("k${pulse.ctx.mix(mut rng) % 12}"), b"0".to_vec(), payload.to_vec(), b"REPLACE".to_vec()], now)[0] == '+'
+            }
+        }
+        if round % 70 == 0 { ctx.db.fit_tables(round % 140 == 0); if round % 700 == 0 { ctx.db.set_limit(if round % 1400 == 0 { 1_000_000_000 } else { 0 }) } }
+        if round % 50 == 0 { audit(mut ctx.db) }
+    }
+    audit(mut ctx.db)
+    assert done > 2000
+    let _ = send(mut ctx, mut ses, "FLUSHALL", now)
+    audit(mut ctx.db)
+    assert ctx.db.held == 0
+}
+
+/// A server with `n` keys `k0`, `k1`, ... in two databases, all but every third with an expiry.
+fn filled(n: u64) -> pulse.ctx.Ctx {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    let ses = pulse.ctx.Session.new()
+    for i in 0..n {
+        let _ = send(mut ctx, mut ses, "SELECT ${i % 2}", 1000)
+        let _ = send(mut ctx, mut ses, if i % 3 == 0 { "SET k$i v" } else { "SET k$i v PX ${100_000 + i}" }, 1000 + i.to_i64() * 1100)
+    }
+    let _ = send(mut ctx, mut ses, "SELECT 0", 1000 + n.to_i64() * 1100)
+    ctx
+}
+
+test "each policy gives up the right keys first" {
+    // The number of the key that goes, of 90 keys used one after the other.
+    for (policy, right) in [("allkeys-lru", "k0"), ("volatile-lru", "k1"), ("allkeys-lrm", "k0"), ("volatile-lrm", "k1"), ("volatile-ttl", "k1")] {
+        let ctx = filled(90)
+        ctx.db.set_policy(policy)
+        let seed: u64 = 7
+        assert ctx.db.evict(5, mut seed) is .Some((_, k)) && k.view_of().eq(std.bytes.of_str(right))
+        assert ctx.db.evicted == 1
+        audit(mut ctx.db)
+    }
+}
+
+test "eviction goes on until only keys that must stay are left" {
+    for (policy, left) in [("allkeys-lru", 1u64), ("allkeys-random", 1), ("allkeys-lfu", 1), ("volatile-ttl", 30), ("volatile-random", 30), ("volatile-lfu", 30), ("noeviction", 90)] {
+        let ctx = filled(90)
+        let ses = pulse.ctx.Session.new()
+        let _ = send(mut ctx, mut ses, "BLESS SET k0 NO-EVICT", 200_000)
+        ctx.db.set_policy(policy)
+        let seed: u64 = 7
+        while ctx.db.evict(5, mut seed) is .Some(_) {}
+        assert ctx.db.db_len(0) + ctx.db.db_len(1) == left
+        audit(mut ctx.db)
+    }
+}
+
+test "a rare key that expires is found among many" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    for i in 0..20_000u64 { ctx.db.set(std.bytes.of_str("k$i"), b"v", if i == 777 { 99_999 } else { 0 }) }
+    ctx.db.set_policy("volatile-lru")
+    let seed: u64 = 1
+    assert ctx.db.evict(5, mut seed) is .Some((0, k)) && k.view_of().eq(b"k777")
+    assert ctx.db.evict(5, mut seed) is .None
+}
+
+test "the average time to live follows the clock and survives times far away" {
+    let ctx = filled(9)
+    // k2, k4 and k8 expire: 100,000 + i ms after 1,000 + 1,100 i.
+    assert ctx.db.average_ttl(0, 11_000) == (100_000 * 3 + 14 + 1100 * 14) / 3 - 10_000
+    let far = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    let ses = pulse.ctx.Session.new()
+    for i in 0..5 { let _ = send(mut far, mut ses, "SET k$i v PXAT 9223372036854775807", 1000) }
+    assert far.db.average_ttl(0, 1000) == 9223372036854775807 - 1000
+    assert far.db.average_ttl(1, 1000) == 0
+}
+
+test "FLUSHDB of the last keys leaves the tables of other databases counted" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    let ses = pulse.ctx.Session.new()
+    for line in ["SET a v", "DEL a", "SELECT 1", "SET y 1", "FLUSHDB", "SET y 1", "SELECT 0", "FLUSHDB", "SELECT 1", "FLUSHDB"] {
+        assert send(mut ctx, mut ses, line, 1000)[0] != '-'
+        audit(mut ctx.db)
+    }
+    assert ctx.db.held == 0
+}
+
+test "a changed value is counted before it is copied" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    let ses = pulse.ctx.Session.new()
+    for i in 0..100 { let _ = send(mut ctx, mut ses, "RPUSH l item$i", 1000) }
+    let _ = send(mut ctx, mut ses, "COPY l m", 1000)
+    audit(mut ctx.db)
+}
+
+test "half the memory keeps about half the keys" {
+    let ctx = pulse.ctx.Ctx.new(Db.new(std.crypto.SipKey.from_bytes([3; 16])), 1000)
+    for i in 0..50_000u64 { ctx.db.set(std.bytes.of_str("k$i"), b"0123456789012345678901234567890123456789", 0) }
+    ctx.db.set_policy("allkeys-lru")
+    ctx.db.set_limit(ctx.db.used() / 2)
+    while ctx.db.over() { let _ = ctx.make_room(0) }
+    audit(mut ctx.db)
+    assert ctx.db.len() > 20_000 && ctx.db.len() < 45_000
+    // New keys push out old ones one by one, also when the table must grow.
+    for i in 0..60_000u64 {
+        ctx.db.set(std.bytes.of_str("n$i"), b"0123456789012345678901234567890123456789", 0)
+        while ctx.db.over() { let _ = ctx.make_room(0) }
+        assert ctx.db.len() > 15_000
+    }
+    audit(mut ctx.db)
+}

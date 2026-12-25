@@ -27,6 +27,8 @@ pub struct Facts {
     pub executable: str = ""
     /// Where it runs.
     pub dir: str = ""
+    /// Of this machine, in bytes.
+    pub memory: u64 = 0
     pub all: CpuTime = CpuTime {}
     pub main: CpuTime = CpuTime {}
 }

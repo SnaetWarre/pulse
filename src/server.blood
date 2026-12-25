@@ -124,6 +124,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let db = pulse.db.Db.new(key)
     db.databases = cfg.databases
 
+    // The counter only goes up, so what loading the log adds to it must be taken off again.
+    let unloaded = std.perf.heap_bytes()
     let aof: Option<pulse.aof.Aof> = .None
     defer close_aof(move aof)
     if cfg.aof is .Some(path) {
@@ -136,6 +138,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         let evicted: Option<pulse.aof.Aof> = std.mem.replace(mut aof, .Some(move opened))
         close_aof(move evicted)
     }
+
+    let loading = std.perf.heap_bytes() - unloaded
 
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.v4(cfg.host, cfg.port), std.sys.ListenOptions {})?
@@ -153,6 +157,9 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     ctx.aof_on = cfg.aof is .Some(_)
     if cfg.aof is .Some(path) { ctx.aof_path = path.clone() }
     ctx.process = pulse.process.Facts.read()
+    ctx.process.memory = system_memory()
+    ctx.startup_bytes = std.perf.heap_bytes() - loading
+    ctx.db.other += ctx.startup_bytes
     ctx.run_id = ctx.new_run_id()
     ctx.replid = ctx.new_run_id()
     let laddr = make_laddr(ctx.host, port)
@@ -194,7 +201,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let stopped = false
 
     while true {
-        let base_timeout = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now())
+        let base_timeout: Option<u64> = if ctx.evicting { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -209,6 +216,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         send_list.clear()
         closed_batch.clear()
 
+        if ctx.evicting || now_ns >= next_sweep { ctx.tend_memory() }
         if now_ns >= next_sweep {
             ctx.process.refresh()
             if ctx.pause_until_ms == 0 && ctx.sweeping { ctx.db.tend(now_ms, 20000) }
@@ -682,6 +690,16 @@ priv fn close_raw(fd: i32) needs { std.sys.Net } {
 priv fn close_registered(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     close_raw(fd)
+}
+
+/// The memory of this machine in bytes, 0 when unknown.
+priv fn system_memory() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read("/proc/meminfo") ?? return 0
+    let i: u64 = 0
+    while i < text.len() && (text[i] < '0' || text[i] > '9') { i += 1 }
+    let kb: u64 = 0
+    while i < text.len() && text[i] >= '0' && text[i] <= '9' { kb = kb * 10 + (text[i] - '0').to_u64(); i += 1 }
+    kb * 1024
 }
 
 priv const PROTECTED: str = "-DENIED Redis is running in protected mode because protected mode is enabled and no password is set for the default user. In this mode only clients on the same machine can connect. To allow others, set a password with 'requirepass', or turn this off with 'protected-mode no'. Without a password anyone who reaches the port can read and delete everything.\r\n"

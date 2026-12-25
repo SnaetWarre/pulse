@@ -121,7 +121,7 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS` and `INFO` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY` and `INFO` commands.
 
 - `MIGRATE` is missing.
 - When `CLIENT TRACKING` remembers more than `tracking-table-max-keys` keys, Pulse forgets some at the start of a turn of its event loop, and Redis before the next command. A client with `NOLOOP` always hears of that in Pulse. In Redis it doesn't when its own command came next.
@@ -149,7 +149,10 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - A client with `MONITOR` that falls more than 32 MiB behind is disconnected, as a subscriber is. Redis has no limit for it by default.
 - `MODULE LIST` names `vectorset`, as Redis does, but Pulse can't load modules.
 - `LOLWUT` draws its own picture.
-- `INFO` has the fields of Redis. Those about things that Pulse doesn't have are 0, `avg_ttl` and `subexpiry` too, and the CPU time is up to 0.1 seconds old. The section `memory` still has made-up numbers, and `keysizes` and `streams` are empty.
+- `INFO` has the fields of Redis. Those about things that Pulse doesn't have are 0, and the CPU time is up to 0.1 seconds old. `avg_ttl` is the average at that moment of up to 1,000 places in the table of keys, where Redis has a value that follows slowly. `keysizes` and `streams` are empty.
+- Pulse keeps its own total of the memory that keys, their tables and client buffers take, from the sizes of what it asks the C library for. `used_memory`, `MEMORY USAGE` and `maxmemory` go by that. It leaves out subscriptions, watched and tracked keys, `SLOWLOG` and the append-only buffer. `MEMORY USAGE` takes `SAMPLES` but doesn't need it. `maxmemory-clients` has no effect.
+- To evict, Pulse looks at 32 times `maxmemory-samples` keys and gives up the best tenth of them, at most 16, before it looks again. Under an `lfu` policy, of keys that are used equally little the one not used for longest goes first. When only a few of very many keys may go, such as 10 with an expiry among a million under a `volatile` policy, one command looks at no more than 20,000 keys for them. Until they are found, Pulse accepts commands that Redis might refuse.
+- `MEMORY PURGE` does nothing, and `MEMORY DOCTOR` knows three problems: a peak in the past, a high RSS and big client buffers. Its advice is worded differently.
 - `HOTKEYS` counts a command inside `MULTI` with its own size. Redis counts it with the size of `EXEC` and of all replies so far. `HOTKEYS START` with a wrong list of metrics can get another error. Pulse remembers up to 8,192 keys and 8 MiB of names, no name over 1 MiB, and then forgets those that took least. Of `SORT` with `STORE` it counts the first key only.
 - `AUTH` with a wrong password and a user name always gets a reply. Redis 8.12.2 sends none when the client sent more commands in the same write, and doesn't count the call.
 - `PUBSUB CHANNELS` lists the channels in another order, which Redis leaves open. So do `UNSUBSCRIBE` and its relatives without arguments.

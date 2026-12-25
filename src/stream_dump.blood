@@ -327,6 +327,9 @@ pub fn Stream.read(key: std.crypto.SipKey, mut r: pulse.rdb.Rd, kind: u8) -> Str
         let g = read_group(s, mut r, kind)?
         if group_slot(s, g.name) is .Some(_) { fail bad }
         s.group_index.insert(g.name.clone(), s.groups.len())
+        s.group_names += g.name.len()
+        s.pending += g.pel.len()
+        s.members += g.consumers.len()
         s.groups.push(move g)
     }
     if kind >= WITH_PRODUCERS {

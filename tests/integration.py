@@ -1899,6 +1899,144 @@ def startup_settings(ctx):
             c.close()
 
 
+@test("memory", checks=("limit", "evicted", "replies", "stats", "aof"), timeout=60)
+def memory(ctx):
+    """maxmemory, eviction and MEMORY, compared with Redis but for the numbers."""
+    aof = os.path.join(ctx.tmpdir, "memory.aof")
+    servers = [ctx.start_target(["--aof", aof] if PULSE_BIN else []), ctx.start_redis()]
+    conns = [ctx.conn(srv) for srv in servers]
+    others = [ctx.conn(srv) for srv in servers]
+    lines = [ctx.conn(srv) for srv in servers]
+
+    def both(check, *args, who=conns):
+        ours, theirs = (c.command(*args)[0] for c in who)
+        ctx.check(check, ours == theirs, f"{args}: pulse {ours} redis {theirs}")
+        return ours
+
+    def info(c, field):
+        return int(re.search(rb"\n" + field.encode() + rb":(\d+)", c.command("INFO", "everything")[1][1])[1])
+
+    try:
+        # At the limit without a policy, what needs memory is refused and the rest works.
+        both("limit", "SET", "k", "v")
+        both("limit", "MULTI")
+        both("limit", "SET", "x", "1")
+        both("limit", "CONFIG", "SET", "maxmemory", "1", who=others)
+        for command in ("EXEC", "SET a 1", "GET k", "APPEND k v", "LPUSH l 1", "DEL nokey", "EXPIRE k 100", "PERSIST k", "MULTI", "SET a 1", "EXEC", "MULTI", "GET k", "DEL a", "EXEC",
+                        "CONFIG SET maxmemory-policy volatile-lru", "SET a 1", "DBSIZE", "PUBLISH c x"):
+            both("limit", *command.split(" "))
+        # With one, keys go before the next command runs: events, transactions and the log know.
+        both("evicted", "CONFIG", "SET", "maxmemory", "0")
+        both("evicted", "SET", "stays", "1")
+        both("evicted", "BLESS", "SET", "stays", "NO-EVICT")
+        both("evicted", "WATCH", "k")
+        both("evicted", "MULTI")
+        both("evicted", "PING")
+        both("evicted", "CONFIG", "SET", "notify-keyspace-events", "KEA", "maxmemory-policy", "allkeys-lru", who=others)
+        both("evicted", "SUBSCRIBE", "__keyevent@0__:evicted", who=lines)
+        both("evicted", "CONFIG", "SET", "maxmemory", "1", who=others)
+        both("evicted", "DBSIZE", who=others)
+        both("evicted", "EXEC")
+        ours, theirs = (c.read_reply_raw()[0] for c in lines)
+        ctx.check("evicted", ours == theirs and ours.endswith(b"$1\r\nk\r\n"), f"{ours} {theirs}")
+        for field in ("evicted_keys", "blessed_keys"):
+            ctx.check("evicted", info(conns[0], field) == info(conns[1], field) == 1, field)
+        both("evicted", "SET", "a", "1")
+        both("evicted", "CONFIG", "SET", "maxmemory", "0")
+        # A client that tracks the key it reads hears that it went before it gets the reply.
+        for mode in ("", "BCAST", "NOLOOP"):
+            both("evicted", "SET", "t", "1")
+            for c in others:
+                c.command("HELLO", "3")
+                c.command("CLIENT", "TRACKING", "ON", *mode.split())
+            both("evicted", "GET", "t", who=others)
+            both("evicted", "CONFIG", "SET", "maxmemory", "1")
+            for c in others:
+                c.send(resp("GET", "t"))
+            for _ in range(2):
+                ours, theirs = (c.read_reply_raw()[0] for c in others)
+                ctx.check("evicted", ours == theirs, f"tracking {mode}: {ours} {theirs}")
+            both("evicted", "CLIENT", "TRACKING", "OFF", who=others)
+            both("evicted", "CONFIG", "SET", "maxmemory", "")
+        # The same for CLIENT REPLY, which has a way of its own, and for one that hears for two others.
+        both("evicted", "SET", "t", "1")
+        both("evicted", "CLIENT", "TRACKING", "ON", who=others)
+        both("evicted", "GET", "t", who=others)
+        both("evicted", "CONFIG", "SET", "maxmemory", "1")
+        for c in others:
+            c.send(resp("CLIENT", "REPLY", "ON"))
+        for _ in range(2):
+            ours, theirs = (c.read_reply_raw()[0] for c in others)
+            ctx.check("evicted", ours == theirs, f"CLIENT REPLY: {ours} {theirs}")
+        both("evicted", "PING")
+        both("evicted", "CONFIG", "SET", "maxmemory", "0")
+        both("evicted", "SET", "t", "1")
+        for srv, c in zip(servers, others):
+            to = c.command("CLIENT", "ID")[1][1].decode()
+            readers = [ctx.conn(srv) for _ in range(2)]
+            for r in readers:
+                r.command("CLIENT", "TRACKING", "ON", "REDIRECT", str(to))
+                r.command("GET", "t")
+            lines += readers
+        both("evicted", "CONFIG", "SET", "maxmemory", "1")
+        for c in others:
+            c.send(resp("PING"))
+        for _ in range(3):
+            ours, theirs = (c.read_reply_raw()[0] for c in others)
+            ctx.check("evicted", ours == theirs, f"REDIRECT: {ours} {theirs}")
+        both("evicted", "CONFIG", "SET", "maxmemory", "0")
+        # Nothing goes during a pause.
+        both("evicted", "SET", "p", "1")
+        both("evicted", "CLIENT", "PAUSE", "60000", "WRITE")
+        both("evicted", "CONFIG", "SET", "maxmemory", "1")
+        both("evicted", "GET", "p")
+        both("evicted", "CONFIG", "SET", "maxmemory", "0")
+        both("evicted", "CLIENT", "UNPAUSE")
+        for command in ("MEMORY", "MEMORY X", "MEMORY HELP", "MEMORY PURGE", "MEMORY USAGE", "MEMORY USAGE nokey", "MEMORY USAGE stays SAMPLES", "MEMORY USAGE stays SAMPLES -1",
+                        "MEMORY USAGE stays SAMPLES x", "MEMORY USAGE stays X 1", "MEMORY USAGE stays SAMPLES 0 X", "MEMORY STATS x", "MEMORY DOCTOR"):
+            both("replies", *command.split(" "))
+        names = []
+        for c in conns:
+            c.command("SELECT", "3")
+            c.command("SET", "b", "1")
+            names.append(plain(c.command("MEMORY", "STATS")[1])[::2])
+        ctx.check("stats", names[0] == names[1] and "db.3" in names[0], f"{names}")
+        # Many keys at a small limit: it holds, and nothing is refused.
+        for c in conns:
+            c.command("FLUSHALL")
+            limit = info(c, "used_memory") + 3_000_000
+            c.command("CONFIG", "SET", "maxmemory", str(limit))
+            for start in range(0, 20_000, 500):
+                c.send(b"".join(resp("SET", f"key:{i}", "x" * 500) for i in range(start, start + 500)))
+                ctx.check("limit", all(c.read_reply_raw()[0] == b"+OK\r\n" for _ in range(500)), "SET")
+            # The buffers of this connection count too, and shrink later.
+            size, used = c.command("DBSIZE")[1], info(c, "used_memory") - info(c, "mem_not_counted_for_evict")
+            ctx.check("limit", used < limit + 200_000 and info(c, "evicted_keys") > 10_000, f"used {used} of {limit}, keys {size}")
+        # With less room keys go without any command, and about the right number of them.
+        for c in conns:
+            size = int(c.command("DBSIZE")[1][1])
+            c.command("CONFIG", "SET", "maxmemory", str(info(c, "used_memory_startup") + 2_000_000))
+        time.sleep(1.5)
+        for c in conns:
+            left = int(c.command("DBSIZE")[1][1])
+            ctx.check("limit", size / 4 < left < size, f"{left} keys left of {size}")
+            ctx.check("limit", c.command("SET", "one", "more")[0] == b"+OK\r\n", "SET after that")
+        if PULSE_BIN:
+            conns[0].command("CONFIG", "SET", "maxmemory", "0")
+            keys = sorted(conns[0].command("KEYS", "*")[0].split(b"\r\n"))
+            servers[0].stop()
+            again = ctx.conn(ctx.start_target(["--aof", aof]))
+            # Loading allocates more than the keys take, as the log has those that went.
+            after = info(again, "used_memory")
+            ctx.check("aof", after < used + 500_000, f"used {after} after a restart, {used} before")
+            again.command("SELECT", "3")
+            ctx.check("aof", sorted(again.command("KEYS", "*")[0].split(b"\r\n")) == keys, "the same keys after a restart")
+            again.close()
+    finally:
+        for c in conns + others + lines:
+            c.close()
+
+
 def own_address():
     """An address of this machine that is not the loopback one, or None."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:

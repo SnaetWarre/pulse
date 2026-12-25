@@ -580,3 +580,10 @@ test "a set that loses its members gives the memory back" {
     }
     assert z.check_invariants() && z.len() == 200
 }
+
+/// Whether `bytes` is how long the members are.
+pub fn ZSet.bytes_ok(z: ZSet) -> bool {
+    let sum: u64 = 0
+    for i in 0..z.len() { sum += if z.at(i) is .Some((_, m)) { m.len() } else { 0 } }
+    sum == z.bytes
+}

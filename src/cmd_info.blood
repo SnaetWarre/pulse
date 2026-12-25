@@ -9,7 +9,7 @@ const SECTIONS: [str; 17] = ["server", "clients", "memory", "persistence", "thre
 /// Sections that INFO shows only when asked for them or for all.
 const RARE: [str; 3] = ["commandstats", "latencystats", "streams"]
 
-pub fn info(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+pub fn info(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let b = std.bytes.Bytes.with_capacity(8192)
     for name in SECTIONS {
         let common = !pulse.config.listed(RARE, std.bytes.of_str(name))
@@ -23,7 +23,7 @@ pub fn info(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
         match name {
             "server" => server(mut b, ctx),
             "clients" => clients(mut b, ctx),
-            "memory" => memory(mut b, ctx),
+            "memory" => pulse.cmd_memory.info(mut b, mut ctx),
             "persistence" => persistence(mut b, ctx),
             "threads" => {
                 b.push_str("# Threads\r\nio_thread_0:clients=${ctx.client_count()},reads=${ctx.net.reads},writes=${ctx.net.writes}\r\n")
@@ -41,7 +41,7 @@ pub fn info(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
             "errorstats" => pulse.cmd_stats.info_errorstats(mut b, ctx),
             "latencystats" => pulse.cmd_stats.info_latencystats(mut b, ctx),
             "cluster" => b.push_str("# Cluster\r\ncluster_enabled:0\r\n"),
-            "keyspace" => keyspace(mut b, ctx),
+            "keyspace" => keyspace(mut b, ctx, now),
             "keysizes" => b.push_str("# Keysizes\r\n"),
             _ => b.push_str("# Streams\r\n"),
         }
@@ -80,13 +80,6 @@ fn clients(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("clients_in_timeout_table:${ctx.timed_count()}\r\nactive_clients:$n\r\ntotal_watched_keys:$watched\r\ntotal_blocking_keys:$waited\r\ntotal_blocking_keys_on_nokey:$any\r\n")
 }
 
-fn memory(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
-    b.push_str("# Memory\r\nused_memory:1048576\r\nused_memory_human:1.00M\r\nused_memory_rss:1048576\r\nused_memory_rss_human:1.00M\r\n")
-    b.push_str("used_memory_peak:1048576\r\nused_memory_peak_human:1.00M\r\nused_memory_overhead:0\r\nused_memory_startup:0\r\nused_memory_dataset:0\r\n")
-    b.push_str("maxmemory:${ctx.config_get(b"maxmemory") ?? "0"}\r\nmaxmemory_policy:${ctx.config_get(b"maxmemory-policy") ?? "noeviction"}\r\n")
-    b.push_str("mem_fragmentation_ratio:1.00\r\nmem_allocator:libc\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n")
-}
-
 fn persistence(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("# Persistence\r\n")
     push_zeros(mut b, "loading async_loading current_cow_peak current_cow_size current_cow_size_age")
@@ -111,7 +104,10 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     b.push_str("rejected_connections:${ctx.refused}\r\n")
     push_zeros(mut b, "sync_full sync_partial_ok sync_partial_err expired_subkeys expired_subkeys_active")
     b.push_str("expired_keys:${ctx.db.expired_keys}\r\nexpired_keys_active:0\r\nexpired_stale_perc:0.00\r\n")
-    push_zeros(mut b, "expired_time_cap_reached_count expire_cycle_cpu_milliseconds evicted_keys blessed_keys evicted_clients evicted_scripts total_eviction_exceeded_time current_eviction_exceeded_time")
+    push_zeros(mut b, "expired_time_cap_reached_count expire_cycle_cpu_milliseconds")
+    b.push_str("evicted_keys:${ctx.db.evicted}\r\nblessed_keys:${ctx.db.blessed}\r\nevicted_clients:0\r\nevicted_scripts:0\r\n")
+    let exceeded = if ctx.over_since == 0 { 0 } else { ctx.now_ms - ctx.over_since }
+    b.push_str("total_eviction_exceeded_time:${ctx.over_ms + exceeded}\r\ncurrent_eviction_exceeded_time:$exceeded\r\n")
     b.push_str("keyspace_hits:${ctx.keyspace_hits}\r\nkeyspace_misses:${ctx.keyspace_misses}\r\npubsub_channels:${ctx.topic_names(pulse.ctx.CHANNEL).len()}\r\n")
     b.push_str("pubsub_patterns:${ctx.topic_names(pulse.ctx.PATTERN).len()}\r\npubsubshard_channels:${ctx.topic_names(pulse.ctx.SHARD).len()}\r\n")
     push_zeros(mut b, "latest_fork_usec total_forks migrate_cached_sockets slave_expires_tracked_keys active_defrag_hits active_defrag_misses active_defrag_key_hits active_defrag_key_misses total_active_defrag_time current_active_defrag_time")
@@ -155,10 +151,10 @@ fn cpu(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     push_seconds(mut b, "used_cpu_user_main_thread", main.user)
 }
 
-fn keyspace(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
+fn keyspace(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx, now: i64) {
     b.push_str("# Keyspace\r\n")
     for i in 0..ctx.db.databases {
         let keys = ctx.db.db_len(i)
-        if keys > 0 { b.push_str("db$i:keys=$keys,expires=${ctx.db.db_volatile(i)},avg_ttl=0,subexpiry=0\r\n") }
+        if keys > 0 { b.push_str("db$i:keys=$keys,expires=${ctx.db.db_volatile(i)},avg_ttl=${ctx.db.average_ttl(i, now)},subexpiry=${ctx.db.db_hash_expires(i)}\r\n") }
     }
 }

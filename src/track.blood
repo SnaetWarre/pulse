@@ -47,6 +47,10 @@ pub struct Table {
     lengths: Vec<(u64, u64)> = []
     /// Some audience has a key to hear of.
     pub news: bool = false
+    /// While keys are evicted for a command of this client, 0 for none, it hears of them in `early`,
+    /// which goes out before the reply.
+    pub first: u64 = 0
+    pub early: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Keys that a client tracked and changed itself, `.None` for all. See `tell_own`.
     own: std.VecDeque<(pulse.ctx.Who, Option<Vec<u8>>)> = std.VecDeque.new()
 }
@@ -235,6 +239,15 @@ priv fn no_name(ctx: pulse.ctx.Ctx, slot: u64) -> std.bytes.Bytes {
 }
 
 priv fn send(mut ctx: pulse.ctx.Ctx, move to: Vec<Listener>, move what: std.bytes.Bytes) {
+    if ctx.track.first != 0 {
+        // Several clients can send theirs to the same one.
+        let others: Vec<Listener> = []
+        for l in to {
+            if l.sid == ctx.track.first { write(mut ctx.track.early, l.push, what.view_of()) } else { others.push(l) }
+        }
+        if others.len() == 0 { return }
+        to = move others
+    }
     ctx.db.news = true
     ctx.pushes.push_back(.Keys(Notice { to: move to, what: move what }))
 }
