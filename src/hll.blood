@@ -210,7 +210,6 @@ pub fn add(mut h: Vec<u8>, elem: [u8], max: u64) -> bool fails { Corrupt } {
 
 /// The same value with packed registers.
 pub fn pack(h: [u8]) -> Vec<u8> fails { Corrupt } {
-    if is_dense(h) { return h.to_vec() }
     let out: Vec<u8> = Vec.with_capacity(DENSE_LEN)
     out.push_bytes(h[0u64..HEADER])
     out[4] = 0u8

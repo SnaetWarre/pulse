@@ -91,8 +91,6 @@ test "empty set operations" {
     assert z.pop_max() is .None
     assert z.remove_range(0, 10).len() == 0
     assert z.check_invariants()
-    let r = z.remove_range(0, 10)
-    assert r.len() == 0
     assert z.bytes_used() >= 0
 }
 
@@ -118,7 +116,7 @@ test "insert, view, bounds, cursor and update on tree and small" {
     assert z.upper_bound_score(100.0) == z.len()
     let k = lower_model(ms.view_of(), mm, 5.0, b"zzz")
     assert z.lower_bound_key(5.0, b"zzz") == k
-    // Update every 7th member through the fast and the slow path.
+    // Update every second member through the fast and the slow path.
     let j: u64 = 0
     while j < 200 {
         let idx: u64 = j * 2
@@ -127,8 +125,6 @@ test "insert, view, bounds, cursor and update on tree and small" {
             let mv = copy_bytes(mem)
             let ns: f64 = if j % 2 == 0 { old + 0.25 } else { (j % 5).to_f64() }
             assert z.update(old, ns, mv.view_of())
-            let p: u64 = lower_model(ms.view_of(), mm, old, mv.view_of())
-            let _ = p
             let removed: bool = model_remove(mut ms, mut mm, old, mv.view_of())
             assert removed
             model_insert(mut ms, mut mm, ns, mv.view_of())
@@ -287,7 +283,6 @@ test "model-based random mixed operations with ties" (seed: u64) {
         let every: bool = (step % 17 == 0) || step + 1 == STEPS
         if every {
             check_against(z, ms.view_of(), mm)
-            assert z.len() == ms.len()
         }
         // spot-check bounds and ranks on duplicates/ties
         if z.len() > 0 && step % 7 == 0 {
@@ -310,7 +305,7 @@ test "equal scores, empty and binary members" {
     let i: u64 = 0
     while i < 350 {
         let s: f64 = -0.0
-        // Unique members with binary bytes, lengths around the inline boundary, and one empty.
+        // Unique members with binary bytes and different lengths, and one empty.
         let v: Vec<u8> = []
         if i == 0 {
             // empty member
@@ -340,16 +335,10 @@ test "equal scores, empty and binary members" {
         assert z.lower_bound_score(0.0) == 0
         assert z.lower_bound_score(-0.0) == 0
         assert z.upper_bound_score(0.0) == z.len()
-        assert z.lower_bound_member(v.view_of()) == pos
-        assert z.upper_bound_member(v.view_of()) == pos + 1
         assert z.check_invariants()
         i += 1
     }
     check_against(z, ms.view_of(), mm)
-    assert z.lower_bound_member(b"") == 0
-    assert z.upper_bound_member(b"") == 1
-    assert z.lower_bound_member(b"\x00") == 1
-    assert z.upper_bound_member(b"\x00") == 2
     // Remove everything in lexicographic order (ascending).
     let d: u64 = 0
     while d < 350 {

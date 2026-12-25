@@ -27,11 +27,7 @@
 ///   when the neighbouring keys still bracket it, otherwise removes and reinserts.
 /// - `len()`, `rank(score, member) -> Option<u64>`, `at(rank) -> Option<(f64, view [u8])>`.
 /// - `lower_bound_score(x)` / `upper_bound_score(x)`: first rank with score >= / > x.
-/// - `lower_bound_key(score, member)` / `upper_bound_key(score, member)`: first rank with
-///   `(score, member)` >= / > the given key (inclusive tie search at that score).
-/// - `lower_bound_member(member)` / `upper_bound_member(member)`: first rank with member >= / >
-///   `member` for lexicographic ranges, anchored at the smallest score (all scores equal in
-///   Redis's lex range commands).
+/// - `lower_bound_key(score, member)`: first rank with `(score, member)` >= the given key.
 /// - `cursor_at(rank) -> Option<Cursor>`; `cursor.value(z)`, `cursor.next(z)` returns the current
 ///   element and steps forward, `cursor.prev(z)` returns the current element and steps backward.
 /// - `remove_range(from, to) -> Vec<(f64, Vec<u8>)>` removes the half-open rank range and returns
@@ -44,7 +40,6 @@ priv const HALF: u64 = 16
 priv const SMALL_MAX: u64 = 128
 priv const DEMOTE: u64 = 64
 priv const NO_NODE: u32 = 0xffff_ffff
-priv const MAX_DEPTH: u64 = 32
 
 @derive(Copy)
 priv struct Child {
@@ -231,19 +226,9 @@ priv fn ensure_node_room(mut z: ZSet) {
 }
 
 priv fn alloc_node(mut z: ZSet, leaf: bool) -> u32 {
-    if z.free_nodes.len() > 0 {
-        if z.free_nodes.try_pop() is .Some(id) {
-            z.nodes[id].leaf = leaf
-            z.nodes[id].n = 0
-            z.nodes[id].count = 0
-            z.nodes[id].data_len = 0
-            z.nodes[id].prev = NO_NODE
-            z.nodes[id].next = NO_NODE
-            z.nodes[id].parent = NO_NODE
-            z.nodes[id].data.clear()
-            z.nodes[id].children.clear()
-            return id
-        }
+    if z.free_nodes.try_pop() is .Some(id) {
+        z.nodes[id].leaf = leaf
+        return id
     }
     ensure_node_room(mut z)
     let id: u32 = z.nodes.len().to_u32()
@@ -349,32 +334,6 @@ priv fn internal_pos(z: ZSet, id: u32, score: f64, member: [u8]) -> u64 {
 }
 
 @overflow(wrap)
-priv fn internal_pos_lower_score(z: ZSet, id: u32, score: f64) -> u64 {
-    let lo: u64 = 0
-    let raw: u64 = z.nodes[id].n.to_u64()
-    let hi: u64 = if raw > CAP { CAP } else { raw }
-    let sc: [f64] = z.nodes[id].scores
-    while lo < hi {
-        let mid: u64 = lo + (hi - lo) / 2
-        if sc[mid] >= score { hi = mid } else { lo = mid + 1 }
-    }
-    lo
-}
-
-@overflow(wrap)
-priv fn internal_pos_upper_score(z: ZSet, id: u32, score: f64) -> u64 {
-    let lo: u64 = 0
-    let raw: u64 = z.nodes[id].n.to_u64()
-    let hi: u64 = if raw > CAP { CAP } else { raw }
-    let sc: [f64] = z.nodes[id].scores
-    while lo < hi {
-        let mid: u64 = lo + (hi - lo) / 2
-        if sc[mid] > score { hi = mid } else { lo = mid + 1 }
-    }
-    lo
-}
-
-@overflow(wrap)
 priv fn node_insert_key(mut z: ZSet, id: u32, pos: u64, score: f64, member: [u8]) {
     let n: u64 = z.nodes[id].n.to_u64()
     let dlen: u64 = z.nodes[id].data_len.to_u64()
@@ -440,10 +399,6 @@ priv fn node_remove_key(mut z: ZSet, id: u32, pos: u64) {
 priv fn node_set_key(mut z: ZSet, id: u32, idx: u64, score: f64, member: [u8]) {
     node_remove_key(mut z, id, idx)
     node_insert_key(mut z, id, idx, score, member)
-}
-
-priv fn node_set_score(mut z: ZSet, id: u32, idx: u64, score: f64) {
-    z.nodes[id].scores[idx] = score
 }
 
 @overflow(wrap)
@@ -542,7 +497,6 @@ priv fn split_leaf(mut z: ZSet, id: u32, mut key_buf: Vec<u8>, mut data_buf: Vec
         z.nodes[right].offs[j] = z.nodes[id].offs[mid + j] - base.to_u32()
         j += 1
     }
-    z.nodes[right].data.clear()
     z.nodes[right].data.push_bytes(data_buf.view_of())
     z.nodes[right].n = rn.to_u16()
     z.nodes[right].data_len = data_buf.len().to_u32()
@@ -564,9 +518,7 @@ priv fn split_leaf(mut z: ZSet, id: u32, mut key_buf: Vec<u8>, mut data_buf: Vec
     if old_next != NO_NODE {
         z.nodes[old_next].prev = right
     }
-    if z.nodes[id].leaf {
-        z.nodes[id].count = mid.to_u32()
-    }
+    z.nodes[id].count = mid.to_u32()
     (right, prom_score)
 }
 
@@ -596,7 +548,6 @@ priv fn split_internal(mut z: ZSet, id: u32, mut key_buf: Vec<u8>, mut data_buf:
         z.nodes[right].offs[j] = z.nodes[id].offs[m + j] - base.to_u32()
         j += 1
     }
-    z.nodes[right].data.clear()
     z.nodes[right].data.push_bytes(data_buf.view_of())
     z.nodes[right].n = rkeys.to_u16()
     z.nodes[right].data_len = data_buf.len().to_u32()
@@ -883,7 +834,6 @@ pub fn ZSet.score_at(z: ZSet, rank: u64) -> Option<f64> {
 @overflow(wrap)
 pub fn ZSet.lower_bound_key(z: ZSet, score: f64, member: [u8]) -> u64 {
     if z.root == NO_NODE { return small_lower(z, score, member) }
-    if z.root == NO_NODE { return 0 }
     let acc: u64 = 0
     let id: u32 = z.root
     while !z.nodes[id].leaf {
@@ -896,32 +846,12 @@ pub fn ZSet.lower_bound_key(z: ZSet, score: f64, member: [u8]) -> u64 {
 }
 
 @overflow(wrap)
-pub fn ZSet.upper_bound_key(z: ZSet, score: f64, member: [u8]) -> u64 {
-    if z.root == NO_NODE {
-        let pos: u64 = small_lower(z, score, member)
-        if pos < z.small_scores.len() && small_cmp(z, pos, score, member) is .Equal {
-            return pos + 1
-        }
-        return pos
-    }
-    // First key strictly greater than (score, member): lower bound of (score, member) plus one
-    // when that key exists, which is just the position after equal keys.
-    let r: u64 = ZSet.lower_bound_key(z, score, member)
-    if r < ZSet.len(z) {
-        if z.at(r) is .Some(v) {
-            if key_cmp(v.0, v.1, score, member) is .Equal { return r + 1 }
-        }
-    }
-    r
-}
-
-@overflow(wrap)
 pub fn ZSet.lower_bound_score(z: ZSet, score: f64) -> u64 {
     if z.root == NO_NODE { return small_lower_score(z, score) }
     let acc: u64 = 0
     let id: u32 = z.root
     while !z.nodes[id].leaf {
-        let p: u64 = internal_pos_lower_score(z, id, score)
+        let p: u64 = node_leaf_lower_score(z, id, score)
         let kids: [Child] = z.nodes[id].children.view_of()
         acc += kids[p].before.to_u64()
         id = kids[p].id
@@ -935,26 +865,12 @@ pub fn ZSet.upper_bound_score(z: ZSet, score: f64) -> u64 {
     let acc: u64 = 0
     let id: u32 = z.root
     while !z.nodes[id].leaf {
-        let p: u64 = internal_pos_upper_score(z, id, score)
+        let p: u64 = node_leaf_upper_score(z, id, score)
         let kids: [Child] = z.nodes[id].children.view_of()
         acc += kids[p].before.to_u64()
         id = kids[p].id
     }
     acc + node_leaf_upper_score(z, id, score)
-}
-
-pub fn ZSet.lower_bound_member(z: ZSet, member: [u8]) -> u64 {
-    let n: u64 = ZSet.len(z)
-    if n == 0 { return 0 }
-    let s: f64 = ZSet.score_at(z, 0) ?? 0.0
-    lower_bound_key(z, s, member)
-}
-
-pub fn ZSet.upper_bound_member(z: ZSet, member: [u8]) -> u64 {
-    let n: u64 = ZSet.len(z)
-    if n == 0 { return 0 }
-    let s: f64 = ZSet.score_at(z, 0) ?? 0.0
-    upper_bound_key(z, s, member)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1113,13 +1029,13 @@ pub fn ZSet.update(mut z: ZSet, old: f64, new: f64, member: [u8]) -> bool {
         }
     }
     if left_ok && right_ok {
-        node_set_score(mut z, leaf, pos, new)
+        z.nodes[leaf].scores[pos] = new
         if pos == 0 && !(score_cmp(old, new) is .Equal) {
             let lvl: u64 = depth - 1
             while lvl > 0 {
                 let ci: u64 = pidx[lvl - 1].to_u64()
                 if ci > 0 {
-                    node_set_score(mut z, pnodes[lvl - 1], ci - 1, new)
+                    z.nodes[pnodes[lvl - 1]].scores[ci - 1] = new
                     break
                 }
                 lvl -= 1

@@ -35,8 +35,8 @@ test "geo distance and geohash" {
 test "geo shapes" {
     let center = Point { lon: 0.0, lat: 60.0 }
     let p = Point { lon: 2.05, lat: 61.0 }
-    assert in_box(p, center, 222640.0, 222640.0, .Meters)
-    assert !in_box(p, center, 200000.0, 222640.0, .Meters)
+    assert in_box(p, center, 222640.0, 222640.0)
+    assert !in_box(p, center, 200000.0, 222640.0)
     let q = Point { lon: 0.7, lat: 0.7 }
     assert in_radius(q, Point { lon: 0.0, lat: 0.0 }, 111320.0, .Meters)
     assert !in_radius(Point { lon: 0.8, lat: 0.8 }, Point { lon: 0.0, lat: 0.0 }, 111320.0, .Meters)
@@ -52,7 +52,7 @@ test "geo shapes" {
 
 test "geo ranges cover box points" {
     let center = Point { lon: 92.13535631768445, lat: 30.35976009871635 }
-    let r = box_rect(center, 56.429668700240484, 76.27951594766286, .Miles)
+    let r = box_rect(center, 56.429668700240484 * unit_factor(.Miles), 76.27951594766286 * unit_factor(.Miles))
     assert r.min_lon < 92.3 && r.max_lon > 92.3 && r.min_lat < 30.0 && r.max_lat > 30.0
     let rs = ranges(r)
     assert rs.len() > 0u64

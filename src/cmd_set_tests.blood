@@ -52,11 +52,6 @@ priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std
     assert std.bytes.eq(got.view_of(), want)
 }
 
-priv fn starts(got: [u8], prefix: [u8]) -> bool {
-    if got.len() < prefix.len() { return false }
-    got[0..prefix.len()].eq(prefix)
-}
-
 priv fn contains(got: [u8], needle: [u8]) -> bool {
     if needle.len() == 0u64 { return true }
     if needle.len() > got.len() { return false }
@@ -175,11 +170,11 @@ test "spop and srandmember counts, randomness and journal" {
     assert (if pop_a { 1u64 } else { 0u64 } + (if pop_b { 1u64 } else { 0u64 }) + (if pop_c { 1u64 } else { 0u64 })) >= 2u64
     // SPOP count takes distinct members and removes them.
     let two = run(mut db, rq(["SPOP", "s", "2"]), 1000)
-    assert starts(two.view_of(), b"*2\r\n")
+    assert two.view_of().starts_with(b"*2\r\n")
     expect(mut db, rq(["SCARD", "s"]), 1000, b":1\r\n")
     expect(mut db, rq(["SADD", "p", "x", "y"]), 1000, b":2\r\n")
     let both = run(mut db, rq(["SPOP", "p", "10"]), 1000)
-    assert starts(both.view_of(), b"*2\r\n")
+    assert both.view_of().starts_with(b"*2\r\n")
     expect(mut db, rq(["EXISTS", "p"]), 1000, b":0\r\n")
     // Journal records SREM/DEL for SPOP.
     let db2 = fresh_db()
@@ -325,7 +320,7 @@ test "member expiry ttl persist and conditions" {
     expect(mut db, rq(["SPEXPIRETIME", "abs", "MEMBERS", "1", "a"]), 1000, b"*1\r\n:3000\r\n")
     expect(mut db, rq(["SPEXPIRE", "abs", "500", "MEMBERS", "1", "b"]), 1000, b"*1\r\n:1\r\n")
     expect(mut db, rq(["SPTTL", "abs", "MEMBERS", "1", "b"]), 1000, b"*1\r\n:500\r\n")
-    // TTLs use seconds ceilings; absolute expiretime is floored.
+    // TTLs use seconds ceilings; absolute expiretime rounds up too.
     expect(mut db, rq(["SADDEX", "t", "PX", "1500", "MEMBERS", "1", "x"]), 1000, b":1\r\n")
     expect(mut db, rq(["STTL", "t", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:2\r\n")
     expect(mut db, rq(["SPTTL", "t", "MEMBERS", "1", "x"]), 1000, b"*1\r\n:1500\r\n")
@@ -460,8 +455,7 @@ test "smove expired destination keeps other keys" {
                 expect(mut db, rq(["SADDEX", "dst", "PX", "40", "MEMBERS", "1", "e"]), 1000, b":1\r\n")
                 let j: u64 = 0
                 while j < fillers {
-                    let kname = if j == 0u64 { "f0" } else if j == 1u64 { "f1" } else { "f2" }
-                    expect(mut db, rq(["SET", kname, "v"]), 1000, b"+OK\r\n")
+                    expect(mut db, rq(["SET", "f$j", "v"]), 1000, b"+OK\r\n")
                     j += 1u64
                 }
                 expect(mut db, rq(["SADD", "src", "only"]), 1000, b":1\r\n")
@@ -469,8 +463,7 @@ test "smove expired destination keeps other keys" {
                 expect(mut db, rq(["SADD", "src", "only"]), 1000, b":1\r\n")
                 let j: u64 = 0
                 while j < fillers {
-                    let kname = if j == 0u64 { "f0" } else if j == 1u64 { "f1" } else { "f2" }
-                    expect(mut db, rq(["SET", kname, "v"]), 1000, b"+OK\r\n")
+                    expect(mut db, rq(["SET", "f$j", "v"]), 1000, b"+OK\r\n")
                     j += 1u64
                 }
                 expect(mut db, rq(["SADDEX", "dst", "PX", "40", "MEMBERS", "1", "e"]), 1000, b":1\r\n")
@@ -480,8 +473,7 @@ test "smove expired destination keeps other keys" {
             expect(mut db, rq(["EXISTS", "src"]), 1200, b":0\r\n")
             let j2: u64 = 0
             while j2 < fillers {
-                let kname = if j2 == 0u64 { "f0" } else if j2 == 1u64 { "f1" } else { "f2" }
-                expect(mut db, rq(["GET", kname]), 1200, b"$1\r\nv\r\n")
+                expect(mut db, rq(["GET", "f$j2"]), 1200, b"$1\r\nv\r\n")
                 j2 += 1u64
             }
             fillers += 1u64

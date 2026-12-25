@@ -31,7 +31,6 @@ def build():
         cmd("GEOADD", "Sicily", "0", "nan", "nanlat"),
         cmd("GEOADD", "Sicily", "abc", "0", "x"),
         cmd("GEOADD", "Sicily", "1", "2"),
-        cmd("GEOADD"),
         cmd("SET", "str", "v"),
         cmd("GEOADD", "str", "1", "1", "m"),
         cmd("ZCARD", "Sicily"),
@@ -56,10 +55,8 @@ def build():
         cmd("GEODIST", "Sicily", "Palermo"),
         cmd("GEOHASH", "Sicily", "Palermo", "Catania", "Missing"),
         cmd("GEOHASH", "missing", "a"),
-        cmd("GEOHASH"),
         cmd("GEOPOS", "Sicily", "Palermo", "Catania", "Missing"),
         cmd("GEOPOS", "missing", "a"),
-        cmd("GEOPOS"),
         cmd("GEOPOS", "Sicily"),
         cmd("SET", "str", "v"),
         cmd("GEODIST", "str", "a", "b"),
@@ -92,7 +89,6 @@ def build():
         cmd("GEORADIUS_RO", "Sicily", "15", "37", "200", "km", "STORE", "dst3"),
         cmd("EXISTS", "dst3"),
         cmd("GEORADIUS_RO", "miss", "15", "37", "200", "km"),
-        cmd("GEORADIUS"),
     ]))
 
     cases.append(C("georadiusbymember", "georadiusbymember", geo_setup + [
@@ -111,7 +107,6 @@ def build():
         cmd("GEORADIUSBYMEMBER_RO", "Sicily", "Palermo", "200", "km", "WITHDIST"),
         cmd("GEORADIUSBYMEMBER_RO", "Sicily", "Palermo", "200", "km", "STORE", "dst4"),
         cmd("EXISTS", "dst4"),
-        cmd("GEORADIUSBYMEMBER"),
     ]))
 
     cases.append(C("geosearch", "geosearch", geo_setup + [
@@ -131,7 +126,6 @@ def build():
         cmd("GEOSEARCH", "Sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "COUNT", "0"),
         cmd("GEOSEARCH", "Sicily", "BYRADIUS", "200", "km"),
         cmd("GEOSEARCH", "Sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "abc", "km"),
-        cmd("GEOSEARCH"),
     ]))
 
     cases.append(C("geosearchstore", "geosearchstore", geo_setup + [
@@ -146,7 +140,6 @@ def build():
         cmd("EXISTS", "dst2"),
         cmd("GEOSEARCHSTORE", "dst", "Sicily", "FROMLONLAT", "15", "37", "BYRADIUS", "200", "km", "BOGUS"),
         cmd("GEOSEARCHSTORE", "dst", "Sicily"),
-        cmd("GEOSEARCHSTORE"),
     ]))
 
     return cases

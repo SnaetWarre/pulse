@@ -1172,21 +1172,6 @@ class _Clients:
             pass
 
 
-def _parse_keys(raw):
-    node = harness.parse_resp(raw)
-    tag, val = node
-    if val is None:
-        return []
-    if tag == b"%":
-        return [k[1] for k, _ in val if k[0] == b"$" and k[1] is not None]
-    items = val if tag in (b"*", b"~") else []
-    out = []
-    for it in items:
-        if it[0] == b"$" and it[1] is not None:
-            out.append(it[1])
-    return out
-
-
 def _parse_bulk_array(raw):
     node = harness.parse_resp(raw)
     if node[0] in (b"*", b"~") and node[1] is not None:
@@ -1206,20 +1191,14 @@ def _snapshot(worker, resp_ver, history):
                 "dump mismatch at KEYS *", history=history,
                 target_reply=rt, reference_reply=rr, diff=detail,
                 comparator="unordered")
-        keys_t = sorted(_parse_keys(rt))
-        keys_r = sorted(_parse_keys(rr))
-        if keys_t != keys_r:
-            raise CaseFailure(
-                "dump key set mismatch", history=history,
-                target_reply=rt, reference_reply=rr,
-                diff=f"target keys {keys_t!r} reference keys {keys_r!r}")
+        keys = sorted(_parse_bulk_array(rt))
         rt, rr = cs.send_both(("DBSIZE",))
         if rt != rr:
             raise CaseFailure(
                 "dump mismatch at DBSIZE", history=history,
                 target_reply=rt, reference_reply=rr,
                 diff=harness.first_diff(rt, rr))
-        for key in keys_t:
+        for key in keys:
             history.append(f"dump {harness._display_arg(key)}")
             args = ("TYPE", key)
             rt, rr = cs.send_both(args)

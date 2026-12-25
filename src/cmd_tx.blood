@@ -74,11 +74,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         return .Continue
     }
     let queue = std.mem.take(mut ses.multi_queue)
-    ses.multi = false
-    ses.multi_error = false
-    ses.multi_writes = false
-    ses.multi_grows = false
-    ctx.remove_watches(ses.slot)
+    abandon(mut ctx, mut ses)
     let n = queue.len()
     pulse.resp.array(mut out, n)
     // CLIENT REPLY can be one of the commands, so each reply is for the mode at that moment.

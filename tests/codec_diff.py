@@ -4,6 +4,7 @@
 Builds the small line driver in tools/codecs.blood in a throw-away package, starts
 private redis-server instances, generates thousands of randomized inputs per
 module, and compares the tool's answers with the reference server's behaviour.
+The bit commands have no codec, so those go to a running Pulse (--pulse).
 """
 
 import argparse
@@ -19,7 +20,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULES = ["dict", "wide", "pack", "num", "glob", "crc", "sha1", "hll", "geo", "bits", "lzf", "stream", "stream_dump", "rdb"]
+MODULES = ["dict", "wide", "pack", "num", "glob", "crc", "sha1", "hll", "geo", "lzf", "stream", "stream_dump", "rdb"]
 REDIS_VERSION_BYTES = b"\x11\x00"  # RDB v17
 
 
@@ -162,7 +163,17 @@ class ServerManager:
                 "--cluster-config-file", "nodes.conf",
                 "--cluster-bus-port-protected-mode", "no",
             ]
-        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return port, directory, self.launch(args, port, log)
+
+    def start_pulse(self, binary):
+        port = free_port()
+        log = self.tmpdir / "pulse.log"
+        self.launch([binary, "--host", "127.0.0.1", "--port", str(port)], port, log)
+        return port
+
+    def launch(self, args, port, log):
+        with open(log, "ab") as out:
+            proc = subprocess.Popen(args, stdout=out, stderr=out)
         self.procs.append(proc)
         deadline = time.time() + 8.0
         last_err = None
@@ -173,17 +184,17 @@ class ServerManager:
                     text = log.read_text(errors="replace")[-2000:]
                 except OSError:
                     pass
-                raise RuntimeError(f"redis-server exited with {proc.returncode}\n{text}")
+                raise RuntimeError(f"{args[0]} exited with {proc.returncode}\n{text}")
             try:
                 c = Redis(port, timeout=0.5)
                 c.cmd("PING")
                 c.close()
-                return port, directory, proc
+                return proc
             except Exception as e:
                 last_err = e
                 time.sleep(0.03)
         proc.terminate()
-        raise RuntimeError(f"redis-server did not become ready: {last_err}")
+        raise RuntimeError(f"{args[0]} did not become ready: {last_err}")
 
     def stop(self, proc):
         if proc is None:
@@ -1109,199 +1120,81 @@ def diff_geo(tool, r, results):
 # bits
 
 
-def diff_bits(tool, r, results):
-    r.cmd("FLUSHDB")
-    random.seed(2028)
-    rng = random
+def diff_bits(r, pulse, results):
+    """Bit commands on random strings, sent to Redis and to a Pulse server."""
+    rng = random.Random(2028)
 
-    # popcount
-    cases = [bytes(rng.randrange(256) for _ in range(rng.randint(0, 64))) for _ in range(500)]
-    out = tool.run(["bits\tpopcount\t" + d.hex() for d in cases])
-    mism = 0
-    examples = []
-    for d, got in zip(cases, out):
-        want = "ok " + str(sum(bin(b).count("1") for b in d))
-        if got != want:
-            mism += 1
-            if len(examples) < 6:
-                examples.append(f"len={len(d)} want={want} got={got}")
-    for e in examples:
-        print("  bits mismatch:", e)
-    results.record("bits", "popcount", len(cases), mism)
-
-    # BITCOUNT ranges
-    lines, refs = [], []
-    for _ in range(1500):
-        d = bytes(rng.randrange(256) for _ in range(rng.randint(0, 12)))
-        bm = rng.choice([0, 1])
-        st = rng.randint(-20, 25)
-        en = rng.randint(-20, 25)
-        r.cmd("DEL", "k")
-        r.cmd("SET", "k", d)
-        ref = r.cmd("BITCOUNT", "k", str(st), str(en), "BIT" if bm else "BYTE")
-        refs.append((d, st, en, bm, ref))
-        lines.append("bits\tbitcount\t" + d.hex() + "\t" + f"{st},{en},{bm}")
-    out = tool.run(lines)
-    mism = 0
-    examples = []
-    for (d, st, en, bm, ref), got in zip(refs, out):
-        if got != "ok " + str(ref):
-            mism += 1
-            if len(examples) < 8:
-                examples.append(f"{d.hex()} {st},{en},{bm} ref={ref} got={got}")
-    for e in examples:
-        print("  bits mismatch:", e)
-    results.record("bits", "BITCOUNT", len(refs), mism)
-
-    # BITPOS arities
-    lines, refs = [], []
-    for _ in range(1500):
-        d = bytes(rng.randrange(256) for _ in range(rng.randint(0, 12)))
-        bit = rng.choice([0, 1])
-        bm = rng.choice([0, 1])
-        kind = rng.randrange(4)
-        if kind == 0:
-            st = 0; en = -1; eg = 0; bmarg = 0; unit_arg = None
-        elif kind == 1:
-            st = rng.randint(-15, 20); en = -1; eg = 0; bmarg = 0; unit_arg = None
-        elif kind == 2:
-            st = rng.randint(-15, 20); en = rng.randint(-15, 20); eg = 1; bmarg = 0; unit_arg = None
-        else:
-            st = rng.randint(-15, 20); en = rng.randint(-15, 20); eg = 1; bmarg = bm
-            unit_arg = "BIT" if bm else "BYTE"
-        refargs = ["BITPOS", "k", str(bit)]
-        if kind >= 1:
-            refargs.append(str(st))
-        if kind >= 2:
-            refargs.append(str(en))
-        if kind >= 3:
-            refargs.append(unit_arg)
-        r.cmd("DEL", "k")
-        r.cmd("SET", "k", d)
-        try:
-            res = r.cmd(*refargs)
-        except RedisError as e:
-            res = "ERR:" + e.msg
-        refs.append((d, bit, st, en, eg, bmarg, res, " ".join(refargs)))
-        lines.append("bits\tbitpos\t" + d.hex() + "\t" + f"{bit},{st},{en},{eg},{bmarg}")
-    out = tool.run(lines)
-    mism = 0
-    examples = []
-    for (d, bit, st, en, eg, bmarg, res, cmd), got in zip(refs, out):
-        if got != "ok " + str(res):
-            mism += 1
-            if len(examples) < 8:
-                examples.append(f"{cmd} {d.hex()} ref={res} got={got}")
-    for e in examples:
-        print("  bits mismatch:", e)
-    results.record("bits", "BITPOS", len(refs), mism)
-
-    # BITOP including new Redis 8 operations
-    ops = ["and", "or", "xor", "not", "diff", "diff1", "andor", "one"]
-    lines, refs = [], []
-    for _ in range(1000):
-        op = rng.choice(ops)
-        n = 1 if op == "not" else (rng.randint(2, 4) if op in ("diff", "diff1", "andor") else rng.randint(1, 4))
-        srcs = []
-        for j in range(n):
-            ln = rng.choice([0, 0, 1, 2, 7, 8, 9, 15, 16, 17, 31])
-            srcs.append(bytes(rng.randrange(256) for _ in range(ln)))
-        keys = []
-        for j, d in enumerate(srcs):
-            k = "s%d" % j
-            keys.append(k)
-            r.cmd("DEL", k)
-            if d != b"" or rng.random() < 0.5:
-                r.cmd("SET", k, d)
-        r.cmd("DEL", "dest")
-        try:
-            r.cmd("BITOP", op.upper(), "dest", *keys)
-            refd = r.cmd("GET", "dest")
-        except RedisError as e:
-            refd = None
-        refs.append((op, srcs, refd))
-        tok = lambda d: d.hex() if d else "-"
-        lines.append("bits\tbitop\t" + op + "\t" + ",".join(tok(d) for d in srcs))
-    out = tool.run(lines)
-    mism = 0
-    examples = []
-    for (op, srcs, ref), got in zip(refs, out):
-        want = "ok " + (ref.hex() if ref is not None else "")
-        if got != want:
-            mism += 1
-            if len(examples) < 8:
-                examples.append(f"{op} {[d.hex() for d in srcs]} ref={ref.hex() if ref is not None else None} got={got[:60]}")
-    for e in examples:
-        print("  bits mismatch:", e)
-    results.record("bits", "BITOP", len(refs), mism)
-
-    # BITFIELD GET/SET/INCRBY and overflow policies
-    lines, refs = [], []
-    for _ in range(2500):
-        signed = rng.choice([0, 1])
-        width = rng.randint(1, 64 if signed else 63)
-        off = rng.choice([0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 40, 63, 64, 100, 127, 128, 200]) if rng.random() < .8 else rng.randint(0, 300)
-        data = bytes(rng.randrange(256) for _ in range(rng.randint(0, 10)))
-        kind = rng.choice(["get", "set", "incr"])
-        if kind == "get":
-            r.cmd("DEL", "k")
-            r.cmd("SET", "k", data)
+    def both(*cmd):
+        out = []
+        for c in (r, pulse):
             try:
-                res = r.cmd("BITFIELD", "k", "GET", ("i" if signed else "u") + str(width), str(off))[0]
+                out.append(c.cmd(*cmd))
             except RedisError as e:
-                res = "ERR:" + e.msg
-            refs.append(("get", data, signed, width, off, None, None, res, None))
-            lines.append(f"bits\tbf_get\t{data.hex()}\t{off},{width},{signed}")
+                out.append("ERR:" + e.msg)
+        return out
+
+    def compare(suite, count, make):
+        mism = 0
+        for _ in range(count):
+            values, cmd, read = make()
+            for key, data in values.items():
+                both("SET", key, data)
+            replies = [both(*cmd)]
+            if read:
+                replies.append(both("GET", read))
+            if any(ref != got for ref, got in replies):
+                mism += 1
+                if mism <= 8:
+                    print("  bits mismatch:", {k: v.hex() for k, v in values.items()}, " ".join(cmd), replies)
+            both("DEL", *values, "dest")
+        results.record("bits", suite, count, mism)
+
+    def data(most):
+        return bytes(rng.randrange(256) for _ in range(rng.randint(0, most)))
+
+    def bitcount():
+        return {"k": data(64)}, ("BITCOUNT", "k"), None
+
+    def bitcount_range():
+        return {"k": data(12)}, ("BITCOUNT", "k", str(rng.randint(-20, 25)), str(rng.randint(-20, 25)),
+                                 rng.choice(["BIT", "BYTE"])), None
+
+    def bitpos():
+        cmd = ["BITPOS", "k", rng.choice("01"), str(rng.randint(-15, 20)), str(rng.randint(-15, 20)),
+               rng.choice(["BIT", "BYTE"])]
+        return {"k": data(12)}, cmd[:rng.randint(3, 6)], None
+
+    def bitop():
+        op = rng.choice(["AND", "OR", "XOR", "NOT", "DIFF", "DIFF1", "ANDOR", "ONE"])
+        n = 1 if op == "NOT" else rng.randint(2 if op in ("DIFF", "DIFF1", "ANDOR") else 1, 4)
+        keys = ["s%d" % i for i in range(n)]
+        values = {}
+        for key in keys:
+            d = bytes(rng.randrange(256) for _ in range(rng.choice([0, 0, 1, 2, 7, 8, 9, 15, 16, 17, 31])))
+            if d or rng.random() < 0.5:
+                values[key] = d
+        return values, ("BITOP", op, "dest", *keys), "dest"
+
+    def bitfield():
+        signed = rng.random() < 0.5
+        kind = ("i" if signed else "u") + str(rng.randint(1, 64 if signed else 63))
+        off = str(rng.choice([0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 40, 63, 64, 100, 127, 128, 200])
+                  if rng.random() < .8 else rng.randint(0, 300))
+        op = rng.choice(["GET", "SET", "INCRBY"])
+        cmd = ["BITFIELD", "k"]
+        if op == "GET":
+            cmd += [op, kind, off]
         else:
-            ov = rng.choice(["WRAP", "SAT", "FAIL"])
             val = rng.choice([rng.randint(-2**63, 2**63 - 1), rng.randint(-300, 300),
                               rng.choice([-1, 0, 1, 2**63 - 1, -2**63])])
-            r.cmd("DEL", "k")
-            r.cmd("SET", "k", data)
-            try:
-                res = r.cmd("BITFIELD", "k", "OVERFLOW", ov,
-                            "SET" if kind == "set" else "INCRBY",
-                            ("i" if signed else "u") + str(width), str(off), str(val))[0]
-                newd = r.cmd("GET", "k")
-            except RedisError as e:
-                res = "ERR:" + e.msg
-                newd = b""
-            refs.append((kind, data, signed, width, off, val, ov, res, newd if newd is not None else b""))
-            lines.append(f"bits\tbf_{kind}\t{data.hex()}\t{off},{width},{signed},{val},{ov.lower()}")
-    out = tool.run(lines)
-    mism = 0
-    examples = []
-    for ref, got in zip(refs, out):
-        kind, data, sgn, w, off, val, ov, res, newd = ref
-        if newd is None:
-            want = "ok " + (("nil" if res is None else str(res)) + (" " + newd.hex() if newd is not None else ""))
-            if got != want:
-                mism += 1
-                if len(examples) < 8:
-                    examples.append(f"{kind} data={data.hex()} i={sgn} w={w} off={off} val={val} ov={ov} ref={res} got={got[:60]}")
-        elif kind == "get":
-            want = "ok " + str(res)
-            if got != want:
-                mism += 1
-                if len(examples) < 8:
-                    examples.append(f"get data={data.hex()} i={sgn} w={w} off={off} ref={res} got={got[:60]}")
-        else:
-            if isinstance(res, str) and res.startswith("ERR:"):
-                want = "err"
-                g = got.split(" ", 1)[0]
-                if g != "err":
-                    mism += 1
-                    if len(examples) < 8:
-                        examples.append(f"{kind} ref={res} got={got[:60]}")
-                continue
-            want = "ok " + ("nil" if res is None else str(res)) + " " + newd.hex()
-            if got != want:
-                mism += 1
-                if len(examples) < 8:
-                    examples.append(f"{kind} data={data.hex()} i={sgn} w={w} off={off} val={val} ov={ov} ref={res},{newd.hex()} got={got[:70]}")
-    for e in examples:
-        print("  bits mismatch:", e)
-    results.record("bits", "BITFIELD", len(refs), mism)
+            cmd += ["OVERFLOW", rng.choice(["WRAP", "SAT", "FAIL"]), op, kind, off, str(val)]
+        return {"k": data(10)}, cmd, "k"
+
+    compare("BITCOUNT of all", 500, bitcount)
+    compare("BITCOUNT", 1500, bitcount_range)
+    compare("BITPOS", 1500, bitpos)
+    compare("BITOP", 1000, bitop)
+    compare("BITFIELD", 2500, bitfield)
 
 
 # ---------------------------------------------------------------------------
@@ -2095,12 +1988,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--redis-server", default=None,
                     help="redis-server binary (default: REDIS_SERVER/REDIS8/PATH)")
+    ap.add_argument("--pulse", default=None, help="Pulse binary, which bits compares")
     ap.add_argument("--blood", default=None, help="blood compiler (default: BLOOD/PATH)")
     ap.add_argument("--tool", default=None, help="prebuilt codecs tool (skips the blood build)")
     ap.add_argument("--seed", type=int, default=0, help="reserved; suites use fixed seeds")
     ap.add_argument("--only", default=None, help="comma list: num,glob,crc,hll,geo,bits,lzf,rdb_values,rdb_legacy,rdb_file")
     args = ap.parse_args()
     _ = args.seed
+
+    only = set(args.only.split(",")) if args.only else None
+    if args.pulse is None and (only is None or "bits" in only):
+        ap.error("bits needs --pulse")
 
     redis_server = args.redis_server or find_program("redis-server", ("REDIS_SERVER", "REDIS8"))
     blood = args.blood or find_program("blood", ("BLOOD",))
@@ -2116,7 +2014,6 @@ def main():
         tool = Tool(tool_path)
         port, main_dir, main_proc = servers.start()
         r = Redis(port)
-        only = set(args.only.split(",")) if args.only else None
         def want(name):
             return only is None or name in only or (name.startswith("rdb_") and "rdb" in only)
         try:
@@ -2131,7 +2028,9 @@ def main():
             if want("geo"):
                 diff_geo(tool, r, results)
             if want("bits"):
-                diff_bits(tool, r, results)
+                pulse = Redis(servers.start_pulse(args.pulse))
+                diff_bits(r, pulse, results)
+                pulse.close()
             if want("lzf"):
                 diff_lzf(tool, r, results)
             if want("rdb_values"):

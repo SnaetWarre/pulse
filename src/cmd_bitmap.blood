@@ -1,16 +1,13 @@
 /// Bitmap commands.
 namespace pulse.cmd_bitmap
 
-priv const MSG_TOO_LONG: str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)"
 priv const MSG_BIT_OFFSET: str = "ERR bit offset is not an integer or out of range"
 priv const MSG_BIT_VALUE: str = "ERR bit is not an integer or out of range"
 priv const MSG_BF_TYPE: str = "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is."
 priv const MSG_BF_OVERFLOW: str = "ERR Invalid OVERFLOW type specified"
 
-fn max_bulk(ctx: pulse.ctx.Ctx) -> u64 { ctx.max_bulk_len }
-
 fn max_bits_kv(ctx: pulse.ctx.Ctx) -> (u64, u64) {
-    let m = max_bulk(ctx)
+    let m = ctx.max_bulk_len
     let bits = try { m.checked_mul(8u64)? } catch { std.Overflow { .. } => std.u64.MAX }
     (m, bits)
 }
@@ -168,33 +165,6 @@ fn setbit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     .Continue
 }
 
-fn count_all_bits(v: [u8]) -> u64 {
-    let n = v.len()
-    let idx: u64 = 0u64
-    let sum: u64 = 0u64
-    while idx + 64u64 <= n {
-        let w0 = std.bytes.load_u64_le(v, idx).popcount()
-        let w1 = std.bytes.load_u64_le(v, idx + 8u64).popcount()
-        let w2 = std.bytes.load_u64_le(v, idx + 16u64).popcount()
-        let w3 = std.bytes.load_u64_le(v, idx + 24u64).popcount()
-        let w4 = std.bytes.load_u64_le(v, idx + 32u64).popcount()
-        let w5 = std.bytes.load_u64_le(v, idx + 40u64).popcount()
-        let w6 = std.bytes.load_u64_le(v, idx + 48u64).popcount()
-        let w7 = std.bytes.load_u64_le(v, idx + 56u64).popcount()
-        sum += w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7
-        idx += 64u64
-    }
-    while idx + 8u64 <= n {
-        sum += std.bytes.load_u64_le(v, idx).popcount()
-        idx += 8u64
-    }
-    while idx < n {
-        sum += v[idx].popcount().to_u64()
-        idx += 1u64
-    }
-    sum
-}
-
 fn bitcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     if argc != 2u64 && argc != 4u64 && argc != 5u64 { return pulse.cmd.reply_syntax(mut out) }
@@ -224,7 +194,7 @@ fn bitcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let v = maybe ?? []
     let len = v.len()
     if argc == 2u64 {
-        let total: u64 = count_all_bits(v)
+        let total: u64 = count_bits(v, 0u64, len * 8u64)
         pulse.resp.integer(mut out, total.to_i64())
         return .Continue
     }
@@ -347,7 +317,6 @@ fn bitpos(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
 // BITOP
 
 fn apply_and(mut res: Vec<u8>, v: [u8], max: u64) {
-    let i: u64 = 0u64
     let idx = 0u64
     while idx + 8u64 <= v.len() && idx + 8u64 <= max {
         let w = std.bytes.load_u64_le(res, idx) & std.bytes.load_u64_le(v, idx)
@@ -362,11 +331,9 @@ fn apply_and(mut res: Vec<u8>, v: [u8], max: u64) {
         res[idx] = 0u8
         idx += 1u64
     }
-    let _ = i
 }
 
 fn apply_or(mut res: Vec<u8>, v: [u8], max: u64) {
-    let idx: u64 = 0u64
     let at = 0u64
     while at + 8u64 <= v.len() && at + 8u64 <= max {
         let w = std.bytes.load_u64_le(res, at) | std.bytes.load_u64_le(v, at)
@@ -377,7 +344,6 @@ fn apply_or(mut res: Vec<u8>, v: [u8], max: u64) {
         res[at] = res[at] | v[at]
         at += 1u64
     }
-    let _ = (idx, max)
 }
 
 fn apply_xor(mut res: Vec<u8>, v: [u8], max: u64) {
@@ -389,6 +355,18 @@ fn apply_xor(mut res: Vec<u8>, v: [u8], max: u64) {
     }
     while at < v.len() && at < max {
         res[at] = res[at] ^ v[at]
+        at += 1u64
+    }
+}
+
+fn apply_and_not(mut res: Vec<u8>, v: [u8]) {
+    let at = 0u64
+    while at + 8u64 <= v.len() {
+        res.put_u64_le(at, std.bytes.load_u64_le(res, at) & (~std.bytes.load_u64_le(v, at)))
+        at += 8u64
+    }
+    while at < v.len() {
+        res[at] = res[at] & (~v[at])
         at += 1u64
     }
 }
@@ -451,7 +429,6 @@ fn bitop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         let s: u64 = 0u64
         while s < nsrc {
             if ctx.db.get(p.arg(buf, 3u64 + s), now)? is .Some(v) {
-                let at: u64 = 0u64
                 let p1 = 0u64
                 while p1 + 8u64 <= v.len() {
                     let ow = std.bytes.load_u64_le(res, p1)
@@ -467,7 +444,6 @@ fn bitop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
                     res[p1] = res[p1] ^ b
                     p1 += 1u64
                 }
-                let _ = at
             }
             s += 1u64
         }
@@ -499,18 +475,7 @@ fn bitop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         let s: u64 = 1u64
         while s < nsrc {
             if ctx.db.get(p.arg(buf, 3u64 + s), now)? is .Some(v) {
-                let at: u64 = 0u64
-                let p1 = 0u64
-                while p1 + 8u64 <= v.len() {
-                    let rw = std.bytes.load_u64_le(res, p1) & (~std.bytes.load_u64_le(v, p1))
-                    res.put_u64_le(p1, rw)
-                    p1 += 8u64
-                }
-                while p1 < v.len() {
-                    res[p1] = res[p1] & (~v[p1])
-                    p1 += 1u64
-                }
-                let _ = at
+                apply_and_not(mut res, v)
             }
             s += 1u64
         }
@@ -524,16 +489,7 @@ fn bitop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
             s += 1u64
         }
         if ctx.db.get(p.arg(buf, 3), now)? is .Some(v) {
-            let p1 = 0u64
-            while p1 + 8u64 <= v.len() {
-                let rw = std.bytes.load_u64_le(res, p1) & (~std.bytes.load_u64_le(v, p1))
-                res.put_u64_le(p1, rw)
-                p1 += 8u64
-            }
-            while p1 < v.len() {
-                res[p1] = res[p1] & (~v[p1])
-                p1 += 1u64
-            }
+            apply_and_not(mut res, v)
         }
     } else if op == 7u8 {
         // ANDOR: first & OR(rest)
@@ -544,21 +500,7 @@ fn bitop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
             }
             s += 1u64
         }
-        let first: [u8] = if ctx.db.get(p.arg(buf, 3), now)? is .Some(v) { v } else { [] }
-        let p1 = 0u64
-        while p1 + 8u64 <= first.len() {
-            let rw = std.bytes.load_u64_le(res, p1) & std.bytes.load_u64_le(first, p1)
-            res.put_u64_le(p1, rw)
-            p1 += 8u64
-        }
-        while p1 < first.len() {
-            res[p1] = res[p1] & first[p1]
-            p1 += 1u64
-        }
-        while p1 < max {
-            res[p1] = 0u8
-            p1 += 1u64
-        }
+        apply_and(mut res, ctx.db.get(p.arg(buf, 3), now)? ?? [], max)
     }
     ctx.db.set(dst, res.view_of(), 0)
     ctx.db.mark(dst, true)

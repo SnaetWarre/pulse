@@ -347,12 +347,8 @@ priv const EXP_KEEPTTL: u8 = 5
 priv const EXP_PERSIST: u8 = 6
 
 priv const MSG_TOO_LONG: str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)"
-priv const MSG_BIT_OFFSET: str = "ERR bit offset is not an integer or out of range"
-priv const MSG_BIT_VALUE: str = "ERR bit is not an integer or out of range"
 priv const MSG_OFFSET_RANGE: str = "ERR offset is out of range"
 priv const MSG_VALID_FLOAT: str = "ERR value is not a valid float"
-
-fn max_bulk(ctx: pulse.ctx.Ctx) -> u64 { ctx.max_bulk_len }
 
 fn reply_expire_cmd(mut out: std.bytes.Bytes, name: str) -> pulse.cmd.Action {
     let b = std.bytes.Bytes.new()
@@ -405,6 +401,29 @@ fn digest_reply(v: [u8], mut out: std.bytes.Bytes) {
         buf.push_byte(digits[((h >> (i * 4u64)) & 15u64)])
     }
     pulse.resp.bulk(mut out, buf.view_of())
+}
+
+/// Removes a key, and logs that as a DEL.
+fn drop_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64) {
+    if !ctx.db.remove(k, now) { return }
+    ctx.changed(k)
+    ctx.event(pulse.ctx.EV_GENERIC, "del", k)
+    ctx.prop_start()
+    ctx.prop_array(2)
+    ctx.prop_bulk("DEL")
+    ctx.prop_bulk(k)
+}
+
+/// Logs a string as a SET with the time it expires, 0 for never.
+fn log_set(mut ctx: pulse.ctx.Ctx, k: [u8], v: [u8], exp: i64) {
+    ctx.prop_array(if exp == 0i64 { 3u64 } else { 5u64 })
+    ctx.prop_bulk("SET")
+    ctx.prop_bulk(k)
+    ctx.prop_bulk(v)
+    if exp != 0i64 {
+        ctx.prop_bulk("PXAT")
+        ctx.prop_i64(exp)
+    }
 }
 
 @inline(always)
@@ -573,14 +592,7 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
     let final_exp: i64 = if exp_kind == EXP_KEEPTTL { old_exp } else { expire_ms }
     let past = final_exp != 0i64 && now != 0i64 && final_exp <= now
     if past {
-        if ctx.db.remove(k, now) {
-            ctx.changed(k)
-            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
-            ctx.prop_start()
-            ctx.prop_array(2)
-            ctx.prop_bulk("DEL")
-            ctx.prop_bulk(k)
-        }
+        drop_key(mut ctx, k, now)
     } else {
         ctx.db.set(k, v, final_exp)
         ctx.changed(k)
@@ -589,19 +601,7 @@ fn set(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
             ctx.event(pulse.ctx.EV_GENERIC, "expire", k)
         }
         ctx.prop_start()
-        if final_exp == 0i64 {
-            ctx.prop_array(3)
-            ctx.prop_bulk("SET")
-            ctx.prop_bulk(k)
-            ctx.prop_bulk(v)
-        } else {
-            ctx.prop_array(5)
-            ctx.prop_bulk("SET")
-            ctx.prop_bulk(k)
-            ctx.prop_bulk(v)
-            ctx.prop_bulk("PXAT")
-            ctx.prop_i64(final_exp)
-        }
+        log_set(mut ctx, k, v, final_exp)
     }
     if !want_get { pulse.resp.simple(mut out, "OK") }
     .Continue
@@ -633,29 +633,12 @@ fn setex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     if ctx.replay { return pulse.cmd.reply_syntax(mut out) }
     let k = p.arg(buf, 1)
     let v = p.arg(buf, 3)
-    let past = now != 0i64 && exp <= now
-    if past {
-        if ctx.db.remove(k, now) {
-            ctx.changed(k)
-            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
-            ctx.prop_start()
-            ctx.prop_array(2)
-            ctx.prop_bulk("DEL")
-            ctx.prop_bulk(k)
-        }
-    } else {
-        ctx.db.set(k, v, exp)
-        ctx.changed(k)
-        ctx.event(pulse.ctx.EV_STRING, "set", k)
-        ctx.event(pulse.ctx.EV_GENERIC, "expire", k)
-        ctx.prop_start()
-        ctx.prop_array(5)
-        ctx.prop_bulk("SET")
-        ctx.prop_bulk(k)
-        ctx.prop_bulk(v)
-        ctx.prop_bulk("PXAT")
-        ctx.prop_i64(exp)
-    }
+    ctx.db.set(k, v, exp)
+    ctx.changed(k)
+    ctx.event(pulse.ctx.EV_STRING, "set", k)
+    ctx.event(pulse.ctx.EV_GENERIC, "expire", k)
+    ctx.prop_start()
+    log_set(mut ctx, k, v, exp)
     pulse.resp.simple(mut out, "OK")
     .Continue
 }
@@ -679,13 +662,7 @@ fn getdel(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     let old: Option<Vec<u8>> = if ctx.db.get(k, now)? is .Some(v) { .Some(v.to_vec()) } else { .None }
     if old is .Some(ov) {
         pulse.resp.bulk(mut out, ov.view_of())
-        let _ = ctx.db.remove(k, now)
-        ctx.changed(k)
-        ctx.event(pulse.ctx.EV_GENERIC, "del", k)
-        ctx.prop_start()
-        ctx.prop_array(2)
-        ctx.prop_bulk("DEL")
-        ctx.prop_bulk(k)
+        drop_key(mut ctx, k, now)
     } else {
         pulse.resp.null_bulk_resp(mut out, ses.resp)
     }
@@ -734,13 +711,7 @@ fn getex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         }
         pulse.resp.bulk(mut out, ov.view_of())
         if now != 0i64 && ms <= now {
-            let _ = ctx.db.remove(k, now)
-            ctx.changed(k)
-            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
-            ctx.prop_start()
-            ctx.prop_array(2)
-            ctx.prop_bulk("DEL")
-            ctx.prop_bulk(k)
+            drop_key(mut ctx, k, now)
         } else {
             let _ = ctx.db.set_expiry(k, ms, now)
             ctx.changed(k)
@@ -893,7 +864,6 @@ fn msetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     }
     let has_opts = argc > opt_at
     if has_opts { ctx.prop_start() }
-    let any_change = false
     j = 0u64
     while j < numkeys {
         let k = p.arg(buf, 2u64 + j * 2u64)
@@ -904,27 +874,9 @@ fn msetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
         ctx.changed(k)
         if final_exp != 0i64 && exp_kind != EXP_KEEPTTL { ctx.event(pulse.ctx.EV_GENERIC, "expire", k) }
         ctx.event(pulse.ctx.EV_STRING, "set", k)
-        any_change = true
-        if has_opts {
-            if final_exp == 0i64 {
-                pulse.resp.array(mut ctx.override, 3)
-                pulse.resp.bulk(mut ctx.override, "SET")
-                pulse.resp.bulk(mut ctx.override, k)
-                pulse.resp.bulk(mut ctx.override, v)
-            } else {
-                pulse.resp.array(mut ctx.override, 5)
-                pulse.resp.bulk(mut ctx.override, "SET")
-                pulse.resp.bulk(mut ctx.override, k)
-                pulse.resp.bulk(mut ctx.override, v)
-                pulse.resp.bulk(mut ctx.override, "PXAT")
-                let n = std.bytes.Bytes.new()
-                n.push_i64(final_exp)
-                pulse.resp.bulk(mut ctx.override, n.view_of())
-            }
-        }
+        if has_opts { log_set(mut ctx, k, v, final_exp) }
         j += 1u64
     }
-    if has_opts && !any_change { ctx.has_override = false }
     pulse.resp.integer(mut out, 1)
     .Continue
 }
@@ -932,7 +884,7 @@ fn msetex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
 fn append(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let k = p.arg(buf, 1)
     let v = p.arg(buf, 2)
-    let max = max_bulk(ctx)
+    let max = ctx.max_bulk_len
     let n: u64 = try {
         ctx.db.str_append(k, v, now, max)?
     } catch {
@@ -958,17 +910,8 @@ fn getrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     let .Some(stop) = pulse.cmd.parse_int(p.arg(buf, 3)) else {
         return pulse.cmd.reply_not_integer(mut out)
     }
-    let maybe = ctx.db.get(p.arg(buf, 1), now)?
-    if maybe is .None {
-        pulse.resp.bulk(mut out, [])
-        return .Continue
-    }
-    let v = maybe ?? []
+    let v: [u8] = ctx.db.get(p.arg(buf, 1), now)? ?? []
     let n = v.len().to_i64()
-    if n == 0i64 {
-        pulse.resp.bulk(mut out, [])
-        return .Continue
-    }
     if start < 0i64 && stop < 0i64 && start > stop {
         pulse.resp.bulk(mut out, [])
         return .Continue
@@ -993,7 +936,7 @@ fn setrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         return pulse.cmd.reply_not_integer(mut out)
     }
     if off < 0i64 { return pulse.cmd.fail_with(mut out, MSG_OFFSET_RANGE) }
-    let max = max_bulk(ctx)
+    let max = ctx.max_bulk_len
     let k = p.arg(buf, 1)
     let v = p.arg(buf, 3)
     let n: u64 = try {
@@ -1121,7 +1064,7 @@ fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
     let m = bv.len()
     // The table may use as much memory as the longest string, as in the reference.
     let cells = (n + 1u64).saturating_mul(m + 1u64)
-    if cells.saturating_mul(4u64) > max_bulk(ctx) {
+    if cells.saturating_mul(4u64) > ctx.max_bulk_len {
         return pulse.cmd.fail_with(mut out, "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len")
     }
     // Nothing here can take back an allocation that fails, so what can't work is refused before.
@@ -1254,27 +1197,12 @@ fn delex(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
             else if pulse.cmd.name_is(p.arg(buf, 2), "IFDEQ") { mut_ok = digest_matches(v.view_of(), cv) }
             else { mut_ok = !digest_matches(v.view_of(), cv) }
         }
-        if mut_ok {
-            let _ = ctx.db.remove(k, now)
-            ctx.changed(k)
-            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
-            ctx.prop_start()
-            ctx.prop_array(2)
-            ctx.prop_bulk("DEL")
-            ctx.prop_bulk(k)
-            pulse.resp.integer(mut out, 1)
-        } else {
+        if !mut_ok {
             pulse.resp.integer(mut out, 0)
+            return .Continue
         }
-        return .Continue
     }
-    let _ = ctx.db.remove(k, now)
-    ctx.changed(k)
-    ctx.event(pulse.ctx.EV_GENERIC, "del", k)
-    ctx.prop_start()
-    ctx.prop_array(2)
-    ctx.prop_bulk("DEL")
-    ctx.prop_bulk(k)
+    drop_key(mut ctx, k, now)
     pulse.resp.integer(mut out, 1)
     .Continue
 }
@@ -1447,7 +1375,7 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
         pulse.resp.double(mut out, ses.resp, rv)
         pulse.resp.double(mut out, ses.resp, dv)
         if rc == 0i64 {
-            apply_increx(mut ctx, ses, k, rv, exp_kind, expire_ms, enx, old_exp, old_kind is .Some(_), "incrbyfloat", now)
+            apply_increx(mut ctx, k, rv, exp_kind, expire_ms, enx, old_exp, old_kind is .Some(_), "incrbyfloat", now)
         }
         return .Continue
     }
@@ -1514,13 +1442,12 @@ fn increx(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pars
     pulse.resp.array(mut out, 2u64)
     pulse.resp.integer(mut out, newv)
     pulse.resp.integer(mut out, delta)
-    apply_increx(mut ctx, ses, k, nbuf.view_of(), exp_kind, expire_ms, enx, old_exp, old_kind is .Some(_), "incrby", now)
+    apply_increx(mut ctx, k, nbuf.view_of(), exp_kind, expire_ms, enx, old_exp, old_kind is .Some(_), "incrby", now)
     .Continue
 }
 
 /// Stores the result of a successful INCREX, applying its expiration outcome.
-priv fn apply_increx(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, k: [u8], value: [u8], exp_kind: u8, expire_ms: i64, enx: bool, old_exp: i64, existed: bool, event: str, now: i64) {
-    let _ = ses
+priv fn apply_increx(mut ctx: pulse.ctx.Ctx, k: [u8], value: [u8], exp_kind: u8, expire_ms: i64, enx: bool, old_exp: i64, existed: bool, event: str, now: i64) {
     let set_exp: bool = if exp_kind == EXP_NONE {
         false
     } else if exp_kind == EXP_PERSIST {
@@ -1537,14 +1464,7 @@ priv fn apply_increx(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, k: [u8], va
     } else { expire_ms }
     let past = final_exp != 0i64 && now != 0i64 && final_exp <= now
     if past {
-        if ctx.db.remove(k, now) {
-            ctx.changed(k)
-            ctx.event(pulse.ctx.EV_GENERIC, "del", k)
-            ctx.prop_start()
-            ctx.prop_array(2)
-            ctx.prop_bulk("DEL")
-            ctx.prop_bulk(k)
-        }
+        drop_key(mut ctx, k, now)
     } else {
         ctx.db.set(k, value, final_exp)
         ctx.changed(k)
@@ -1555,18 +1475,6 @@ priv fn apply_increx(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, k: [u8], va
             ctx.event(pulse.ctx.EV_GENERIC, "expire", k)
         }
         ctx.prop_start()
-        if final_exp == 0i64 {
-            ctx.prop_array(3)
-            ctx.prop_bulk("SET")
-            ctx.prop_bulk(k)
-            ctx.prop_bulk(value)
-        } else {
-            ctx.prop_array(5)
-            ctx.prop_bulk("SET")
-            ctx.prop_bulk(k)
-            ctx.prop_bulk(value)
-            ctx.prop_bulk("PXAT")
-            ctx.prop_i64(final_exp)
-        }
+        log_set(mut ctx, k, value, final_exp)
     }
 }

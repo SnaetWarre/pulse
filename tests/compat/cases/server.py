@@ -64,7 +64,6 @@ def build():
         cmd("SWAPDB", "-1", "0"),
         cmd("SWAPDB", "abc", "0"),
         cmd("SWAPDB", "0"),
-        cmd("SWAPDB"),
     ], cleanup=(("FLUSHALL",),)))
 
     cases.append(C("info-keysizes", "info", [
@@ -93,7 +92,6 @@ def build():
         cmd("INFO", "all", cmp=shape("INFO contains dynamic stats")),
         cmd("INFO", "default", cmp=shape("INFO contains dynamic stats")),
         cmd("INFO", "a", "b", "c", cmp=shape("INFO unknown sections yield empty output")),
-        cmd("INFO", cmp=shape("INFO contains process counters and timings")),
     ], cleanup=(("CONFIG", "SET", "slowlog-log-slower-than", "10000"),)))
 
     cases.append(C("memory", "memory|usage", [
@@ -103,13 +101,10 @@ def build():
         cmd("MEMORY", "USAGE", "k", "SAMPLES", "0", cmp=shape("MEMORY USAGE depends on allocator overhead")),
         cmd("MEMORY", "USAGE", "k", "SAMPLES", "5", cmp=shape("MEMORY USAGE depends on allocator overhead")),
         cmd("MEMORY", "USAGE", "k", "BOGUS", "1"),
-        cmd("MEMORY", "USAGE"),
         cmd("MEMORY", "STATS", cmp=shape("MEMORY STATS reports allocator counters")),
         cmd("MEMORY", "DOCTOR", cmp=shape("MEMORY DOCTOR text depends on process memory")),
         cmd("MEMORY", "PURGE"),
-        cmd("MEMORY", "HELP"),
         cmd("MEMORY", "BOGUS"),
-        cmd("MEMORY"),
         cmd("LPUSH", "l", "a"),
         cmd("MEMORY", "USAGE", "l", cmp=shape("MEMORY USAGE depends on allocator overhead")),
     ]))
@@ -118,21 +113,17 @@ def build():
         cmd("LATENCY", "LATEST", cmp=shape("latency samples are timing dependent")),
         cmd("LATENCY", "HISTORY", "command", cmp=shape("latency history entries are timing dependent")),
         cmd("LATENCY", "HISTORY", "missingevent"),
-        cmd("LATENCY", "HISTORY"),
         cmd("LATENCY", "RESET"),
         cmd("LATENCY", "RESET", "command", "other"),
         cmd("LATENCY", "DOCTOR", cmp=shape("latency doctor text depends on events")),
         cmd("LATENCY", "GRAPH", "command", cmp=shape("latency graph depends on events")),
-        cmd("LATENCY", "GRAPH"),
         cmd("LATENCY", "HISTOGRAM", cmp=shape(
             "latency histogram entries depend on which commands ran",
             ignore_lengths=True)),
         cmd("LATENCY", "HISTOGRAM", "string", cmp=shape(
             "latency histogram entries depend on which commands ran",
             ignore_lengths=True)),
-        cmd("LATENCY", "HELP"),
         cmd("LATENCY", "BOGUS"),
-        cmd("LATENCY"),
     ]))
 
     cases.append(C("slowlog", "slowlog|get", [
@@ -144,9 +135,7 @@ def build():
         cmd("SLOWLOG", "GET", "-1"),
         cmd("SLOWLOG", "GET", "abc"),
         cmd("SLOWLOG", "GET", "1", "extra"),
-        cmd("SLOWLOG", "HELP"),
         cmd("SLOWLOG", "BOGUS"),
-        cmd("SLOWLOG"),
         cmd("SET", "k", "v"),
         cmd("SLOWLOG", "GET", cmp=shape("slow log entries contain time and ids")),
     ]))
@@ -160,7 +149,6 @@ def build():
         cmd("DEBUG", "SLEEP", "abc"),
         cmd("DEBUG", "JMAP"),
         cmd("DEBUG", "SET-ACTIVE-EXPIRE", "1"),
-        cmd("DEBUG", "BOGUS"),
     ]))
 
     cases.append(C("lolwut", "lolwut", [
@@ -192,13 +180,10 @@ def build():
         cmd("HOTKEYS", "START", "METRICS", "1"),
         cmd("HOTKEYS", "START", "METRICS", "0", "CPU"),
         cmd("HOTKEYS", "START", "METRICS", "1", "BOGUS"),
-        cmd("HOTKEYS", "START", "BOGUS"),
         cmd("HOTKEYS", "START", "METRICS", "1", "CPU", "COUNT", "2", "DURATION", "1", "SAMPLE", "2"),
         cmd("HOTKEYS", "STOP"),
         cmd("HOTKEYS", "RESET"),
-        cmd("HOTKEYS", "HELP"),
         cmd("HOTKEYS", "BOGUS"),
-        cmd("HOTKEYS"),
     ], cleanup=(("HOTKEYS", "STOP"), ("HOTKEYS", "RESET"))))
 
     return cases

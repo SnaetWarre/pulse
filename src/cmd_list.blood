@@ -685,40 +685,36 @@ fn cmd_lmovem(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
 // ---------------------------------------------------------------------------
 // LMPOP.
 
-fn pop_from_list(mut ctx: pulse.ctx.Ctx, k: [u8], f: pulse.db.Found, left: bool, take: u64, mut out: std.bytes.Bytes) -> u64 {
+fn pop_from_list(mut ctx: pulse.ctx.Ctx, k: [u8], f: pulse.db.Found, left: bool, take: u64, mut out: std.bytes.Bytes) {
     let cfg = ctx.list_lp_size
     for _ in 0..take { pop_item(mut ctx.db.lists.at[f.id], left, mut out) }
     let remain = ctx.db.lists.at[f.id].items.len()
     list_recalc(mut ctx, f.id, cfg)
     if remain == 0u64 { ctx.db.drop_found(f) }
     note_pop(mut ctx, k, left, remain)
-    remain
 }
 
-fn lmpop_try(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], first: u64, numkeys: u64, left: bool, count: u64, now: i64, mut out: std.bytes.Bytes) -> Option<bool> fails { pulse.db.WrongType } {
+fn lmpop_try(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], first: u64, numkeys: u64, left: bool, count: u64, now: i64, mut out: std.bytes.Bytes) -> bool fails { pulse.db.WrongType } {
     let i: u64 = 0
     while i < numkeys {
         let k = p.arg(buf, first + i)
-        let maybe = ctx.db.list(k, now)?
-        if maybe is .Some(list) && list.len() > 0u64 {
-            let .Some(f) = ctx.db.look(k, .List, now)? else { return .Some(false) }
+        if ctx.db.look(k, .List, now)? is .Some(f) {
             let len = ctx.db.lists.at[f.id].items.len()
             let take = if count < len { count } else { len }
             pulse.resp.array(mut out, 2)
             pulse.resp.bulk(mut out, k)
             pulse.resp.array(mut out, take)
-            let remain = pop_from_list(mut ctx, k, f, left, take, mut out)
+            pop_from_list(mut ctx, k, f, left, take, mut out)
             ctx.prop_start()
             ctx.prop_array(3)
             if left { ctx.prop_bulk("LPOP") } else { ctx.prop_bulk("RPOP") }
             ctx.prop_bulk(k)
             ctx.prop_i64(take.to_i64())
-            let _ = remain
-            return .Some(true)
+            return true
         }
         i += 1
     }
-    .Some(false)
+    false
 }
 
 fn cmd_lmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
@@ -747,8 +743,7 @@ fn cmd_lmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
         if argc > after_keys + 3u64 { return pulse.cmd.reply_syntax(mut out) }
     }
     let moved = lmpop_try(mut ctx, p, buf, 2u64, numkeys, left == 1u8, count, now, mut out)?
-    if moved is .None { return pulse.cmd.reply_syntax(mut out) }
-    if moved == .Some(false) { pulse.resp.null_array_resp(mut out, ses.resp) }
+    if !moved { pulse.resp.null_array_resp(mut out, ses.resp) }
     .Continue
 }
 
@@ -884,8 +879,7 @@ fn cmd_blmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     }
     let .Some(until) = pulse.cmd.deadline(p.arg(buf, 1), now, mut out) else { return .Continue }
     let tried = lmpop_try(mut ctx, p, buf, 3u64, numkeys, left == 1u8, count, now, mut out)?
-    if tried is .None { return pulse.cmd.reply_syntax(mut out) }
-    if tried == .Some(true) { return .Continue }
+    if tried { return .Continue }
     let keys: Vec<Vec<u8>> = Vec.with_capacity(numkeys)
     let j: u64 = 0
     while j < numkeys {

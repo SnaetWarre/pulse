@@ -329,7 +329,7 @@ fn sort_hits(mut hits: Vec<Hit>, desc: bool) {
 /// The places in the area, in the order of the reply.
 fn gather(z: pulse.zset.ZSet, q: Query) -> Vec<Hit> {
     let hits: Vec<Hit> = []
-    let rect = if q.boxed { pulse.geo.box_rect(q.center, q.width, q.height, .Meters) } else { pulse.geo.radius_rect(q.center, q.radius, .Meters) }
+    let rect = if q.boxed { pulse.geo.box_rect(q.center, q.width, q.height) } else { pulse.geo.radius_rect(q.center, q.radius) }
     let near = pulse.geo.Center.new(q.center)
     // With a count, what is farther than this can't be in the reply anymore.
     let bound: Option<f64> = .None
@@ -354,7 +354,7 @@ fn gather(z: pulse.zset.ZSet, q: Query) -> Vec<Hit> {
             let meters = near.distance(place)
             if meters > pulse.geo.FAR { meters = pulse.geo.exact_distance(q.center, place) }
             if q.boxed {
-                if !pulse.geo.in_box(place, q.center, q.width, q.height, .Meters) { continue }
+                if !pulse.geo.in_box(place, q.center, q.width, q.height) { continue }
             } else if !pulse.geo.within(meters, q.radius, q.center, place) { continue }
             if bound is .Some(b) && (if q.desc { meters < b } else { meters > b }) { continue }
             hits.push(Hit { meters, score, at: here })

@@ -33,18 +33,18 @@ priv fn field_eq(e: Entry, idx: u64, name: [u8], value: [u8]) -> bool {
 }
 
 test "id parsing, ordering, increment and decrement" {
-    assert Id.parse(b"1-2") == .Some(Id { ms: 1, seq: 2 })
-    assert Id.parse(b"1") == .Some(Id { ms: 1, seq: 0 })
-    assert Id.parse(b" 1-2") == .Some(Id { ms: 1, seq: 2 })
-    assert Id.parse(b"+1-+2") == .Some(Id { ms: 1, seq: 2 })
-    assert Id.parse(b"01-002") == .Some(Id { ms: 1, seq: 2 })
-    assert Id.parse(b"18446744073709551615-18446744073709551615") == .Some(Id.max())
-    assert Id.parse(b"18446744073709551616-0") is .None
-    assert Id.parse(b"1-") is .None
-    assert Id.parse(b"-1") is .None
-    assert Id.parse(b"1-2-3") is .None
-    assert Id.parse(b"1-2 ") is .None
-    assert Id.parse(b"") is .None
+    assert Id.parse_incomplete(b"1-2", false) == .Some(Id { ms: 1, seq: 2 })
+    assert Id.parse_incomplete(b"1", false) == .Some(Id { ms: 1, seq: 0 })
+    assert Id.parse_incomplete(b" 1-2", false) == .Some(Id { ms: 1, seq: 2 })
+    assert Id.parse_incomplete(b"+1-+2", false) == .Some(Id { ms: 1, seq: 2 })
+    assert Id.parse_incomplete(b"01-002", false) == .Some(Id { ms: 1, seq: 2 })
+    assert Id.parse_incomplete(b"18446744073709551615-18446744073709551615", false) == .Some(Id.max())
+    assert Id.parse_incomplete(b"18446744073709551616-0", false) is .None
+    assert Id.parse_incomplete(b"1-", false) is .None
+    assert Id.parse_incomplete(b"-1", false) is .None
+    assert Id.parse_incomplete(b"1-2-3", false) is .None
+    assert Id.parse_incomplete(b"1-2 ", false) is .None
+    assert Id.parse_incomplete(b"", false) is .None
     assert Id.parse_incomplete(b"3", true) == .Some(Id { ms: 3, seq: 18446744073709551615 })
     assert Id.parse_incomplete(b"3", false) == .Some(Id { ms: 3, seq: 0 })
     assert Id.min() < Id { ms: 0, seq: 1 }
@@ -54,8 +54,6 @@ test "id parsing, ordering, increment and decrement" {
     assert Id.max().increment() is .None
     assert Id { ms: 2, seq: 0 }.decrement() == .Some(Id { ms: 1, seq: 18446744073709551615 })
     assert Id.min().decrement() is .None
-    assert Id.to_str(Id { ms: 12, seq: 34 }) == "12-34"
-    assert Id.to_str(Id.max()) == "18446744073709551615-18446744073709551615"
 }
 
 test "range bound parsing, exclusive and special endpoints" {
@@ -94,7 +92,7 @@ test "add modes, failure cases, lookup and ordering" {
     assert s.entry(Id { ms: 3, seq: 0 }) is .None
     let last = s.last_entry()
     assert last is .Some(_)
-    let got = s.read_after(Id { ms: 1000, seq: 1 }, 10)
+    let got = s.range(Id { ms: 1000, seq: 2 }, Id.max(), false, 10)
     assert got.len() == 2
     assert got[0].id == Id { ms: 1000, seq: 2 }
     // Future last ID carries into the next millisecond for auto IDs.
@@ -147,23 +145,23 @@ test "delete, trim exact, truncate whole blocks and max deleted" {
         let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
     }
     assert s.len() == 250
-    assert s.block_count() == 3
-    assert s.bytes_used() > 0
+    assert s.info(0).blocks == 3
+    assert s.size() > 0
     assert s.del([Id { ms: 1, seq: 0 }, Id { ms: 1, seq: 0 }, Id { ms: 999, seq: 0 }]) == 1
-    assert s.max_deleted_id() == Id { ms: 1, seq: 0 }
+    assert s.max_deleted == Id { ms: 1, seq: 0 }
     assert s.first_id() == .Some(Id { ms: 2, seq: 0 })
     let tr = s.trim(TrimSpec { kind: .MaxLen { max: 50 }, approx: false }, .KeepRef)
     assert tr == 199
     assert s.len() == 50
     assert s.first_id() == .Some(Id { ms: 201, seq: 0 })
     // Trimming does not advance max-deleted-entry-id in Redis 8.12.2.
-    assert s.max_deleted_id() == Id { ms: 1, seq: 0 }
+    assert s.max_deleted == Id { ms: 1, seq: 0 }
     let tr2 = s.trim(TrimSpec { kind: .MinId { min: Id { ms: 240, seq: 0 } }, approx: false }, .KeepRef)
     assert tr2 == 39
     assert s.len() == 11
     assert s.first_id() == .Some(Id { ms: 240, seq: 0 })
     assert s.del([Id { ms: 240, seq: 0 }]) == 1
-    assert s.max_deleted_id() == Id { ms: 240, seq: 0 }
+    assert s.max_deleted == Id { ms: 240, seq: 0 }
     let approx = s.trim(TrimSpec { kind: .MaxLen { max: 10 }, approx: true }, .KeepRef)
     assert approx == 0
     let last = s.last_entry()
@@ -176,13 +174,13 @@ test "blocks split at 100 entries and 4 KiB, and whole blocks disappear" {
     for i in 1..=205 {
         let _ = s.add(.Explicit { id: Id { ms: i, seq: 0 } }, fields.view_of(), AddOpts.new(), 0)?
     }
-    assert s.block_count() == 3
+    assert s.info(0).blocks == 3
     assert s.len() == 205
     // Deleting every entry of the first block removes it and advances the first ID.
     for i in 1..=100 {
         assert s.del([Id { ms: i, seq: 0 }]) == 1
     }
-    assert s.block_count() == 2
+    assert s.info(0).blocks == 2
     assert s.first_id() == .Some(Id { ms: 101, seq: 0 })
     // Big values each get their own block once the 4 KiB threshold is crossed.
     let big: Vec<u8> = Vec.filled(3000, 65u8)
@@ -191,7 +189,7 @@ test "blocks split at 100 entries and 4 KiB, and whole blocks disappear" {
     let _ = s2.add(.Explicit { id: Id { ms: 1, seq: 0 } }, f2.view_of(), AddOpts.new(), 0)?
     let _ = s2.add(.Explicit { id: Id { ms: 2, seq: 0 } }, f2.view_of(), AddOpts.new(), 0)?
     assert s2.len() == 2
-    assert s2.block_count() == 2
+    assert s2.info(0).blocks == 2
     let got = s2.range(Id.min(), Id.max(), false, 0)
     assert got.len() == 2
     assert got[0].fields[0].value.len() == 3000
@@ -205,13 +203,13 @@ test "xsetid validation and idmp upgrade" {
     assert too_small_max
     s.set_id(Id { ms: 5, seq: 5 }, .None, .None)?
     assert s.last_id() == Id { ms: 5, seq: 5 }
-    assert s.entries_added() == 1
+    assert s.added == 1
     s.set_id(Id { ms: 5, seq: 5 }, .Some(10), .Some(Id { ms: 2, seq: 2 }))?
-    assert s.entries_added() == 10
-    assert s.max_deleted_id() == Id { ms: 2, seq: 2 }
+    assert s.added == 10
+    assert s.max_deleted == Id { ms: 2, seq: 2 }
     // Omitting max-deleted preserves it; setting a lower ID below max-deleted fails.
     s.set_id(Id { ms: 6, seq: 0 }, .None, .None)?
-    assert s.max_deleted_id() == Id { ms: 2, seq: 2 }
+    assert s.max_deleted == Id { ms: 2, seq: 2 }
     let small_md = try { s.set_id(Id { ms: 0, seq: 0 }, .None, .None)?; false } catch { SetIdTooSmallMaxDeleted { .. } => true, _ => ? }
     assert small_md
     let above = try { s.set_id(Id { ms: 7, seq: 0 }, .None, .Some(Id { ms: 8, seq: 0 }))?; false } catch { SetIdMaxDeletedAboveLast { .. } => true, _ => ? }
@@ -656,7 +654,7 @@ test "xdelex, xackdel, trim reference policies and acked" {
     let r = s.xdelex([Id { ms: 1, seq: 0 }, Id { ms: 5, seq: 0 }, Id { ms: 6, seq: 0 }, Id { ms: 99, seq: 0 }], .KeepRef)
     assert r.len() == 4 && r[0] == 1 && r[1] == 1 && r[2] == 1 && r[3] == -1
     assert s.len() == 3
-    assert s.max_deleted_id() == Id { ms: 6, seq: 0 }
+    assert s.max_deleted == Id { ms: 6, seq: 0 }
     let g1p = s.xpending_detail(b"g1", Id.min(), Id.max(), 10, .None, .None, 20)?
     assert g1p.len() == 2
     assert g1p[0].id == Id { ms: 2, seq: 0 }
@@ -754,7 +752,7 @@ test "xdelex, xackdel, trim reference policies and acked" {
     let tr1 = t1.trim(TrimSpec { kind: .MaxLen { max: 2 }, approx: false }, .KeepRef)
     assert tr1 == 4
     assert t1.len() == 2
-    assert t1.max_deleted_id() == Id.min()
+    assert t1.max_deleted == Id.min()
     assert t1.xpending_summary(b"g1")?.count == 2
     assert t1.xpending_summary(b"g2")?.count == 2
     let t2 = ref_base()?
@@ -798,7 +796,7 @@ test "xdelex, xackdel, trim reference policies and acked" {
     for i in 1..=350u64 {
         let _ = a1.add(.Explicit { id: Id { ms: i, seq: 0 } }, fields.view_of(), AddOpts.new(), 0)?
     }
-    assert a1.block_count() == 4
+    assert a1.info(0).blocks == 4
     let a_none = a1.trim(TrimSpec { kind: .MaxLen { max: 300 }, approx: true }, .KeepRef)
     assert a_none == 0
     let a_lim = a1.trim(TrimSpec { kind: .MaxLen { max: 50 }, approx: true, limit: 99 }, .KeepRef)
@@ -807,7 +805,7 @@ test "xdelex, xackdel, trim reference policies and acked" {
     assert a_lim2 == 100
     assert a1.len() == 250
     assert a1.first_id() == .Some(Id { ms: 101, seq: 0 })
-    assert a1.max_deleted_id() == Id.min()
+    assert a1.max_deleted == Id.min()
     let a_min = a1.trim(TrimSpec { kind: .MinId { min: Id { ms: 201, seq: 0 } }, approx: true }, .KeepRef)
     assert a_min == 100
     assert a1.len() == 150
@@ -827,7 +825,7 @@ test "xdelex, xackdel, trim reference policies and acked" {
     assert ta == Id { ms: 2, seq: 0 }
     assert at.len() == 1
     assert at.first_id() == .Some(Id { ms: 2, seq: 0 })
-    assert at.max_deleted_id() == Id.min()
+    assert at.max_deleted == Id.min()
     // Approximate ACKED trimming still scans entries individually.
     let ak = fresh()
     for i in 1..=6u64 { let _ = add_one(mut ak, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)? }
@@ -861,7 +859,7 @@ test "idmp manual, auto, eviction, expiry and config" {
     let id1 = s.add(.Auto, fs_a.view_of(), manual, 1000)?
     assert id1 == Id { ms: 1000, seq: 0 }
     assert s.len() == 2
-    assert s.entries_added() == 2
+    assert s.added == 2
     let st = s.idmp_stats(1000)
     assert st.pids == 1 && st.iids == 1 && st.added == 1 && st.duplicates == 0
     // Duplicate returns the original ID without adding, moving last ID, or trimming.
@@ -869,7 +867,7 @@ test "idmp manual, auto, eviction, expiry and config" {
     let id_dup = s.add(.Auto, fs_b.view_of(), dup_opts, 1100)?
     assert id_dup == id1
     assert s.len() == 2
-    assert s.entries_added() == 2
+    assert s.added == 2
     assert s.last_id() == id1
     let st2 = s.idmp_stats(1100)
     assert st2.added == 1 && st2.duplicates == 1
@@ -937,7 +935,7 @@ test "idmp manual, auto, eviction, expiry and config" {
     assert evicted != old1
     let st4 = s3.idmp_stats(16)
     assert st4.iids == 3 && st4.added == 5 && st4.duplicates == 2
-    // Expiry uses whole seconds: 1 second duration survives a 1.5s difference, expires after >2.
+    // Expiry uses whole seconds: a duration of 1 survives 1.5 seconds and ends at 2.
     let s4 = fresh()
     let _ = add_one(mut s4, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
     let _ = s4.xcfgset(.Some(1), .None)?
@@ -1018,10 +1016,10 @@ test "xcfgset and xidmprecord" {
 
 test "info, group full info, iterators and remaining helpers" {
     let s = fresh()
-    assert s.is_empty()
+    assert s.count == 0
     let empty_info = s.info(0)
     assert empty_info.length == 0 && empty_info.blocks == 0
-    assert empty_info.first is .None && empty_info.last is .None
+    assert s.first_entry() is .None && s.last_entry() is .None
     assert empty_info.recorded_first_id == Id.min()
     for i in 1..=4u64 {
         let _ = add_one(mut s, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)?
@@ -1036,11 +1034,8 @@ test "info, group full info, iterators and remaining helpers" {
     assert inf.last_id == Id { ms: 4, seq: 0 }
     assert inf.entries_added == 4
     assert inf.groups == 1
-    assert inf.first is .Some(_) && inf.last is .Some(_)
-    let fi = inf.first ?? Entry { id: Id.min(), fields: [] }
-    assert fi.id == Id { ms: 1, seq: 0 }
-    let li = inf.last ?? fi
-    assert li.id == Id { ms: 4, seq: 0 }
+    assert s.first_entry() is .Some(v) && v.id == Id { ms: 1, seq: 0 }
+    assert s.last_entry() is .Some(v) && v.id == Id { ms: 4, seq: 0 }
     let gs = s.groups_info()
     assert gs.len() == 1
     assert gs[0].name.view_of().eq(b"g")
@@ -1082,11 +1077,6 @@ test "info, group full info, iterators and remaining helpers" {
         })
     })
     assert seen == 3 && field_bytes == 6
-    let after_seen: u64 = 0
-    s.for_each_after(Id { ms: 2, seq: 0 }, 1, |_v: EntryView| { after_seen += 1 })
-    assert after_seen == 1
-    let after_entries = s.read_after(Id { ms: 2, seq: 0 }, 0)
-    assert after_entries.len() == 2
     assert s.contains(Id { ms: 3, seq: 0 })
     assert !s.contains(Id { ms: 9, seq: 0 })
     // Id.write into a reply buffer and parse_add_mode forms.
@@ -1102,9 +1092,6 @@ test "info, group full info, iterators and remaining helpers" {
     assert Id.new(1, 2) == Id { ms: 1, seq: 2 }
     assert Id.is_zero(Id.min()) && !Id.is_zero(Id { ms: 0, seq: 1 })
     assert Id.is_max(Id.max()) && !Id.is_max(Id { ms: 1, seq: 0 })
-    let key = std.crypto.SipKey.from_bytes([9; 16])
-    let s6 = Stream.new(key)
-    assert s6.len() == 0 && s6.block_count() == 0
 }
 
 @derive(Copy)
@@ -1215,7 +1202,7 @@ test "entry model: thousands of mixed block, trim, delete and range operations" 
                     let _ = model.remove(k) ?? MEntry { id: Id.min(), val: 0 }
                     if id > max_del { max_del = id }
                 }
-                assert s.max_deleted_id() == max_del
+                assert s.max_deleted == max_del
             } else {
                 assert s.len() == before
             }
@@ -1228,7 +1215,7 @@ test "entry model: thousands of mixed block, trim, delete and range operations" 
             let expect_removed = if before > threshold { before - threshold } else { 0 }
             assert removed == expect_removed
             if expect_removed > 0 { model.drop_front(expect_removed) }
-            assert s.max_deleted_id() == max_del
+            assert s.max_deleted == max_del
         } else if op == 6 {
             // Exact MINID trim.
             let minid = Id { ms: rng % 4000, seq: rng % 3 }
@@ -1238,7 +1225,7 @@ test "entry model: thousands of mixed block, trim, delete and range operations" 
             while keep < model.len() && model[keep].id < minid { keep += 1 }
             assert removed == keep
             if keep > 0 { model.drop_front(keep) }
-            assert s.max_deleted_id() == max_del
+            assert s.max_deleted == max_del
         } else if op == 7 {
             // Approximate trim removes a prefix only; the remainder must match the model tail.
             let threshold = rng % 150
@@ -1365,18 +1352,6 @@ priv fn mp_upsert(mut list: Vec<MPend>, item: MPend) {
     }
 }
 
-priv fn queue_delete(mut q: Vec<Id>, id: Id) {
-    let n = q.len()
-    let i: u64 = 0
-    while i < n {
-        if q[i] == id {
-            let _ = q.remove(i) ?? id
-            return
-        }
-        i += 1
-    }
-}
-
 priv fn owner_name(owner: u8) -> [u8] {
     if owner == 1 { return b"c1" }
     if owner == 2 { return b"c2" }
@@ -1408,7 +1383,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
     s.group_create(b"g", Id.min(), .None)?
     let ids: Vec<Id> = []
     let pend: Vec<MPend> = []
-    let nacked: Vec<Id> = []
     let last_del = Id.min()
     let last_id = Id.min()
     let rng = seed * 29 + 11
@@ -1447,9 +1421,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                 assert got[k].id == expected[k]
                 let id = expected[k]
                 if !noack {
-                    if mp_idx(pend, id) is .Some(pk) && pend[pk].owner == 255 {
-                        queue_delete(mut nacked, id)
-                    }
                     mp_upsert(mut pend, MPend { id, owner: who, dt: now, count: 1 })
                 }
                 last_del = id
@@ -1466,7 +1437,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
             let expect: u64 = if mp_idx(pend, id) is .Some(_) { 1 } else { 0 }
             assert got == expect
             if expect == 1 {
-                if mp_idx(pend, id) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, id) }
                 mp_delete(mut pend, id)
             }
         } else if op == 4 {
@@ -1503,8 +1473,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                     }
                 }
                 mp_upsert(mut pend, MPend { id, owner: 255, dt: 0, count: nc })
-                queue_delete(mut nacked, id)
-                nacked.push(id)
             } else if expect == 1 {
                 let sc: i64 = if rc is .Some(_) {
                     rc ?? 0
@@ -1515,8 +1483,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                     }
                 }
                 mp_upsert(mut pend, MPend { id, owner: 255, dt: 0, count: sc })
-                queue_delete(mut nacked, id)
-                nacked.push(id)
             }
         } else if op == 5 {
             // XDELEX with a random policy.
@@ -1532,7 +1498,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
             let expect: i64 = match pol {
                 .KeepRef => if exists is .Some(_) { 1 } else { -1 },
                 .DelRef => {
-                    if mp_idx(pend, id) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, id) }
                     mp_delete(mut pend, id)
                     if exists is .Some(_) { 1 } else { -1 }
                 },
@@ -1546,10 +1511,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                 if pol == .KeepRef || pol == .DelRef || expect == 1 {
                     let _ = ids.remove(k) ?? id
                 }
-            }
-            if pol == .DelRef {
-                if mp_idx(pend, id) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, id) }
-                mp_delete(mut pend, id)
             }
         } else if op == 6 {
             // Exact trim with a random strategy and policy.
@@ -1606,7 +1567,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                 let idx = id_idx(ids, rid) ?? 0
                 let _ = ids.remove(idx) ?? rid
                 if pol == .DelRef {
-                    if mp_idx(pend, rid) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, rid) }
                     mp_delete(mut pend, rid)
                 }
             }
@@ -1636,10 +1596,8 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                 if exists is .Some(_) {
                     expect_claim = true
                     let nc: i64 = if rc_ok { rc ?? 0 } else if justid { p.count } else if p.count >= 9223372036854775807 { p.count } else { p.count + 1 }
-                    if p.owner == 255 { queue_delete(mut nacked, id) }
                     mp_upsert(mut pend, MPend { id, owner: who, dt: now, count: nc })
                 } else {
-                    if p.owner == 255 { queue_delete(mut nacked, id) }
                     mp_delete(mut pend, id)
                 }
             } else if force && exists is .Some(_) {
@@ -1684,7 +1642,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                 scanned += 1
                 if p.id < start { continue }
                 if id_idx(ids, p.id) is .None {
-                    if p.owner == 255 { queue_delete(mut nacked, p.id) }
                     mp_delete(mut pend, p.id)
                     exp_deleted.push(p.id)
                     jj -= 1
@@ -1693,7 +1650,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
                 let idle: i64 = if p.owner == 255 { 9223372036854775807 } else { now - p.dt }
                 if idle < min_idle { continue }
                 let nc: i64 = if justid { p.count } else if p.count >= 9223372036854775807 { p.count } else { p.count + 1 }
-                if p.owner == 255 { queue_delete(mut nacked, p.id) }
                 mp_upsert(mut pend, MPend { id: p.id, owner: who, dt: now, count: nc })
                 exp_claimed.push(p.id)
                 // Removing/upserting pend does not change sorted key order; jj index stays valid because
@@ -1756,7 +1712,6 @@ test "group model: mixed pending, ack, nack, claim, autoclaim and trim operation
             while k < removed {
                 let rid = ids[k]
                 if pol == .DelRef {
-                    if mp_idx(pend, rid) is .Some(pk) && pend[pk].owner == 255 { queue_delete(mut nacked, rid) }
                     mp_delete(mut pend, rid)
                 }
                 k += 1
@@ -1804,7 +1759,6 @@ test "ids at 64-bit limits and auto/seq-star exhaustion" {
     assert a == Id { ms: 0, seq: 1 }
     let b = add_one(mut s2, .AutoSeq { ms: 0 }, b"f", b"v", 0)?
     assert b == Id { ms: 0, seq: 2 }
-    // Reaching the last generated ID disables lag? No: reading restores entries-read after deletion.
     let s3 = fresh()
     for i in 1..=5u64 { let _ = add_one(mut s3, .Explicit { id: Id { ms: i, seq: 0 } }, b"f", b"v", 0)? }
     s3.group_create(b"g", Id.min(), .Some(2))?
@@ -1823,7 +1777,7 @@ test "one million entries" {
         i += 1
     }
     assert s.len() == 1000000
-    assert s.block_count() == 10000
+    assert s.info(0).blocks == 10000
     assert s.first_id() == .Some(Id { ms: 1, seq: 0 })
     assert s.last_entry_id() == .Some(Id { ms: 1000000, seq: 0 })
     assert s.last_id() == Id { ms: 1000000, seq: 0 }
@@ -1837,7 +1791,7 @@ test "one million entries" {
     assert rev.len() == 2
     assert rev[0].id == Id { ms: 1000000, seq: 0 }
     assert rev[1].id == Id { ms: 999999, seq: 0 }
-    let before = s.bytes_used()
+    let before = s.size()
     assert before > 0
     assert before / s.len() < 60
     // Deleting one entry in the middle compacts that block and keeps surrounding entries.
@@ -1848,36 +1802,15 @@ test "one million entries" {
     assert !s.contains(Id { ms: 500000, seq: 0 })
 }
 
-test "single-entry group read cursors and radix node helper" {
+test "radix node helper" {
     let s = fresh()
     assert s.radix_tree_nodes() == 1
     let fields: Vec<FieldArg> = [fa(b"f", b"v")]
     for i in 1..=150 {
         let _ = s.add(.Explicit { id: Id { ms: i, seq: 0 } }, fields.view_of(), AddOpts.new(), 0)?
     }
-    assert s.block_count() == 2
+    assert s.info(0).blocks == 2
     assert s.radix_tree_nodes() == 4
-    s.group_create(b"g", Id.min(), .None)?
-    let a = s.group_read_next(b"g", b"c", false, 100)? ?? Entry { id: Id.min(), fields: [] }
-    assert a.id == Id { ms: 1, seq: 0 }
-    let b = s.group_read_next(b"g", b"c", false, 110)? ?? Entry { id: Id.min(), fields: [] }
-    assert b.id == Id { ms: 2, seq: 0 }
-    let h = s.group_history_next(b"g", b"c", Id.min(), 150)? ?? PendingRead { id: Id.min(), entry: .None, idle: 0, count: 0, claimed: false }
-    assert h.id == Id { ms: 1, seq: 0 }
-    assert h.claimed == false
-    let h2 = s.group_history_next(b"g", b"c", Id { ms: 1, seq: 0 }, 160)? ?? PendingRead { id: Id.min(), entry: .None, idle: 0, count: 0, claimed: false }
-    assert h2.id == Id { ms: 2, seq: 0 }
-    let h3 = s.group_history_next(b"g", b"c", Id { ms: 2, seq: 0 }, 170)?
-    assert h3 is .None
-    // NOACK single reads still advance the group, and empty reads return None.
-    let s2 = fresh()
-    let _ = add_one(mut s2, .Explicit { id: Id { ms: 1, seq: 0 } }, b"f", b"v", 0)?
-    s2.group_create(b"g", Id.min(), .None)?
-    let x = s2.group_read_next(b"g", b"c", true, 10)? ?? Entry { id: Id.min(), fields: [] }
-    assert x.id == Id { ms: 1, seq: 0 }
-    let xn = s2.group_read_next(b"g", b"c", false, 20)?
-    assert xn is .None
-    assert s2.xpending_summary(b"g")?.count == 0
 }
 
 priv fn add_many(mut s: Stream, n: u64) fails {
@@ -1896,8 +1829,8 @@ test "claim keeps only count best candidates and sorts fully for count 0" {
     let n: u64 = 12000
     add_many(mut s, n)?
     s.group_create(b"g", Id.min(), .None)?
-    // Delivery times decrease with ID, so idle time increases with ID: the old insertion sort
-    // saw its worst case on every claim.
+    // Delivery times decrease with ID, so idle time increases with ID, the worst
+    // case for a list kept in order of idle time.
     let i: u64 = 1
     while i <= n {
         let t: i64 = (n + 1 - i).to_i64()
@@ -1938,7 +1871,7 @@ test "autoclaim walks bounded chunks and keeps cursors" {
     let start = Id { ms: 1, seq: 0 }
     let i: u64 = 0
     while i < 1000 {
-        let scan = s.for_each_autoclaim(b"g", b"c2", 0, start, AutoClaimOpts { count: 10, justid: true }, 100000, |_id: Id, _e: Option<EntryView>| { total += 1 })?
+        let scan = s.for_each_autoclaim_out(b"g", b"c2", 0, start, AutoClaimOpts { count: 10, justid: true }, 100000, |_id: Id, _e: Option<EntryView>, _dt: i64, _nc: i64| { total += 1 })?
         assert scan.claimed == 10
         assert scan.cursor == Id { ms: start.ms + 10, seq: 0 }
         start = scan.cursor
@@ -2018,12 +1951,6 @@ test "full info stops after count" {
         assert cf.len() == 1
         assert cf[0].pending.len() == 10
         assert cf[0].pending[9].id == Id { ms: 10, seq: 0 }
-        let cb: u64 = 0
-        s.for_each_pending_full(b"g", 10, |_id: Id, owner: [u8], _dt: i64, _c: i64| {
-            assert owner.eq(b"c1")
-            cb += 1
-        })?
-        assert cb == 10
         i += 1
     }
 }
@@ -2094,11 +2021,11 @@ test "trim exact drops whole blocks and maxlen append stays linear" {
     add_many(mut s, n)?
     let removed = s.trim(TrimSpec { kind: .MaxLen { max: 0 }, approx: false }, .KeepRef)
     assert removed == n
-    assert s.len() == 0 && s.block_count() == 0
+    assert s.len() == 0 && s.info(0).blocks == 0
     assert s.first_id() is .None && s.last_entry_id() is .None
     assert s.last_id() == Id { ms: n, seq: 0 }
-    assert s.entries_added() == n
-    assert s.max_deleted_id() == Id.min()
+    assert s.added == n
+    assert s.max_deleted == Id.min()
     let s2 = fresh()
     let base: u64 = 300000
     add_many(mut s2, base)?
@@ -2111,7 +2038,7 @@ test "trim exact drops whole blocks and maxlen append stays linear" {
         i += 1
     }
     assert s2.len() == base
-    assert s2.block_count() == base / 100
+    assert s2.info(0).blocks == base / 100
     assert s2.first_id() == .Some(Id { ms: appends + 1, seq: 0 })
     assert s2.last_entry_id() == .Some(Id { ms: base + appends, seq: 0 })
     assert s2.info(0).blocks == base / 100
@@ -2204,7 +2131,7 @@ test "callback forms match owned replies" {
     let o = ClaimOpts { min_idle: 0, delivery_time: .None, retrycount: .None, force: false, justid: false, lastid: .None }
     let owned_claim = s.xclaim(b"g", b"c3", [owned[0].id], o, 400)?
     let cb_claim: u64 = 0
-    s.for_each_xclaim(b"g", b"c4", [owned[0].id], o, 500, |id: Id, entry: Option<EntryView>| {
+    s.for_each_xclaim_out(b"g", b"c4", [owned[0].id], o, 500, |id: Id, entry: Option<EntryView>, _dt: i64, _nc: i64| {
         assert entry is .Some(_)
         assert id == owned_claim[0].id
         cb_claim += 1
@@ -2212,7 +2139,7 @@ test "callback forms match owned replies" {
     assert cb_claim == 1
     let owned_auto = s.xautoclaim(b"g", b"c5", 0, Id.min(), AutoClaimOpts { count: 2, justid: true }, 600)?
     let cb_auto: u64 = 0
-    s.for_each_autoclaim(b"g", b"c6", 0, Id.min(), AutoClaimOpts { count: 2, justid: true }, 600, |_id: Id, _e: Option<EntryView>| { cb_auto += 1 })?
+    s.for_each_autoclaim_out(b"g", b"c6", 0, Id.min(), AutoClaimOpts { count: 2, justid: true }, 600, |_id: Id, _e: Option<EntryView>, _dt: i64, _nc: i64| { cb_auto += 1 })?
     assert cb_auto == owned_auto.claimed.len()
     assert cb_auto == 2
 }

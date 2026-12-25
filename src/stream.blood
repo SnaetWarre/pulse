@@ -78,13 +78,6 @@ pub fn Id.write(id: Id, mut out: std.bytes.Bytes) {
     out.push_u64(id.seq)
 }
 
-/// `ms-seq` as owned text. The longest ID is 41 bytes, so it heap-allocates.
-pub fn Id.to_str(id: Id) -> str {
-    let out = std.bytes.Bytes.with_capacity(42)
-    id.write(mut out)
-    out.to_str() ?? "0-0"
-}
-
 /// Advances or borrows a byte cursor over an unsigned decimal, skipping leading whitespace and
 /// accepting one leading `+`. Returns the value and the byte after the last digit.
 priv fn scan_u64(s: [u8], from: u64) -> Option<(u64, u64)> {
@@ -108,17 +101,6 @@ priv fn scan_u64(s: [u8], from: u64) -> Option<(u64, u64)> {
         i += 1
     }
     .Some((acc, i))
-}
-
-/// Parses a full stream ID or an incomplete `ms` (sequence 0), with Redis's tolerant number
-/// parsing (leading spaces and a leading `+` are accepted). No trailing bytes are allowed.
-pub fn Id.parse(s: [u8]) -> Option<Id> {
-    let (ms, at) = scan_u64(s, 0) ?? return .None
-    if at == s.len() { return .Some(Id { ms, seq: 0 }) }
-    if s[at] != 45 { return .None }
-    let (seq, end) = scan_u64(s, at + 1) ?? return .None
-    if end != s.len() { return .None }
-    .Some(Id { ms, seq })
 }
 
 /// Parses a complete ID or an incomplete `ms`; an incomplete ID gets sequence 0 for a start
@@ -658,21 +640,10 @@ pub fn Stream.new(key: std.crypto.SipKey) -> Stream {
 /// Number of live entries.
 pub fn Stream.len(s: Stream) -> u64 { s.count }
 
-pub fn Stream.is_empty(s: Stream) -> bool { s.count == 0 }
-
-/// Number of blocks (the stream's equivalent of radix-tree keys).
-pub fn Stream.block_count(s: Stream) -> u64 { s.blocks.len() - s.block_head }
-
 /// Last generated ID (the `last-generated-id` field, which survives trimming all entries).
 /// How many messages were not added because their idempotent ID was there already.
 pub fn Stream.duplicates(s: Stream) -> u64 { s.iids_duplicates }
 pub fn Stream.last_id(s: Stream) -> Id { s.last }
-
-/// Largest ID ever deleted from this stream.
-pub fn Stream.max_deleted_id(s: Stream) -> Id { s.max_deleted }
-
-/// Lifetime count of successful appends (IDMP duplicates do not count).
-pub fn Stream.entries_added(s: Stream) -> u64 { s.added }
 
 /// First live entry's ID, or `.None` when the stream is empty.
 pub fn Stream.first_id(s: Stream) -> Option<Id> {
@@ -684,29 +655,6 @@ pub fn Stream.first_id(s: Stream) -> Option<Id> {
 pub fn Stream.last_entry_id(s: Stream) -> Option<Id> {
     if s.count == 0 { return .None }
     .Some(s.blocks[s.blocks.len() - 1].last)
-}
-
-/// Approximate allocated bytes for MEMORY USAGE: block buffers and per-entry vectors, plus
-/// fixed block structs. Groups and group metadata add a small estimate per pending entry.
-pub fn Stream.bytes_used(s: Stream) -> u64 {
-    let total = s.blocks.cap() * std.mem.size_of<Block>()
-    let i = s.block_head
-    while i < s.blocks.len() {
-        let b = s.blocks[i]
-        total += b.ids.cap() * std.mem.size_of<Id>() + b.offsets.cap() * 4
-        total += b.data.cap() + b.names.cap() + b.name_ends.cap() * 4
-        i += 1
-    }
-    let gi: u64 = 0
-    while gi < s.groups.len() {
-        let g = s.groups[gi]
-        if g.alive {
-            total += g.pel.len() * 64 + g.due.len() * 48 + g.consumers.cap() * 64
-            total += g.name.cap()
-        }
-        gi += 1
-    }
-    total
 }
 
 /// Place of a pending entry in delivery order. Released entries come first, at time -1.
@@ -829,28 +777,12 @@ pub fn Stream.entry(s: Stream, id: Id) -> Option<EntryView> from { s } {
 
 /// Borrowed view of the first live entry.
 pub fn Stream.first_entry(s: Stream) -> Option<EntryView> from { s } {
-    if s.count == 0 { return .None }
-    let block = s.blocks[s.block_head]
-    let target = block.first
-    let i: u64 = 0
-    while i < block.ids.len() {
-        if block.is_alive(i) && block.ids[i] == target { return .Some(s.blocks[s.block_head].view_at(i)) }
-        i += 1
-    }
-    .None
+    s.entry(s.first_id() ?? return .None)
 }
 
 /// Borrowed view of the last live entry.
 pub fn Stream.last_entry(s: Stream) -> Option<EntryView> from { s } {
-    if s.count == 0 { return .None }
-    let block = s.blocks[s.blocks.len() - 1]
-    let target = block.last
-    let i = block.ids.len()
-    while i > 0 {
-        i -= 1
-        if block.is_alive(i) && block.ids[i] == target { return .Some(s.blocks[s.blocks.len() - 1].view_at(i)) }
-    }
-    .None
+    s.entry(s.last_entry_id() ?? return .None)
 }
 
 /// First block whose last live ID is at least `lo`, for forward range scans.
@@ -949,18 +881,6 @@ pub fn Stream.range(s: Stream, lo: Id, hi: Id, reverse: bool, count: u64) -> Vec
         out.push(owned_entry(v))
     })
     out
-}
-
-/// XREAD helper: entries strictly after `after`, oldest first, up to `count` (0 = no limit).
-pub fn Stream.for_each_after(s: Stream, after: Id, count: u64, f: |EntryView| -> ()) {
-    let .Some(lo) = after.increment() else { return }
-    s.for_each_entry(lo, Id.max(), false, count, f)
-}
-
-/// Owned XREAD helper.
-pub fn Stream.read_after(s: Stream, after: Id, count: u64) -> Vec<Entry> {
-    let .Some(lo) = after.increment() else { return [] }
-    s.range(lo, Id.max(), false, count)
 }
 
 priv fn append_block(mut s: Stream, id: Id, fields: [FieldArg]) {
@@ -1067,17 +987,14 @@ pub fn Stream.set_id(mut s: Stream, last: Id, entries_added: Option<u64>, max_de
     if last < s.max_deleted { fail SetIdTooSmallMaxDeleted {} }
     if s.last_entry_id() is .Some(top) && last < top { fail SetIdTooSmallTop {} }
     if entries_added is .Some(n) {
-        let v = entries_added ?? 0
-        if v < s.count { fail SetIdEntriesTooSmall {} }
-        let fell = v < s.added
-        s.added = v
+        if n < s.count { fail SetIdEntriesTooSmall {} }
+        let fell = n < s.added
+        s.added = n
         // No group has read more than was ever added. Redis looks at that only here.
         if fell { for i in 0..s.groups.len() { s.groups[i].entries_read = clamp_entries_read(s, s.groups[i].entries_read) } }
     }
-    if max_deleted is .Some(md) {
-        // Zero says nothing about deleted entries.
-        if !md.is_zero() { s.max_deleted = md }
-    }
+    // Zero says nothing about deleted entries.
+    if max_deleted is .Some(md) && !md.is_zero() { s.max_deleted = md }
     s.last = last
 }
 
@@ -1128,13 +1045,7 @@ priv fn clamp_entries_read(s: Stream, value: i64) -> i64 {
 /// values are clamped to `entries_added` as the reference does.
 pub fn Stream.group_create(mut s: Stream, name: [u8], last: Id, entries_read: Option<i64>) -> () fails { GroupExists } {
     if group_slot(s, name) is .Some(_) { fail GroupExists {} }
-    let er = if entries_read is .Some(_) {
-        let v = entries_read ?? -1
-        if v < 0 { -1 } else { clamp_entries_read(s, v) }
-    } else {
-        -1
-    }
-    let g = new_group(s.key, name, last, er)
+    let g = new_group(s.key, name, last, clamp_entries_read(s, entries_read ?? -1))
     let slot: u64 = 0
     if s.group_free.len() > 0 {
         slot = s.group_free.pop() ?? 0
@@ -1151,14 +1062,8 @@ pub fn Stream.group_create(mut s: Stream, name: [u8], last: Id, entries_read: Op
 /// `entries_read` or passing -1 makes it unknown again.
 pub fn Stream.group_setid(mut s: Stream, name: [u8], last: Id, entries_read: Option<i64>) -> () fails { NoSuchGroup } {
     let .Some(slot) = group_slot(s, name) else { fail NoSuchGroup {} }
-    let er: i64 = if entries_read is .Some(_) {
-        let v = entries_read ?? -1
-        if v < 0 { -1 } else { clamp_entries_read(s, v) }
-    } else {
-        -1
-    }
     s.groups[slot].last_delivered = last
-    s.groups[slot].entries_read = er
+    s.groups[slot].entries_read = clamp_entries_read(s, entries_read ?? -1)
 }
 
 /// Sets how many entries a group has read exactly as the log has it, which can be more than were added.
@@ -1198,8 +1103,7 @@ fn consumer_slot(g: Group, name: [u8]) -> Option<u64> {
 
 /// Finds or creates a consumer. `seen` is set to `now`; `active` starts at 0 when created.
 fn ensure_consumer(mut g: Group, name: [u8], now: i64) -> u64 {
-    if consumer_slot(g, name) is .Some(_) {
-        let slot = consumer_slot(g, name) ?? 0
+    if consumer_slot(g, name) is .Some(slot) {
         g.consumers[slot].seen = now
         return slot
     }
@@ -1267,14 +1171,7 @@ pub fn Stream.group_has_consumer(s: Stream, group: [u8], consumer: [u8]) -> bool
 
 /// Total pending entries across every live group.
 pub fn Stream.pending_total(s: Stream) -> u64 {
-    let total: u64 = 0
-    let n = s.groups.len()
-    let i: u64 = 0
-    while i < n {
-        if s.groups[i].alive { total += s.groups[i].pel.len() }
-        i += 1
-    }
-    total
+    s.pending
 }
 
 /// Deletes a consumer and every PEL entry it owns (XGROUP DELCONSUMER). Returns how many
@@ -1396,26 +1293,9 @@ priv fn prune_producer(mut p: Producer, now: i64, secs: u64) -> u64 {
 
 /// Removes expired IDMP records from every producer and forgets empty producer IDs.
 priv fn prune_idmp(mut s: Stream, now: i64) {
-    let n = s.producers.len()
-    if n == 0 { return }
-    let to_remove: Vec<Vec<u8>> = []
-    let i: u64 = 0
-    while i < n {
-        let dur = s.idmp_duration
-        let vs = s.producers.values_view_mut()
-        let rem = prune_producer(mut vs[i], now, dur)
-        if rem > 0 { s.iids_tracked -= rem }
-        let vals2 = s.producers.values_view()
-        let empty = vals2[i].records.len() == 0
-        if empty {
-            let key = s.producers.keys_view()[i].clone()
-            to_remove.push(key)
-        }
-        i += 1
-    }
-    for j in 0..to_remove.len() {
-        let _ = s.producers.remove(to_remove[j].clone())
-    }
+    // Removing a producer moves the last one into its place.
+    let i = s.producers.len()
+    while i > 0 { i -= 1; prune_producer_at(mut s, i, now) }
 }
 
 /// Prunes one producer in place and forgets it when empty.
@@ -2030,17 +1910,9 @@ pub fn Stream.xpending_summary(s: Stream, group: [u8]) -> PendingSummary fails {
     let count = g.pel.len()
     let consumers: Vec<ConsumerPendingSummary> = []
     if count > 0 {
-        let slots: Vec<u64> = []
-        let n = g.consumers.len()
-        for i in 0..n {
+        for i in g.by_name() {
             let c = g.consumers[i]
-            if c.alive && c.pending.len() > 0 { slots.push(i) }
-        }
-        // Reference reports consumers sorted by name, like the radix tree keys.
-        slots.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(g.consumers[a].name.view_of(), g.consumers[b].name.view_of()) })
-        for si in 0..slots.len() {
-            let c = g.consumers[slots[si]]
-            consumers.push(ConsumerPendingSummary { name: copy_bytes(c.name), count: c.pending.len() })
+            if c.pending.len() > 0 { consumers.push(ConsumerPendingSummary { name: copy_bytes(c.name), count: c.pending.len() }) }
         }
     }
     let min: Option<Id> = if count == 0 { .None } else { match g.pel.first_key_value_cloned() { .Some(kv) => .Some(kv.0), .None => .None } }
@@ -2119,13 +1991,7 @@ pub fn ClaimOpts.new(min_idle: i64) -> ClaimOpts {
 /// a pending entry first for an existing stream entry; JUSTID skips the delivery counter
 /// increment and visits entries with no field view. LASTID advances the group's last-delivered
 /// ID when larger.
-pub fn Stream.for_each_xclaim(mut s: Stream, group: [u8], consumer: [u8], ids: [Id], opts: ClaimOpts, now: i64, f: |Id, Option<EntryView>| -> ()) fails { NoSuchGroup } {
-    s.for_each_xclaim_out(group, consumer, ids, opts, now, |id: Id, entry: Option<EntryView>, _dt: i64, _nc: i64| {
-        f(id, entry)
-    })?
-}
-
-/// XCLAIM callback with the outcome's delivery time and new delivery count, for logging.
+/// `f` also gets the new delivery time and count, for logging.
 pub fn Stream.for_each_xclaim_out(mut s: Stream, group: [u8], consumer: [u8], ids: [Id], opts: ClaimOpts, now: i64, f: |Id, Option<EntryView>, i64, i64| -> ()) fails { NoSuchGroup } {
     let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
     let cslot = join(mut s, gslot, consumer, now)
@@ -2188,10 +2054,10 @@ pub fn Stream.for_each_xclaim_out(mut s: Stream, group: [u8], consumer: [u8], id
     }
 }
 
-/// Owned form of `for_each_xclaim`.
+/// Owned form of `for_each_xclaim_out`.
 pub fn Stream.xclaim(mut s: Stream, group: [u8], consumer: [u8], ids: [Id], opts: ClaimOpts, now: i64) -> Vec<Entry> fails { NoSuchGroup } {
     let out: Vec<Entry> = []
-    s.for_each_xclaim(group, consumer, ids, opts, now, |id: Id, entry: Option<EntryView>| {
+    s.for_each_xclaim_out(group, consumer, ids, opts, now, |id: Id, entry: Option<EntryView>, _dt: i64, _nc: i64| {
         let e: Entry = match entry {
             .Some(v) => owned_entry(v),
             .None => Entry { id, fields: [] },
@@ -2258,13 +2124,7 @@ priv fn next_pending_id_after(g: Group, id: Id) -> Option<Id> {
 /// `count * 10` examined), visiting at most `count` entries idle for at least `min_idle`
 /// milliseconds (NACKed entries are immediately eligible). Dangling entries are removed and
 /// returned in `deleted`. The cursor is the next pending ID to examine, or `0-0` after the end.
-pub fn Stream.for_each_autoclaim(mut s: Stream, group: [u8], consumer: [u8], min_idle: i64, start: Id, opts: AutoClaimOpts, now: i64, f: |Id, Option<EntryView>| -> ()) -> AutoClaimScan fails { NoSuchGroup } {
-    s.for_each_autoclaim_out(group, consumer, min_idle, start, opts, now, |id: Id, entry: Option<EntryView>, _dt: i64, _nc: i64| {
-        f(id, entry)
-    })?
-}
-
-/// XAUTOCLAIM callback with the outcome's delivery time and new delivery count, for logging.
+/// `f` also gets the new delivery time and count, for logging.
 pub fn Stream.for_each_autoclaim_out(mut s: Stream, group: [u8], consumer: [u8], min_idle: i64, start: Id, opts: AutoClaimOpts, now: i64, f: |Id, Option<EntryView>, i64, i64| -> ()) -> AutoClaimScan fails { NoSuchGroup } {
     let .Some(gslot) = group_slot(s, group) else { fail NoSuchGroup {} }
     let cslot = join(mut s, gslot, consumer, now)
@@ -2335,10 +2195,10 @@ pub fn Stream.for_each_autoclaim_out(mut s: Stream, group: [u8], consumer: [u8],
     AutoClaimScan { cursor, claimed: claimed_count, deleted }
 }
 
-/// Owned form of `for_each_autoclaim`.
+/// Owned form of `for_each_autoclaim_out`.
 pub fn Stream.xautoclaim(mut s: Stream, group: [u8], consumer: [u8], min_idle: i64, start: Id, opts: AutoClaimOpts, now: i64) -> AutoClaimResult fails { NoSuchGroup } {
     let claimed: Vec<Entry> = []
-    let scan = s.for_each_autoclaim(group, consumer, min_idle, start, opts, now, |id: Id, entry: Option<EntryView>| {
+    let scan = s.for_each_autoclaim_out(group, consumer, min_idle, start, opts, now, |id: Id, entry: Option<EntryView>, _dt: i64, _nc: i64| {
         let e: Entry = match entry {
             .Some(v) => owned_entry(v),
             .None => Entry { id, fields: [] },
@@ -2400,8 +2260,6 @@ pub struct StreamInfo {
     pub recorded_first_id: Id
     pub idmp: IdmpStats
     pub groups: u64
-    pub first: Option<Entry>
-    pub last: Option<Entry>
 }
 
 /// Entries the group has still to read, or None when deletions or an odd start make that unknown.
@@ -2418,15 +2276,10 @@ priv fn group_lag(s: Stream, g: Group) -> Option<i64> {
 }
 
 priv fn summary_of(g: Group, lag: Option<i64>) -> GroupSummaryInfo {
-    let consumers: u64 = 0
-    let n = g.consumers.len()
-    for i in 0..n {
-        if g.consumers[i].alive { consumers += 1 }
-    }
     let er: Option<i64> = if g.entries_read >= 0 { .Some(g.entries_read) } else { .None }
     GroupSummaryInfo {
         name: copy_bytes(g.name),
-        consumers,
+        consumers: g.consumer_index.len(),
         pending: g.pel.len(),
         last_delivered: g.last_delivered,
         entries_read: er,
@@ -2434,19 +2287,25 @@ priv fn summary_of(g: Group, lag: Option<i64>) -> GroupSummaryInfo {
     }
 }
 
-/// Bytewise slice order, used to report groups and consumers in radix-tree key order.
+/// The live groups by name, as Redis reports them.
+fn groups_by_name(s: Stream) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for i in 0..s.groups.len() { if s.groups[i].alive { slots.push(i) } }
+    slots.sort_by(|a, b| s.groups[a].name.cmp(s.groups[b].name))
+    slots
+}
+
+/// The live consumers of a group by name.
+fn Group.by_name(g: Group) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for i in 0..g.consumers.len() { if g.consumers[i].alive { slots.push(i) } }
+    slots.sort_by(|a, b| g.consumers[a].name.cmp(g.consumers[b].name))
+    slots
+}
+
 /// XINFO GROUPS data for every live group, sorted by group name like the reference.
 pub fn Stream.groups_info(s: Stream) -> Vec<GroupSummaryInfo> {
-    let slots: Vec<u64> = []
-    let n = s.groups.len()
-    let i: u64 = 0
-    while i < n {
-        if s.groups[i].alive {
-            slots.push(i)
-        }
-        i += 1
-    }
-    slots.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(s.groups[a].name.view_of(), s.groups[b].name.view_of()) })
+    let slots = groups_by_name(s)
     let out: Vec<GroupSummaryInfo> = []
     for si in 0..slots.len() {
         let g = s.groups[slots[si]]
@@ -2466,14 +2325,7 @@ pub fn Stream.group_info(s: Stream, name: [u8]) -> Option<GroupSummaryInfo> {
 pub fn Stream.consumers_info(s: Stream, group: [u8]) -> Vec<ConsumerInfo> fails { NoSuchGroup } {
     let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
     let g = s.groups[slot]
-    let slots: Vec<u64> = []
-    let n = g.consumers.len()
-    let i: u64 = 0
-    while i < n {
-        if g.consumers[i].alive { slots.push(i) }
-        i += 1
-    }
-    slots.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(g.consumers[a].name.view_of(), g.consumers[b].name.view_of()) })
+    let slots = g.by_name()
     let out: Vec<ConsumerInfo> = []
     for si in 0..slots.len() {
         let c = g.consumers[slots[si]]
@@ -2482,27 +2334,17 @@ pub fn Stream.consumers_info(s: Stream, group: [u8]) -> Vec<ConsumerInfo> fails 
     out
 }
 
-/// Visits the first `count` pending entries in ID order (`count == 0` all), stopping early.
-pub fn Stream.for_each_pending_full(s: Stream, group: [u8], count: u64, f: |Id, [u8], i64, i64| -> ()) fails { NoSuchGroup } {
-    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
-    let g = s.groups[slot]
-    let emitted: u64 = 0
-    let _ = try {
-        walk_range(g.pel, std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, p: Pending| -> () {
-            if count != 0 && emitted >= count { fail StopWalk {} }
-            f(id, pending_owner_slice(g, p), p.delivery_time, p.count)
-            emitted += 1
-            if count != 0 && emitted >= count { fail StopWalk {} }
-        })?; 0u64
-    } catch { StopWalk { .. } => 1u64 }
-}
-
 /// Pending list for XINFO STREAM FULL: ID order, first `count` entries (`count == 0` all).
 pub fn Stream.group_pending_full(s: Stream, group: [u8], count: u64) -> Vec<PendingFull> fails { NoSuchGroup } {
+    let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
+    let g = s.groups[slot]
     let out: Vec<PendingFull> = []
-    s.for_each_pending_full(group, count, |id: Id, owner: [u8], delivery_time: i64, old_count: i64| {
-        out.push(PendingFull { id, owner: copy_bytes(owner), delivery_time, count: old_count })
-    })?
+    let _ = try {
+        walk_range(g.pel, std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, p: Pending| -> () {
+            out.push(PendingFull { id, owner: copy_bytes(pending_owner_slice(g, p)), delivery_time: p.delivery_time, count: p.count })
+            if out.len() == count { fail StopWalk {} }
+        })?; 0u64
+    } catch { StopWalk { .. } => 1u64 }
     out
 }
 
@@ -2511,14 +2353,7 @@ pub fn Stream.group_pending_full(s: Stream, group: [u8], count: u64) -> Vec<Pend
 pub fn Stream.consumers_full(s: Stream, group: [u8], count: u64) -> Vec<ConsumerFullInfo> fails { NoSuchGroup } {
     let .Some(slot) = group_slot(s, group) else { fail NoSuchGroup {} }
     let g = s.groups[slot]
-    let slots: Vec<u64> = []
-    let n = g.consumers.len()
-    let i: u64 = 0
-    while i < n {
-        if g.consumers[i].alive { slots.push(i) }
-        i += 1
-    }
-    slots.sort_unstable_by(|a: u64, b: u64| -> std.Ordering { std.bytes.cmp(g.consumers[a].name.view_of(), g.consumers[b].name.view_of()) })
+    let slots = g.by_name()
     let out: Vec<ConsumerFullInfo> = []
     for si in 0..slots.len() {
         let c = g.consumers[slots[si]]
@@ -2562,18 +2397,6 @@ pub fn Stream.group_full_info(s: Stream, group: [u8], count: u64) -> GroupFullIn
 /// XINFO STREAM summary data. Prunes expired IDMP records using `now`.
 pub fn Stream.info(mut s: Stream, now: i64) -> StreamInfo {
     let stats = s.idmp_stats(now)
-    let groups: u64 = 0
-    for i in 0..s.groups.len() {
-        if s.groups[i].alive { groups += 1 }
-    }
-    let first: Option<Entry> = match s.first_entry() {
-        .Some(v) => .Some(owned_entry(v)),
-        .None => .None,
-    }
-    let last: Option<Entry> = match s.last_entry() {
-        .Some(v) => .Some(owned_entry(v)),
-        .None => .None,
-    }
     let rf = s.first_id() ?? Id.min()
     StreamInfo {
         length: s.count,
@@ -2583,9 +2406,7 @@ pub fn Stream.info(mut s: Stream, now: i64) -> StreamInfo {
         entries_added: s.added,
         recorded_first_id: rf,
         idmp: move stats,
-        groups,
-        first: move first,
-        last: move last,
+        groups: s.group_index.len(),
     }
 }
 
@@ -2702,41 +2523,4 @@ priv fn tree_nodes(s: Stream, lo: u64, hi: u64, depth: u64) -> u64 {
         i = j
     }
     nodes
-}
-
-/// Delivers at most one new entry (ID greater than the group's last-delivered ID) to the
-/// consumer, with the same PEL and entries-read updates as `for_each_group_new`. Returns true
-/// when an entry was delivered (the consumer is still created and its seen time updated).
-pub fn Stream.for_each_group_read_next(mut s: Stream, group: [u8], consumer: [u8], noack: bool, now: i64, f: |EntryView| -> ()) -> bool fails { NoSuchGroup } {
-    let delivered = false
-    s.for_each_group_new(group, consumer, 1, noack, now, |v: EntryView| -> bool {
-        delivered = true
-        f(v)
-        true
-    })?
-    delivered
-}
-
-/// Owned form of `for_each_group_read_next`.
-pub fn Stream.group_read_next(mut s: Stream, group: [u8], consumer: [u8], noack: bool, now: i64) -> Option<Entry> fails { NoSuchGroup } {
-    let out: Option<Entry> = .None
-    let got = s.for_each_group_read_next(group, consumer, noack, now, |v: EntryView| {
-        out = .Some(owned_entry(v))
-    })?
-    if got { out } else { .None }
-}
-
-/// Returns and re-delivers at most one pending entry owned by the consumer with ID > `after`
-/// (history cursor form of XREADGROUP). Updates delivery time and count like the batch form.
-pub fn Stream.group_history_next(mut s: Stream, group: [u8], consumer: [u8], after: Id, now: i64) -> Option<PendingRead> fails { NoSuchGroup } {
-    let out: Option<PendingRead> = .None
-    s.for_each_group_history(group, consumer, after, 1, now, |id: Id, entry: Option<EntryView>, idle: i64, old_count: i64, claimed: bool| -> bool {
-        let e: Option<Entry> = match entry {
-            .Some(v) => .Some(owned_entry(v)),
-            .None => .None,
-        }
-        out = .Some(PendingRead { id, entry: e, idle, count: old_count, claimed })
-        true
-    })?
-    out
 }
