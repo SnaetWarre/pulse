@@ -370,55 +370,10 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
     true
 }
 
-/// The keys of command `id`, whose name is at `start`. False when the arguments don't add up.
-fn find_keys(p: pulse.resp.Parser, buf: [u8], start: u64, id: u64, mut keys: Vec<KeyRef>) -> bool {
-    let name = pulse.table.COMMANDS[id].name
-    if name == "xread" || name == "xreadgroup" { return read_keys(p, buf, start, mut keys) }
-    if name == "sort" || name == "georadius" || name == "georadiusbymember" {
-        push_key(mut keys, start + 1, pulse.table.KS_RO | pulse.table.KS_ACCESS)
-        // Of several keys to store in, the last one counts.
-        let to: u64 = 0
-        let i = start + if name == "sort" { 2 } else { 5 }
-        while i + 1 < p.argc() {
-            let o = p.arg(buf, i)
-            if pulse.cmd.name_is(o, "STORE") || name != "sort" && pulse.cmd.name_is(o, "STOREDIST") {
-                i += 1
-                to = i
-            } else if name == "sort" {
-                if pulse.cmd.name_is(o, "LIMIT") { i += 2 } else if pulse.cmd.name_is(o, "BY") || pulse.cmd.name_is(o, "GET") { i += 1 }
-            }
-            i += 1
-        }
-        if to != 0 { push_key(mut keys, to, pulse.table.KS_OW | pulse.table.KS_UPDATE) }
-        return true
-    }
-    if name == "migrate" {
-        let flags = pulse.table.KS_RW | pulse.table.KS_ACCESS | pulse.table.KS_DELETE
-        let i = start + 6
-        while i < p.argc() {
-            let o = p.arg(buf, i)
-            if pulse.cmd.name_is(o, "KEYS") {
-                if p.arg(buf, start + 3).len() != 0 { return false }
-                for k in i + 1..p.argc() { push_key(mut keys, k, flags) }
-                return true
-            }
-            i += if pulse.cmd.name_is(o, "AUTH") { 2 } else if pulse.cmd.name_is(o, "AUTH2") { 3 } else { 1 }
-        }
-        push_key(mut keys, start + 3, flags)
-        return true
-    }
-    if !extract_keys(p, buf, start, id, mut keys, start) { return false }
-    // A channel counts for the slot of a cluster, but is no key.
-    keys.retain(|k: KeyRef| -> bool { k.flags & pulse.table.KS_NOT_KEY == 0 })
-    true
-}
-
 /// Where the arguments of command `id` have its keys.
 pub fn keys_of(p: pulse.resp.Parser, buf: [u8], id: u64) -> Vec<u64> {
-    let keys: Vec<KeyRef> = []
-    let good = find_keys(p, buf, 0, id, mut keys)
     let at: Vec<u64> = []
-    if good { for k in keys { at.push(k.idx) } }
+    for k in keys_used(p, buf, 0, id) { at.push(k.0) }
     at
 }
 
@@ -549,7 +504,7 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
         return
     }
     let keys2: Vec<KeyRef> = []
-    let good = find_keys(p, buf, start, ci, mut keys2)
+    let good = if c.name.starts_with("xread") { read_keys(p, buf, start, mut keys2) } else { extract_keys(p, buf, start, ci, mut keys2, start) }
     if c.name.starts_with("eval") || c.name.starts_with("fcall") {
         // A script may have no keys, and one with a wrong number of them counts as such.
         if !good { keys2.clear() }
