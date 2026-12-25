@@ -28,8 +28,8 @@ pub struct Hash {
     pub ints: bool = false
     /// How much of `Db.held` is this value's.
     counted: u64 = 0
-    /// The key that owns this hash, so field expiry can journal and drop it.
-    key: Vec<u8> = []
+    /// The hash of the key that owns this value, by which field expiry finds it.
+    owner: u64 = 0
     /// Generation of the latest heap index entry for this hash.
     expiry_seq: u64 = 0
     /// No field expires before this time in milliseconds; 0 when none expires at all. Removing the
@@ -271,14 +271,14 @@ fn empty_zset(key: std.crypto.SipKey) -> ZSet {
     ZSet { scores: pulse.dict.Dict.new(key), order: pulse.zset.ZSet.new() }
 }
 
-/// A new empty value of type `kind`, and its position.
-priv fn new_value(mut db: Db, kind: Kind, k: [u8]) -> u32 {
+/// A new empty value of type `kind` for the key with hash `owner`, and its position.
+priv fn new_value(mut db: Db, kind: Kind, owner: u64) -> u32 {
     let key = db.key
     match kind {
         .Str | .Array | .Json => 0,
         .List => db.lists.put(List {}),
-        .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), key: copy_bytes(k) }),
-        .Set => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), key: copy_bytes(k), set: true, ints: true }),
+        .Hash => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), owner }),
+        .Set => db.hashes.put(Hash { map: pulse.dict.Dict.new(key), owner, set: true, ints: true }),
         .ZSet => db.zsets.put(empty_zset(key)),
         .Stream => db.streams.put(pulse.stream.Stream.new(key)),
     }
@@ -346,9 +346,10 @@ pub fn Db.look(mut db: Db, k: [u8], kind: Kind, now: i64) -> Option<Found> fails
 /// in it: an empty list, hash, set or sorted set must not stay in the keyspace.
 pub fn Db.make(mut db: Db, k: [u8], kind: Kind, now: i64) -> Found fails { WrongType } {
     if Db.look(mut db, k, kind, now)? is .Some(f) { return f }
-    let id = new_value(mut db, kind, k)
+    let hash = hash_of(db, k)
+    let id = new_value(mut db, kind, hash)
     db.watch_size(kind, id)
-    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
+    add(mut db, Entry { hash, klen: k.len().to_u32(), kind, blob: copy_bytes(k), id })
     Found { entry: db.entries.len() - 1, id }
 }
 
@@ -361,7 +362,7 @@ pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
         flags = db.entries[i].flags
         remove_at(mut db, i)
     }
-    let id = new_value(mut db, kind, k)
+    let id = new_value(mut db, kind, hash)
     db.watch_size(kind, id)
     add(mut db, Entry { hash, klen: k.len().to_u32(), kind, flags, blob: copy_bytes(k), id })
     Found { entry: db.entries.len() - 1, id }
@@ -1098,7 +1099,7 @@ priv fn rename_inner(mut db: Db, src: [u8], dst: [u8], nx: bool, now: i64) -> Re
     } else {
         e.blob = copy_bytes(dst)
         db.watch_size(e.kind, e.id)
-        if e.kind == .Hash || e.kind == .Set { db.hashes.at[e.id].key = copy_bytes(dst) }
+        if e.kind == .Hash || e.kind == .Set { db.hashes.at[e.id].owner = hash_of(db, dst) }
     }
     e.hash = hash_of(db, dst)
     e.klen = dst.len().to_u32()
@@ -1157,7 +1158,7 @@ priv fn clone_value(mut db: Db, kind: Kind, id: u32, k: [u8]) -> u32 {
         .List => db.lists.put(db.lists.at[id].clone()),
         .Hash | .Set => {
             let h = db.hashes.at[id].clone()
-            h.key = copy_bytes(k)
+            h.owner = hash_of(db, k)
             let new = db.hashes.put(move h)
             hash_index(mut db, new)
             new
@@ -1317,6 +1318,19 @@ pub fn Db.journal_hash_del(mut db: Db, key: [u8], fields: Vec<Vec<u8>>, set: boo
     }
 }
 
+/// The key of hash or set `id`, which is in the active database.
+priv fn owner_of(db: Db, id: u32) -> Vec<u8> {
+    if db.slots.len() == 0 { return [] }
+    let mask = db.slots.len() - 1
+    let s = db.hashes.at[id].owner & mask
+    while db.slots[s] != 0 {
+        let i = (db.slots[s] & INDEX) - 1
+        if db.entries[i].id == id && (db.entries[i].kind == .Hash || db.entries[i].kind == .Set) { return copy_bytes(db.entry_key(i)) }
+        s = (s + 1) & mask
+    }
+    []
+}
+
 /// Drops the key of hash `id` when its map is empty. Returns true when it was dropped.
 priv fn drop_hash_if_empty(mut db: Db, id: u32, key: [u8]) -> bool {
     if id.to_u64() >= db.hashes.at.len() { return false }
@@ -1341,7 +1355,7 @@ pub fn Db.hash_expire_fields(mut db: Db, id: u32, now: i64) -> Vec<Vec<u8>> {
     let budget = db.hashes.at[id].map.len() + 1u64
     let _ = db.hashes.at[id].map.expire_collect(now, budget, mut fields)
     if fields.len() == 0 { hash_index(mut db, id); return fields }
-    let key = copy_bytes(db.hashes.at[id].key)
+    let key = owner_of(db, id)
     db.journal_hash_del(key.view_of(), fields, db.hashes.at[id].set)
     if !drop_hash_if_empty(mut db, id, key.view_of()) { hash_index(mut db, id) }
     fields
@@ -1355,7 +1369,7 @@ pub fn Db.tick(mut db: Db, now: i64) {
         let .Some(e) = heap_pop(mut db.hash_heap.at) else { break }
         if !live(db.hashes, e) { continue }
         db.watch_size(.Hash, e.id)
-        let key = copy_bytes(db.hashes.at[e.id].key)
+        let key = owner_of(db, e.id)
         let fields: Vec<Vec<u8>> = []
         let _ = db.hashes.at[e.id].map.expire_collect(now, left, mut fields)
         if fields.len() == 0 {
