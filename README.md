@@ -179,7 +179,6 @@ These are medians of 3 runs on a virtual machine with an Intel Xeon Gold 6152 at
 - A subscriber, or a client with `MONITOR`, that falls more than 32 MiB behind is disconnected.
 - `LRANGE` and `HGETALL` build the whole reply in memory before sending it.
 - Everything runs on one thread. A slow command, or a slow `fsync`, delays every client.
-- When the number of keys outgrows the key table, Pulse rebuilds it in one go. At about 1.5 million keys that stopped every client for about 0.13 seconds in our test. Redis spreads this work out.
 - Inline requests, the kind you type into `nc`, can't contain quotes.
 - Pulse reads only its own append-only files, not Redis's.
 - A client that sends more commands after `QUIT` or after a malformed request can lose the last replies, because the connection closes with input unread. Redis 7.0.15 did the same in our test.
