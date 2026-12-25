@@ -183,5 +183,3 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `CONFIG SET` accepts only UTF-8 text, also for `requirepass`.
 - `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.
 - A floating-point argument of more than about 5,000 characters is refused.
-- `LSET` and `LINSERT` move the items between that place and the nearer end. In the middle of a list of 100,000 items, `LSET` takes 0.7 ms, and 0.01 ms in Redis.
-- `COPY` of a list with 1,000 short items takes about 12 times as long as in Redis, because Pulse allocates every item.

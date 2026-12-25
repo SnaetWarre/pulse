@@ -1,0 +1,483 @@
+/// The items of a list, packed in blocks of about `BLOCK` bytes. An item costs two bytes besides its
+/// own, not an allocation. Adding and removing at either end takes constant time. Finding an item by
+/// position takes a binary search over the blocks and a walk inside one of them.
+///
+/// In a block an item is its length, its bytes and its length again, so a walk goes both ways. A
+/// length takes one byte up to 254. A longer one is four bytes, with a 255 on the outer side.
+namespace pulse.deque
+
+/// A block gets no more items once it is this long. A longer item has a block of its own.
+priv const BLOCK: u64 = 2048
+priv const LONG: u64 = 255
+
+priv struct Block {
+    /// The items are from `start` on. What is before it is room for more.
+    data: Vec<u8> = []
+    start: u32 = 0
+    n: u32 = 0
+    /// The number of its first item. Items count up along the list, and the first may be negative.
+    first: i64 = 0
+}
+
+pub struct Deque {
+    /// The blocks in use are those from `head` on, and none of them is empty.
+    blocks: Vec<Block> = []
+    head: u64 = 0
+    count: u64 = 0
+}
+
+/// A place between two items, for walks in both directions. Good until the list changes.
+@derive(Copy)
+pub struct Cursor {
+    block: u64
+    at: u64
+}
+
+pub fn Deque.new() -> Deque { Deque {} }
+
+@inline(always)
+pub fn Deque.len(d: Deque) -> u64 { d.count }
+
+/// With more blocks than this, `size` doesn't look at each of them.
+priv const FEW: u64 = 8
+
+/// The memory that the list takes without the struct itself, given the length of all items together.
+/// For a long list it is about right: all its blocks but the first and the last are close to full.
+pub fn Deque.size(d: Deque, bytes: u64) -> u64 {
+    let sum = pulse.dict.block_size(d.blocks.cap() * std.mem.size_of<Block>())
+    let n = d.blocks.len() - d.head
+    if n > FEW { return sum + bytes + d.count * 2 + n * 32 }
+    for k in d.head..d.blocks.len() { sum += pulse.dict.block_size(d.blocks[k].data.cap()) }
+    sum
+}
+
+/// The bytes an item of `n` bytes takes.
+@inline(always)
+priv fn packed(n: u64) -> u64 { if n < LONG { n + 2 } else { n + 10 } }
+
+@inline(always)
+priv fn live(b: Block) -> u64 { b.data.len() - b.start.to_u64() }
+
+/// The length of the item that begins at `at`, and where its bytes begin.
+@inline(always)
+priv fn item_from(data: [u8], at: u64) -> (u64, u64) {
+    let n = data[at].to_u64()
+    if n < LONG { (n, at + 1) } else { (std.bytes.load_u32_le(data, at + 1).to_u64(), at + 5) }
+}
+
+/// The length of the item that ends before `end`, and where its bytes begin.
+@inline(always)
+priv fn item_before(data: [u8], end: u64) -> (u64, u64) {
+    let n = data[end - 1].to_u64()
+    if n < LONG { return (n, end - 1 - n) }
+    let long = std.bytes.load_u32_le(data, end - 5).to_u64()
+    (long, end - 5 - long)
+}
+
+@inline(always)
+priv fn push_packed(mut out: Vec<u8>, item: [u8]) {
+    let n = item.len()
+    if n < LONG {
+        out.push_byte(n.to_u8())
+        out.push_bytes(item)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(255)
+        out.push_u32_le(n.to_u32())
+        out.push_bytes(item)
+        out.push_u32_le(n.to_u32())
+        out.push_byte(255)
+    }
+}
+
+/// Writes the packed `item` over the bytes from `at` on.
+@inline(always)
+priv fn write_packed(mut data: Vec<u8>, at: u64, item: [u8]) {
+    let n = item.len()
+    let from = if n < LONG { at + 1 } else { at + 5 }
+    if n < LONG {
+        data[at] = n.to_u8()
+        data[from + n] = n.to_u8()
+    } else {
+        data[at] = 255
+        data.put_u32_le(at + 1, n.to_u32())
+        data.put_u32_le(from + n, n.to_u32())
+        data[from + n + 4] = 255
+    }
+    let into: [u8] = data.slice_mut(from, from + n)
+    let _ = into.copy_bytes(item)
+}
+
+/// Moves what `b` holds to a buffer of `cap` bytes, `start` bytes from its beginning.
+priv fn rehouse(mut b: Block, cap: u64, start: u64) {
+    let data: Vec<u8> = Vec.with_capacity(cap)
+    data.resize_u8(start, 0)
+    data.push_bytes(b.data.view_of()[b.start.to_u64()..b.data.len()])
+    b.data = move data
+    b.start = start.to_u32()
+}
+
+/// How big a buffer gets that holds `need` bytes and may grow.
+priv fn roomy(need: u64) -> u64 {
+    let c: u64 = 16
+    while c < need && c < BLOCK { c *= 2 }
+    if c < need { need } else { c }
+}
+
+/// Makes room for `size` more bytes at the front of `b`, or at its end.
+@inline(never)
+priv fn make_room(mut b: Block, size: u64, front: bool) {
+    let used = live(b)
+    let cap = b.data.cap()
+    let spare = if cap > used + size { cap - used - size } else { 0 }
+    if spare >= cap / 4 && spare > 0 {
+        // Most of it is room on the other side. Share it, so that using both ends in turn stays cheap.
+        rehouse(mut b, cap, if front { size + spare / 2 } else { spare / 2 })
+        return
+    }
+    let next = roomy(used + size + used / 2)
+    rehouse(mut b, next, if front { next - used } else { b.start.to_u64() / 2 })
+}
+
+/// Puts an empty block before all others and returns its index.
+priv fn block_front(mut d: Deque, first: i64) -> u64 {
+    if d.head == 0 {
+        let gap = d.blocks.len()
+        let blocks: Vec<Block> = Vec.with_capacity(gap * 2 + 1)
+        for _ in 0..gap { blocks.push(Block {}) }
+        for b in move std.mem.replace(mut d.blocks, []) { blocks.push(move b) }
+        d.blocks = move blocks
+        if gap == 0 {
+            d.blocks.push(Block { first })
+            return 0
+        }
+        d.head = gap
+    }
+    d.head -= 1
+    d.blocks[d.head] = Block { first }
+    d.head
+}
+
+priv fn block_back(mut d: Deque, first: i64) {
+    if d.blocks.len() == 0 { d.blocks = Vec.with_capacity(1) }
+    d.blocks.push(Block { first })
+}
+
+/// Takes away the first block, which has no items left.
+priv fn drop_front_block(mut d: Deque) {
+    d.blocks[d.head] = Block {}
+    d.head += 1
+    if d.head == d.blocks.len() {
+        d.blocks.clear()
+        d.head = 0
+    } else if d.head >= 16 && d.head > d.blocks.len() / 4 * 3 {
+        let kept: Vec<Block> = Vec.with_capacity((d.blocks.len() - d.head) * 2)
+        let i: u64 = 0
+        for b in move std.mem.replace(mut d.blocks, []) {
+            if i >= d.head { kept.push(move b) }
+            i += 1
+        }
+        d.blocks = move kept
+        d.head = 0
+    }
+}
+
+/// Takes away the last block, which has no items left.
+priv fn drop_back_block(mut d: Deque) {
+    let _ = d.blocks.try_pop()
+    if d.head == d.blocks.len() {
+        d.blocks.clear()
+        d.head = 0
+    }
+}
+
+@inline(always)
+pub fn Deque.push_back(mut d: Deque, item: [u8]) {
+    let size = packed(item.len())
+    let k = d.blocks.len()
+    if k == d.head || live(d.blocks[k - 1]) + size > BLOCK { add_back(mut d) } else { k -= 1 }
+    if d.blocks[k].data.len() + size > d.blocks[k].data.cap() { grow_back(mut d, k, size) }
+    push_packed(mut d.blocks[k].data, item)
+    d.blocks[k].n += 1
+    d.count += 1
+}
+
+/// Adds a block at the end. Its index is the number of blocks there were.
+@inline(never)
+priv fn add_back(mut d: Deque) {
+    let k = d.blocks.len()
+    if k == d.head { block_back(mut d, 0); return }
+    block_back(mut d, d.blocks[k - 1].first + d.blocks[k - 1].n.to_i64())
+}
+
+@inline(never)
+priv fn grow_back(mut d: Deque, k: u64, size: u64) {
+    if d.blocks[k].n == 0 {
+        // The list outgrew a block, so this one will fill up too.
+        d.blocks[k].data = Vec.with_capacity(if k == d.head || size > BLOCK { size } else { BLOCK })
+        return
+    }
+    make_room(mut d.blocks[k], size, false)
+}
+
+@inline(always)
+pub fn Deque.push_front(mut d: Deque, item: [u8]) {
+    let size = packed(item.len())
+    if d.count == 0 || live(d.blocks[d.head]) + size > BLOCK { add_front(mut d, size) }
+    let k = d.head
+    if d.blocks[k].start.to_u64() < size { make_room(mut d.blocks[k], size, true) }
+    let at = d.blocks[k].start.to_u64() - size
+    write_packed(mut d.blocks[k].data, at, item)
+    d.blocks[k].start = at.to_u32()
+    d.blocks[k].n += 1
+    d.blocks[k].first -= 1
+    d.count += 1
+}
+
+@inline(never)
+priv fn add_front(mut d: Deque, size: u64) {
+    let only = d.count == 0
+    let k = block_front(mut d, if only { 0 } else { d.blocks[d.head].first })
+    let room = if only || size > BLOCK { size } else { BLOCK }
+    d.blocks[k].data = Vec.zeroed_u8(room)
+    d.blocks[k].start = room.to_u32()
+}
+
+/// The first or the last item.
+@inline(always)
+pub fn Deque.end(d: Deque, front: bool) -> Option<[u8]> from { d } {
+    if d.count == 0 { return .None }
+    let k = if front { d.head } else { d.blocks.len() - 1 }
+    let data = d.blocks[k].data.view_of()
+    let (n, from) = if front { item_from(data, d.blocks[k].start.to_u64()) } else { item_before(data, data.len()) }
+    .Some(data[from..from + n])
+}
+
+/// Removes the first or the last item. The list must have one.
+@inline(always)
+pub fn Deque.drop_end(mut d: Deque, front: bool) {
+    let k = if front { d.head } else { d.blocks.len() - 1 }
+    d.count -= 1
+    d.blocks[k].n -= 1
+    if d.blocks[k].n == 0 {
+        if front { drop_front_block(mut d) } else { drop_back_block(mut d) }
+        return
+    }
+    if front {
+        let at = d.blocks[k].start.to_u64()
+        let (n, _) = item_from(d.blocks[k].data.view_of(), at)
+        d.blocks[k].start = (at + packed(n)).to_u32()
+        d.blocks[k].first += 1
+    } else {
+        let end = d.blocks[k].data.len()
+        let (n, _) = item_before(d.blocks[k].data.view_of(), end)
+        d.blocks[k].data.truncate(end - packed(n))
+    }
+}
+
+/// Removes and returns the first or the last item.
+pub fn Deque.pop(mut d: Deque, front: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if d.end(front) is .Some(v) {
+        out.reserve_u8(v.len())
+        out.push_bytes(v)
+    } else { return .None }
+    d.drop_end(front)
+    .Some(move out)
+}
+
+/// The place before item `i`, which may be the length of the list.
+pub fn Deque.seek(d: Deque, i: u64) -> Cursor {
+    if i >= d.count { return Cursor { block: d.blocks.len(), at: 0 } }
+    let want = d.blocks[d.head].first + i.to_i64()
+    let lo = d.head
+    let hi = d.blocks.len()
+    // The last block that begins at or before the item.
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if d.blocks[mid].first <= want { lo = mid } else { hi = mid }
+    }
+    let data = d.blocks[lo].data.view_of()
+    let skip = (want - d.blocks[lo].first).to_u64()
+    let n = d.blocks[lo].n.to_u64()
+    let at = d.blocks[lo].start.to_u64()
+    if skip <= n / 2 {
+        for _ in 0..skip { at += packed(item_from(data, at).0) }
+    } else {
+        at = data.len()
+        for _ in skip..n { at -= packed(item_before(data, at).0) }
+    }
+    Cursor { block: lo, at }
+}
+
+/// The item after the cursor, which moves past it.
+@inline(always)
+pub fn Deque.next(d: Deque, mut c: Cursor) -> Option<[u8]> from { d } {
+    if c.block >= d.blocks.len() { return .None }
+    let data = d.blocks[c.block].data.view_of()
+    let (n, from) = item_from(data, c.at)
+    c.at += packed(n)
+    if c.at >= data.len() {
+        c.block += 1
+        c.at = if c.block < d.blocks.len() { d.blocks[c.block].start.to_u64() } else { 0 }
+    }
+    .Some(data[from..from + n])
+}
+
+/// The item before the cursor, which moves back over it.
+@inline(always)
+pub fn Deque.prev(d: Deque, mut c: Cursor) -> Option<[u8]> from { d } {
+    if c.block >= d.blocks.len() || c.at <= d.blocks[c.block].start.to_u64() {
+        if c.block <= d.head { return .None }
+        c.block -= 1
+        c.at = d.blocks[c.block].data.len()
+    }
+    let data = d.blocks[c.block].data.view_of()
+    let (n, from) = item_before(data, c.at)
+    c.at -= packed(n)
+    .Some(data[from..from + n])
+}
+
+/// Item `i`.
+pub fn Deque.get(d: Deque, i: u64) -> Option<[u8]> from { d } {
+    let c = d.seek(i)
+    d.next(mut c)
+}
+
+/// Puts `item` before item `i`, or in its place. `i` must be a position in the list.
+priv fn splice(mut d: Deque, i: u64, item: [u8], replace: bool) {
+    let c = d.seek(i)
+    let k = c.block
+    let end = d.blocks[k].data.len()
+    let old = if replace { packed(item_from(d.blocks[k].data.view_of(), c.at).0) } else { 0 }
+    if old == packed(item.len()) {
+        write_packed(mut d.blocks[k].data, c.at, item)
+        return
+    }
+    let from = d.blocks[k].start.to_u64()
+    let data: Vec<u8> = Vec.with_capacity(roomy(end - from - old + packed(item.len())))
+    data.push_bytes(d.blocks[k].data.view_of()[from..c.at])
+    push_packed(mut data, item)
+    data.push_bytes(d.blocks[k].data.view_of()[c.at + old..end])
+    d.blocks[k].data = move data
+    d.blocks[k].start = 0
+    if !replace {
+        d.blocks[k].n += 1
+        d.count += 1
+        for j in k + 1..d.blocks.len() { d.blocks[j].first += 1 }
+    }
+    if live(d.blocks[k]) > BLOCK * 2 && d.blocks[k].n > 1 { split(mut d, k) }
+}
+
+/// Makes two blocks of block `k`, at the item in the middle of its bytes.
+priv fn split(mut d: Deque, k: u64) {
+    let left: u32 = 0
+    let at = d.blocks[k].start.to_u64()
+    let end = d.blocks[k].data.len()
+    let middle = at + (end - at) / 2
+    while left == 0 || at < middle && left + 1 < d.blocks[k].n {
+        at += packed(item_from(d.blocks[k].data.view_of(), at).0)
+        left += 1
+    }
+    let data: Vec<u8> = Vec.with_capacity(end - at)
+    data.push_bytes(d.blocks[k].data.view_of()[at..end])
+    let right = Block { data: move data, n: d.blocks[k].n - left, first: d.blocks[k].first + left.to_i64() }
+    d.blocks[k].data.truncate(at)
+    d.blocks[k].n = left
+    rehouse(mut d.blocks[k], live(d.blocks[k]), 0)
+    d.blocks.insert(k + 1, move right) ?? ()
+}
+
+/// Gives item `i` another value. Returns whether there is such an item.
+pub fn Deque.set(mut d: Deque, i: u64, item: [u8]) -> bool {
+    if i >= d.count { return false }
+    splice(mut d, i, item, true)
+    true
+}
+
+/// Puts `item` before item `i`, or at the end if `i` is the length.
+pub fn Deque.insert(mut d: Deque, i: u64, item: [u8]) {
+    if i == 0 { d.push_front(item) } else if i >= d.count { d.push_back(item) } else { splice(mut d, i, item, false) }
+}
+
+/// Removes up to `most` items equal to `item`, from the first on or from the last on, and returns
+/// how many. It only touches blocks that hold one.
+pub fn Deque.remove_all(mut d: Deque, item: [u8], most: u64, from_back: bool) -> u64 {
+    let gone: u64 = 0
+    let total = d.blocks.len() - d.head
+    for j in 0..total {
+        if gone == most { break }
+        let k = if from_back { d.blocks.len() - 1 - j } else { d.head + j }
+        gone += thin(mut d.blocks[k], item, most - gone, from_back)
+    }
+    if gone > 0 {
+        d.count -= gone
+        tidy(mut d)
+    }
+    gone
+}
+
+/// `remove_all` for one block.
+priv fn thin(mut b: Block, item: [u8], most: u64, from_back: bool) -> u64 {
+    // Where the matches begin.
+    let hits: Vec<u64> = []
+    let size = packed(item.len())
+    let at = if from_back { b.data.len() } else { b.start.to_u64() }
+    for _ in 0..b.n {
+        if hits.len() == most { break }
+        let data = b.data.view_of()
+        let (n, from) = if from_back { item_before(data, at) } else { item_from(data, at) }
+        if from_back { at -= packed(n) }
+        if n == item.len() && data[from..from + n].eq(item) { hits.push(at) }
+        if !from_back { at += packed(n) }
+    }
+    let gone = hits.len()
+    if gone == 0 { return 0 }
+    if from_back { hits.reverse() }
+    let kept: Vec<u8> = Vec.with_capacity(live(b) - gone * size)
+    let from = b.start.to_u64()
+    for h in hits {
+        kept.push_bytes(b.data.view_of()[from..h])
+        from = h + size
+    }
+    kept.push_bytes(b.data.view_of()[from..b.data.len()])
+    b.data = move kept
+    b.start = 0
+    b.n -= gone.to_u32()
+    gone
+}
+
+/// Drops empty blocks, joins small neighbours and numbers the items again.
+priv fn tidy(mut d: Deque) {
+    let blocks: Vec<Block> = Vec.with_capacity(d.blocks.len() - d.head)
+    let first: i64 = 0
+    for b in move std.mem.replace(mut d.blocks, []) {
+        if b.n == 0 { continue }
+        let last = blocks.len()
+        if last > 0 && live(blocks[last - 1]) + live(b) <= BLOCK / 2 {
+            blocks[last - 1].data.push_bytes(b.data.view_of()[b.start.to_u64()..b.data.len()])
+            blocks[last - 1].n += b.n
+        } else {
+            b.first = first
+            blocks.push(move b)
+            last += 1
+        }
+        first = blocks[last - 1].first + blocks[last - 1].n.to_i64()
+    }
+    d.blocks = move blocks
+    d.head = 0
+}
+
+/// Removes the first or the last `n` items, or all there are.
+pub fn Deque.trim(mut d: Deque, n: u64, front: bool) {
+    let left = pulse.cmd.least(n, d.count)
+    while left > 0 {
+        let k = if front { d.head } else { d.blocks.len() - 1 }
+        let here = d.blocks[k].n.to_u64()
+        if here > left { break }
+        left -= here
+        d.count -= here
+        if front { drop_front_block(mut d) } else { drop_back_block(mut d) }
+    }
+    for _ in 0..left { d.drop_end(front) }
+}

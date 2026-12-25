@@ -29,7 +29,8 @@ pub fn write_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64, mut out: Vec<u8>) ->
             out.push_byte(18)
             let w = pulse.rdb.ListWriter.new()
             let items = ctx.db.lists.at[id].items
-            for i in 0..items.len() { if items.get(i) is .Some(x) { w.push(x.view_of()) } }
+            let c = items.seek(0)
+            while items.next(mut c) is .Some(x) { w.push(x) }
             w.finish(mut out)
         },
         .Hash | .Set => {
@@ -208,7 +209,7 @@ fn read(ctx: pulse.ctx.Ctx, payload: [u8]) -> Ready fails { pulse.rdb.Bad } {
         .Str(s) => Ready.Str(s),
         .List(items) => {
             let l = pulse.db.List {}
-            for x in items { pulse.cmd_list.push_item(mut l, x.clone(), false, ctx.list_lp_size) }
+            for x in items { pulse.cmd_list.push_item(mut l, x, false, ctx.list_lp_size) }
             // Redis turns only a single node into the compact form, and not the oldest form of all.
             if kind == 10 || kind == 14 && nodes(payload)? > 1 { l.big = true }
             Ready.List(move l)
@@ -275,12 +276,12 @@ fn read_packed(ctx: pulse.ctx.Ctx, body: [u8]) -> Ready fails { pulse.rdb.Bad } 
         for _ in 0..nodes {
             let form = pulse.rdb.rd_len(mut r)?
             let raw = pulse.rdb.rd_string(mut r)?
-            if form == 1 { pulse.cmd_list.push_item(mut l, move raw, false, ctx.list_lp_size); continue }
+            if form == 1 { pulse.cmd_list.push_item(mut l, raw, false, ctx.list_lp_size); continue }
             if form != 2 { fail pulse.rdb.Bad {} }
             let w = pulse.rdb.Walk.open(raw)?
             for _ in 0..w.n {
                 r.item()?
-                pulse.cmd_list.push_item(mut l, w.next(mut one)?.bytes(raw, one).to_vec(), false, ctx.list_lp_size)
+                pulse.cmd_list.push_item(mut l, w.next(mut one)?.bytes(raw, one), false, ctx.list_lp_size)
             }
         }
         if r.i != body.len() { fail pulse.rdb.Bad {} }
