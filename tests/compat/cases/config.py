@@ -80,4 +80,21 @@ def build():
         cmd("CONFIG", "SET", "maxmemory", "0"),
     ], cleanup=CLEAN))
 
+    cases.append(C("config-unit-alone-and-flag-b", "config|set", [
+        cmd("CONFIG", "SET", "maxmemory", "100mb"),
+        cmd("CONFIG", "SET", "maxmemory", "gb"),
+        cmd("CONFIG", "GET", "maxmemory"),
+        cmd("CONFIG", "SET", "maxmemory", "100mb"),
+        cmd("CONFIG", "SET", "maxmemory", ""),
+        cmd("CONFIG", "GET", "maxmemory"),
+        cmd("CONFIG", "SET", "maxmemory", "kb1"),
+        cmd("CONFIG", "SET", "maxmemory", "-gb"),
+        cmd("CONFIG", "SET", "notify-keyspace-events", "abc"),
+        cmd("CONFIG", "GET", "notify-keyspace-events"),
+        cmd("CONFIG", "SET", "notify-keyspace-events", "mbg"),
+        cmd("CONFIG", "GET", "notify-keyspace-events"),
+        cmd("CONFIG", "SET", "notify-keyspace-events", "bAKE"),
+        cmd("CONFIG", "GET", "notify-keyspace-events"),
+    ], cleanup=CLEAN))
+
     return cases

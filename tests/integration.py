@@ -1864,9 +1864,9 @@ EXPIRE no 100|DEL s no|UNLINK no|TOUCH s no|RENAME s d|LCS s s2|LCS s no|SUBSTR 
 
     for c, l in zip(conns, listeners):
         setup(c)
-        c.command("CONFIG", "SET", "notify-keyspace-events", "KEm")
+        c.command("CONFIG", "SET", "notify-keyspace-events", "KE$m")
         l.command("PSUBSCRIBE", "__key*")
-    for line in ("GET no", "GET s", "MGET no s no2", "HGET no f", "TTL no", "SET no x", "EXISTS no", "TYPE no3", "OBJECT ENCODING no3", "GETDEL no3", "DEL no3", "EXPIRE no3 1", "SUNION no3 t", "SELECT 1", "GET s"):
+    for line in ("GET no", "GET s", "MGET no s no2", "HGET no f", "TTL no", "SET no x", "EXISTS no", "TYPE no3", "OBJECT ENCODING no3", "GETDEL no3", "DEL no3", "EXPIRE no3 1", "SUNION no3 t", "INCREX f BYFLOAT 1.5", "INCREX n", "SELECT 1", "GET s"):
         for c in conns:
             c.command(*line.split(" "))
     got = []
