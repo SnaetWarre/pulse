@@ -65,7 +65,8 @@ test "wrong rules are refused" {
     assert line(["%~a"]) == SYNTAX
     assert line(["%X~a"]) == SYNTAX
     assert line(["nope"]) == SYNTAX
-    assert line([""]) == SYNTAX
+    assert line(["%RRW~a"]) == SYNTAX
+    assert line(["%"]) == SYNTAX
     assert line(["(+get"]) == "unmatched"
     assert line(["#abc"]) == BAD_HASH
     assert line(["<x"]) == NO_PASSWORD
@@ -73,6 +74,7 @@ test "wrong rules are refused" {
     assert line(["&*", "&a"]) == AFTER_ALL_CHANNELS
     // Spelled this way it is a pattern like any other.
     assert line(["%RW~*", "~a"]) == "user u off sanitize-payload ~* ~a resetchannels -@all"
+    assert line(["", "%R"]) == "user u off sanitize-payload %R~ resetchannels -@all"
 }
 
 test "commands, keys and channels are checked" {
@@ -117,7 +119,7 @@ test "passwords" {
     assert users.accepts(0, b"anything")
     let .Ok(u) = made(["on", ">one", ">two", ">one"]) else { assert false; return }
     assert u.passwords.len() == 2
-    users.put(move u, true)
+    users.put(move u, [])
     let at = users.find(b"u") ?? 0
     assert at == 1
     assert users.accepts(at, b"one")
@@ -125,18 +127,18 @@ test "passwords" {
     assert !users.accepts(at, b"three")
     assert !users.accepts(at, b"")
     let .Ok(off) = made([">one"]) else { assert false; return }
-    users.put(move off, true)
+    users.put(move off, [])
     assert !users.accepts(at, b"one")
 }
 
 test "the place of a deleted user is used again only when that is safe" {
     let users = Users {}
-    users.put(fresh(b"a", false), true)
-    users.put(fresh(b"b", false), true)
-    users.all[1] = .None
-    users.put(fresh(b"c", false), false)
+    users.put(fresh(b"a", false), [])
+    users.put(fresh(b"b", false), [])
+    users.delete(1)
+    users.put(fresh(b"c", false), [1])
     assert users.find(b"c") == .Some(3)
-    users.put(fresh(b"d", false), true)
+    users.put(fresh(b"d", false), [])
     assert users.find(b"d") == .Some(1)
     assert users.find(b"a") == .None
 }

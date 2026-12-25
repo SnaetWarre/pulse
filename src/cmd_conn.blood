@@ -109,7 +109,7 @@ const HELLO_NOAUTH: str = "NOAUTH HELLO must be called with the client already a
 fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let argc = p.argc()
     if argc == 1u64 {
-        if ctx.must_log_in(ses) { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
+        if !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
         reply_hello(mut ctx, mut ses, mut out)
         return .Continue
     }
@@ -164,7 +164,7 @@ fn cmd_hello(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     if have_auth && !pulse.cmd_acl.log_in(mut ctx, mut ses, new_user.view_of(), new_pass.view_of(), p.arg(buf, 0)) {
         return pulse.cmd.fail_with(mut out, pulse.cmd_acl.WRONG_PASSWORD)
     }
-    if ctx.must_log_in(ses) { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
+    if !ses.authenticated { return pulse.cmd.fail_with(mut out, HELLO_NOAUTH) }
     if new_name is .Some(n) { ctx.clients[ses.slot].name = n.clone() }
     ses.resp = proto_i.to_u8()
     ctx.clients[ses.slot].resp = ses.resp

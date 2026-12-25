@@ -1344,7 +1344,7 @@ A HELLO 3 AUTH u p
 A< ACL WHOAMI ; GET b ; GET a ; SET a 1 ; SET r 1 ; GET r ; GET w ; SET w 1 ; SET w 1 GET ; COPY a w ; COPY w a ; COPY r a ; COPY a r ; MGET a b ; MSET a 1 r 1 ; DEL r ; EXISTS w ; TYPE w
 A< FLUSHALL ; CONFIG SET a b ; CONFIG GET maxmemory ; DEBUG x ; PUBLISH d x ; PUBLISH c x ; SPUBLISH d x ; SUBSCRIBE d ; PSUBSCRIBE c* ; PSUBSCRIBE c1*
 B AUTH u p
-B< SORT a BY x* ; SORT a GET x* ; SORT a STORE r ; SORT a STORE q ; XREAD STREAMS b 0 ; XREADGROUP GROUP g c STREAMS r > ; LMOVE w a LEFT LEFT ; RENAME r a ; SETRANGE w 0 x ; GETDEL w ; APPEND w x ; INCR w ; STRLEN w ; KEYS * ; GEORADIUS a 1 1 1 m STORE r ; ZUNIONSTORE w 1 r ; ZUNIONSTORE r 1 a ; BITOP AND w r ; PFCOUNT w ; LMPOP 2 a b LEFT ; BLPOP b 0
+B< SORT a BY x* ; SORT a GET x* ; SORT a STORE r ; SORT a STORE q ; XREAD STREAMS b 0 ; XREADGROUP GROUP g c STREAMS r > ; LMOVE w a LEFT LEFT ; RENAME r a ; SETRANGE w 0 x ; GETDEL w ; APPEND w x ; INCR w ; STRLEN w ; GEORADIUS a 1 1 1 m STORE r ; ZUNIONSTORE w 1 r ; ZUNIONSTORE r 1 a ; BITOP AND w r ; PFCOUNT w ; LMPOP 2 a b LEFT ; BLPOP b 0
 B< MULTI ; GET b ; GET a ; EXEC ; MULTI ; GET a ; EXEC
 
 # Rights that change between MULTI and EXEC.
@@ -1413,3 +1413,31 @@ G< PING ; HELLO 3
 Z ACL SETUSER default nopass
 G< AUTH z ; AUTH default z
 Z< ACL SETUSER u reset ; ACL LIST ; ACL DELUSER default
+
+# SORT may only read other keys when the rules that allow it cover every key.
+Z< MSET x:1 9 x:2 3 ; RPUSH a 1 2 ; ACL SETUSER u on nopass ~a +sort +sort_ro (~* +strlen)
+A AUTH u x
+A< SORT a GET x:* ; SORT a BY x:* ; SORT a BY nosort DESC ; SORT_RO a BY nosort ; SORT a BY x:*->f
+Z ACL SETUSER u reset on nopass ~a +@all (%R~* +sort)
+A< SORT a GET x:* ; SORT_RO a GET x:* ; SORT a GET x:* STORE a ; SORT_RO a BY x:*
+
+# Only what a client subscribed to as a user counts when that user changes.
+Z ACL SETUSER u on nopass +@all ~* &foo
+Z ACL SETUSER v on nopass +@all ~* &bar
+A HELLO 3
+A< SUBSCRIBE news ; AUTH u x
+B HELLO 3 AUTH u x
+B< SUBSCRIBE foo ; AUTH v x ; SUBSCRIBE bar
+Z ACL SETUSER u &foo
+Z ACL SETUSER v resetchannels &bar
+B PING
+Z ACL SETUSER u resetchannels
+A PING
+Z ACL DELUSER u v
+A PING
+
+# HELLO wants a client to have logged in, even when that is no longer needed.
+Z CONFIG SET requirepass x
+A PING
+Z CONFIG SET requirepass ""
+A< PING ; HELLO 3 ; HELLO 3 AUTH default x

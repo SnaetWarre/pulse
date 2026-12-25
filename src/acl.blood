@@ -82,11 +82,21 @@ pub struct Entry {
 pub struct Users {
     /// The first is `default`. A place without a user is `.None`, so that the others keep theirs.
     pub all: Vec<Option<User>> = [.Some(first_user())]
+    /// The place of each name.
+    names: Map<Vec<u8>, u64> = first_names()
+    /// The places of deleted users.
+    gaps: Vec<u64> = []
     /// The newest is last.
     pub log: Vec<Entry> = []
     pub next_entry: u64 = 0
     /// How many commands were refused, by `Reason`.
     pub refused: [u64; 4] = [0; 4]
+}
+
+fn first_names() -> Map<Vec<u8>, u64> {
+    let m: Map<Vec<u8>, u64> = Map.new()
+    m.insert(b"default".to_vec(), 0)
+    m
 }
 
 fn first_user() -> User {
@@ -100,31 +110,33 @@ fn first_user() -> User {
 
 /// The place of the user called `name`.
 pub fn Users.find(users: Users, name: [u8]) -> Option<u64> {
-    for i in 0..users.all.len() {
-        if users.all[i] is .Some(u) && u.name.view_of().eq(name) { return .Some(i) }
-    }
-    .None
+    .Some(std.Map.values_view(users.names)[users.names.index_of_slice_opt(name) ?? return .None])
 }
 
 /// A copy of the user in place `at`, to change and `put` back.
 pub fn Users.duplicate(users: Users, at: u64) -> User { if users.all[at] is .Some(u) { u.clone() } else { User {} } }
 
-/// Takes in a new or changed user. `reuse` allows the place of a deleted one, whose clients must all
-/// be gone by then.
-pub fn Users.put(mut users: Users, move u: User, reuse: bool) {
+/// Whether there are places of deleted users.
+pub fn Users.has_gaps(users: Users) -> bool { users.gaps.len() > 0 }
+
+pub fn Users.delete(mut users: Users, at: u64) {
+    if users.all[at] is .Some(u) { let _ = users.names.remove(u.name.clone()) }
+    users.all[at] = .None
+    users.gaps.push(at)
+}
+
+/// Takes in a new or changed user. A new one doesn't get the place of a deleted one that is in `busy`,
+/// because clients still have it.
+pub fn Users.put(mut users: Users, move u: User, busy: Vec<u64>) {
     if users.find(u.name.view_of()) is .Some(at) {
         users.all[at] = .Some(move u)
         return
     }
-    if reuse {
-        for i in 1..users.all.len() {
-            if users.all[i] is .None {
-                users.all[i] = .Some(move u)
-                return
-            }
-        }
-    }
-    users.all.push(.Some(move u))
+    let i: u64 = 0
+    while i < users.gaps.len() && busy.contains(users.gaps[i]) { i += 1 }
+    let at = if i < users.gaps.len() { users.gaps.try_remove(i) ?? users.all.len() } else { users.all.len() }
+    users.names.insert(u.name.clone(), at)
+    if at < users.all.len() { users.all[at] = .Some(move u) } else { users.all.push(.Some(move u)) }
 }
 
 /// Whether the user in place `at` may do everything.
@@ -282,15 +294,14 @@ fn Permits.rule(mut p: Permits, rule: [u8]) -> Option<str> {
             let access: u8 = 0
             let i: u64 = 1
             while i < rule.len() && rule[i] != '~' {
-                match rule[i] {
-                    'R' | 'r' => access = access | READS,
-                    'W' | 'w' => access = access | WRITES,
-                    _ => return .Some(SYNTAX),
-                }
+                let one = match rule[i] { 'R' | 'r' => READS, 'W' | 'w' => WRITES, _ => return .Some(SYNTAX) }
+                if access & one != 0 { return .Some(SYNTAX) }
+                access = access | one
                 i += 1
             }
-            if access == 0 || i == rule.len() { return .Some(SYNTAX) }
-            p.key_rule(access, rule[i + 1..rule.len()])
+            if access == 0 { return .Some(SYNTAX) }
+            // Without a `~` the pattern is empty, as in Redis.
+            p.key_rule(access, if i == rule.len() { rule[i..i] } else { rule[i + 1..rule.len()] })
         },
         '&' => {
             let text = rule[1..rule.len()]
@@ -337,7 +348,7 @@ pub fn User.rule(mut u: User, rule: [u8], open_channels: bool) -> Option<str> {
         u = fresh(name.view_of(), open_channels)
         return .None
     }
-    if rule.len() == 0 { return .Some(SYNTAX) }
+    if rule.len() == 0 { return .None }
     let rest = rule[1..rule.len()]
     match rule[0] {
         '>' => { u.add_password(hash_of(rest)); .None },
@@ -392,27 +403,25 @@ fn User.drop_password(mut u: User, hash: Vec<u8>) -> Option<str> {
 /// opens one that never closes.
 pub fn joined(words: Vec<Vec<u8>>) -> Vec<Vec<u8>> fails { Unmatched } {
     let r: Vec<Vec<u8>> = []
-    let open: Option<Vec<u8>> = .None
+    let open = false
+    let sofar = std.bytes.Bytes.new()
     let start: Vec<u8> = []
     for w in words {
         let v = w.view_of()
-        let whole = if open is .Some(sofar) {
-            let b = std.bytes.Bytes.new()
-            b.push_bytes(sofar.view_of())
-            b.push_byte(' ')
-            b.push_bytes(v)
-            b.into_vec()
-        } else {
+        if open { sofar.push_byte(' ') } else {
             if v.len() == 0 || v[0] != '(' { r.push(w.clone()); continue }
             start = w.clone()
-            w.clone()
+            open = true
         }
-        if whole.view_of()[whole.len() - 1] == ')' {
-            r.push(whole)
-            open = .None
-        } else { open = .Some(whole) }
+        sofar.push_bytes(v)
+        let whole = sofar.view_of()
+        if whole[whole.len() - 1] == ')' {
+            r.push(whole.to_vec())
+            sofar.clear()
+            open = false
+        }
     }
-    if open is .Some(_) { fail Unmatched { word: start } }
+    if open { fail Unmatched { word: start } }
     r
 }
 
@@ -501,9 +510,12 @@ pub fn User.refuses(u: User, req: pulse.resp.Parser, buf: [u8], start: u64, id: 
     worst
 }
 
-/// Whether the user may read every key.
-pub fn User.reads_all(u: User) -> bool {
+/// Whether the same permissions allow this command, whose id is `id`, and reading every key.
+pub fn User.reads_all(u: User, req: pulse.resp.Parser, buf: [u8], id: u64) -> bool {
+    if u.free { return true }
+    let w = wants(req, buf, 0, id)
     for p in u.permits {
+        if p.check(req, buf, 0, id, w) is .Some(_) { continue }
         if p.all_keys { return true }
         for k in p.keys { if k.access & READS != 0 && k.text.view_of().eq(b"*") { return true } }
     }

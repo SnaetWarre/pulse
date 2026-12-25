@@ -88,7 +88,7 @@ pub struct Client {
     pub created_ms: i64 = 0
     pub active_ms: i64 = 0
     /// The names it subscribed to, by kind. Empty until its first subscription.
-    subs: Vec<std.SecureMap<Vec<u8>, bool>> = []
+    subs: Vec<std.SecureMap<Vec<u8>, u64>> = []
     /// Its command waits, for a key or for the end of a pause.
     pub blocked: bool = false
     /// Its command waits for the end of a pause.
@@ -936,8 +936,8 @@ pub fn Ctx.subscribe(mut ctx: Ctx, mut ses: Session, name: [u8], kind: u64) {
     } else {
         ctx.topics[kind].insert(name.to_vec(), [who])
     }
-    if ctx.clients[ses.slot].subs.len() == 0 { for _ in 0..3 { ctx.clients[ses.slot].subs.push(std.SecureMap.with_key<Vec<u8>, bool>(ctx.db.key)) } }
-    ctx.clients[ses.slot].subs[kind].insert(name.to_vec(), true)
+    if ctx.clients[ses.slot].subs.len() == 0 { for _ in 0..3 { ctx.clients[ses.slot].subs.push(std.SecureMap.with_key<Vec<u8>, u64>(ctx.db.key)) } }
+    ctx.clients[ses.slot].subs[kind].insert(name.to_vec(), ses.user)
     ctx.refresh_pubsub_mode(mut ses)
 }
 
@@ -951,7 +951,7 @@ pub fn Ctx.unsubscribe(mut ctx: Ctx, mut ses: Session, name: [u8], kind: u64) {
 /// Ends every subscription of a kind and returns their names.
 pub fn Ctx.unsubscribe_all(mut ctx: Ctx, slot: u64, kind: u64) -> Vec<Vec<u8>> {
     if ctx.sub_count(slot, kind) == 0 { return [] }
-    let gone = std.mem.replace(mut ctx.clients[slot].subs[kind], std.SecureMap.with_key<Vec<u8>, bool>(ctx.db.key))
+    let gone = std.mem.replace(mut ctx.clients[slot].subs[kind], std.SecureMap.with_key<Vec<u8>, u64>(ctx.db.key))
     let names = gone.keys_view().to_vec()
     let sid = ctx.clients[slot].id
     for n in names { let _ = ctx.leave_topic(sid, n.view_of(), kind) }
@@ -963,9 +963,19 @@ pub fn Ctx.sub_count(ctx: Ctx, slot: u64, kind: u64) -> u64 {
     if ctx.clients[slot].subs.len() == 0 { 0 } else { ctx.clients[slot].subs[kind].len() }
 }
 
-/// The names of a kind that the client in `slot` subscribed to.
-pub fn Ctx.sub_names(ctx: Ctx, slot: u64, kind: u64) -> Vec<Vec<u8>> {
-    if ctx.clients[slot].subs.len() == 0 { [] } else { ctx.clients[slot].subs[kind].keys_view().to_vec() }
+/// The names of a kind that the client in `slot` subscribed to as the user in place `user`.
+pub fn Ctx.subs_made_by(ctx: Ctx, slot: u64, kind: u64, user: u64) -> Vec<Vec<u8>> {
+    let r: Vec<Vec<u8>> = []
+    if ctx.sub_count(slot, kind) == 0 { return r }
+    let subs = ctx.clients[slot].subs[kind]
+    for i in 0..subs.len() { if subs.values_view()[i] == user { r.push(subs.keys_view()[i].clone()) } }
+    r
+}
+
+/// Whether the client in `slot` has a subscription that it made as the user in place `user`.
+pub fn Ctx.heard_as(ctx: Ctx, slot: u64, user: u64) -> bool {
+    for kind in [CHANNEL, PATTERN, SHARD] { if ctx.subs_made_by(slot, kind, user).len() > 0 { return true } }
+    false
 }
 
 /// Whether the client in `slot` has any subscription.

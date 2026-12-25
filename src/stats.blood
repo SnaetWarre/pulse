@@ -279,14 +279,14 @@ pub fn secrets(id: u64, p: pulse.resp.Parser, buf: [u8]) -> Vec<bool> {
     let hello = id == pulse.table.C_HELLO
     let i: u64 = 2
     if id == pulse.table.C_MIGRATE { i = 6 } else if id == pulse.table.C_AUTH { i = 1 }
-    else if !hello && id != pulse.table.C_CONFIG_SET && id != pulse.table.C_ACL_SETUSER { return [] }
+    else if !hello && id != pulse.table.C_CONFIG_SET && !names_user(id) { return [] }
     let r = std.Vec.filled(argc, false)
     while i < argc {
         let a = p.arg(buf, i)
         i += 1
         // How many secret words follow.
         let n: u64 = 0
-        if id == pulse.table.C_AUTH || id == pulse.table.C_ACL_SETUSER {
+        if id == pulse.table.C_AUTH || names_user(id) {
             i -= 1
             n = argc - i
         } else if id == pulse.table.C_CONFIG_SET {
@@ -305,6 +305,9 @@ pub fn secrets(id: u64, p: pulse.resp.Parser, buf: [u8]) -> Vec<bool> {
     }
     r
 }
+
+/// Whether all arguments of a command are about a user.
+fn names_user(id: u64) -> bool { id == pulse.table.C_ACL_SETUSER || id == pulse.table.C_ACL_GETUSER || id == pulse.table.C_ACL_DELUSER }
 
 /// Whether a parameter holds a password, or the name of a user.
 fn is_password(name: [u8]) -> bool {

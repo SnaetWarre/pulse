@@ -27,9 +27,11 @@ pub const WRONG_PASSWORD: str = "WRONGPASS invalid username-password pair or use
 
 /// Logs the client in if these are the name and password of a user. `with` is the command it used.
 pub fn log_in(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, user: [u8], pass: [u8], with: [u8]) -> bool {
-    if ctx.users.find(user) is .Some(at) && ctx.users.accepts(at, pass) {
-        ctx.log_in(mut ses, at)
-        return true
+    if ctx.users.find(user) is .Some(at) {
+        if ctx.users.accepts(at, pass) {
+            ctx.log_in(mut ses, at)
+            return true
+        }
     }
     note(mut ctx, ses, .Auth, with, user)
     false
@@ -57,7 +59,7 @@ fn cmd_auth(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
 pub fn denied(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], id: u64) -> Option<pulse.acl.Refusal> {
     let r = if ctx.users.all[ses.user] is .Some(u) { u.refuses(p, buf, 0, id) ?? return .None } else { pulse.acl.Refusal { why: .Command, at: 0 } }
     let name = pulse.table.COMMANDS[id].name.clone()
-    let user: Vec<u8> = if ctx.users.all[ses.user] is .Some(u) { u.name.clone() } else { [] }
+    let user: Vec<u8> = if ctx.users.all[ses.user] is .Some(u) { u.name.clone() } else { b"(unpriv)".to_vec() }
     let whole: [u8] = std.bytes.of_str(name)
     let object: [u8] = if r.why == .Command { whole } else { p.arg(buf, r.at) }
     note(mut ctx, ses, r.why, object, user.view_of())
@@ -95,6 +97,8 @@ const SAME_MS: i64 = 60_000
 /// Adds a refusal to ACL LOG.
 fn note(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, why: pulse.acl.Reason, object: [u8], user: [u8]) {
     ctx.users.refused[match why { .Command => 0u64, .Key => 1, .Channel => 2, .Auth => 3 }] += 1
+    trim_log(mut ctx)
+    if ctx.config_u64(b"acllog-max-len") == 0 { return }
     let context = if ses.multi || ses.in_exec { "multi" } else { "toplevel" }
     ctx.note(ses, false)
     let line = std.bytes.Bytes.new()
@@ -185,7 +189,7 @@ pub fn declared(words: Vec<Vec<u8>>, open: bool) -> Result<pulse.acl.User, str> 
 pub fn add_declared(mut ctx: pulse.ctx.Ctx, users: Vec<Vec<Vec<u8>>>) {
     let open = open_channels(ctx)
     for words in users {
-        if declared(words, open) is .Ok(u) { ctx.users.put(move u, true) }
+        if declared(words, open) is .Ok(u) { ctx.users.put(move u, []) }
     }
 }
 
@@ -220,22 +224,25 @@ fn setuser(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser,
         }
     }
     u.settle()
-    ctx.users.put(move u, !ses.in_exec)
+    let busy: Vec<u64> = []
+    if ctx.users.has_gaps() { for c in ctx.clients { if c.id != 0 && ctx.users.all[c.user] is .None { busy.push(c.user) } } }
+    ctx.users.put(move u, busy)
     pulse.resp.simple(mut out, "OK")
     let at = ctx.users.find(name) ?? return .Continue
     let me = false
     for i in 1..ctx.clients.len() {
-        if ctx.clients[i].id == 0 || ctx.clients[i].user != at || hears_only_allowed(ctx, i, at) { continue }
+        if ctx.clients[i].id == 0 || hears_only_allowed(ctx, i, at) { continue }
         if ctx.clients[i].id == ses.id { me = true } else { ctx.kill(i) }
     }
     if me { .Close } else { .Continue }
 }
 
-/// Whether the user in place `at` may have all subscriptions of the client in `slot`.
+/// Whether the user in place `at` may have the subscriptions that the client in `slot` made as that
+/// user. Those from before it logged in, or from another user, don't matter.
 fn hears_only_allowed(ctx: pulse.ctx.Ctx, slot: u64, at: u64) -> bool {
     let .Some(u) = ctx.users.all[at] else { return true }
     for kind in [pulse.ctx.CHANNEL, pulse.ctx.PATTERN, pulse.ctx.SHARD] {
-        for name in ctx.sub_names(slot, kind) { if !u.may_hear(name.view_of(), kind == pulse.ctx.PATTERN) { return false } }
+        for name in ctx.subs_made_by(slot, kind, at) { if !u.may_hear(name.view_of(), kind == pulse.ctx.PATTERN) { return false } }
     }
     true
 }
@@ -246,10 +253,10 @@ fn deluser(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser,
     for i in 2..p.argc() { if p.arg(buf, i).eq(b"default") { return pulse.cmd.fail_with(mut out, "ERR The 'default' user cannot be removed") } }
     for i in 2..p.argc() {
         let at = ctx.users.find(p.arg(buf, i)) ?? continue
-        ctx.users.all[at] = .None
+        ctx.users.delete(at)
         n += 1
         for c in 1..ctx.clients.len() {
-            if ctx.clients[c].id == 0 || ctx.clients[c].user != at { continue }
+            if ctx.clients[c].id == 0 || ctx.clients[c].user != at && !ctx.heard_as(c, at) { continue }
             if ctx.clients[c].id == ses.id { me = true } else { ctx.kill(c) }
         }
     }

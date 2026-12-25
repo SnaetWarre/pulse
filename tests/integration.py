@@ -1516,7 +1516,7 @@ def run_client_script(srv, lines, wait):
 
     with Conn(srv.host, srv.port) as c:
         for args in (("CONFIG", "SET", "requirepass", ""), ("FLUSHALL",), ("CONFIG", "SET", "notify-keyspace-events", ""),
-                     ("ACL", "DELUSER", "u")):
+                     ("ACL", "DELUSER", "u", "v")):
             c.command(*args)
     for line in lines:
         if line.startswith("="):
