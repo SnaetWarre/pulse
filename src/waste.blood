@@ -6,7 +6,7 @@ namespace pulse.db
 /// A value with more elements than this is freed in steps.
 priv const LARGE: u64 = 1024
 /// How many elements one step frees, or this part of what waits when that is more.
-priv const STEP: u64 = 2048
+priv const FREE_STEP: u64 = 2048
 priv const STEP_SHARE: u64 = 256
 /// With this many elements waiting, the next value is freed at once. Otherwise a client that keeps
 /// replacing a large value could use up memory faster than the steps give it back.
@@ -61,7 +61,7 @@ pub fn Db.wasting(db: Db) -> bool { db.waste.waiting > 0 }
 @cold
 pub fn Db.free_some(mut db: Db) {
     let share = db.waste.waiting / STEP_SHARE
-    let budget = if share > STEP { share } else { STEP }
+    let budget = if share > FREE_STEP { share } else { FREE_STEP }
     let left = budget
     while left > 0 && !db.waste.empty() { left -= free_one(mut db.waste, left) }
     if db.waste.empty() { db.waste = Waste {}; return }

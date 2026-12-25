@@ -21,6 +21,9 @@ priv struct Limits {
     behind: u64 = 33_554_432
 }
 priv const SWEEP_NS: u64 = 100_000_000
+/// How soon the next sweep comes when the last one could not finish, and how many keys one removes.
+priv const SWEEP_AGAIN_NS: u64 = 10_000_000
+priv const SWEEP_KEYS: u64 = 5000
 priv const SYNC_NS: u64 = 1_000_000_000
 
 @derive(Copy, Eq)
@@ -221,8 +224,8 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         if ctx.evicting || now_ns >= next_sweep { ctx.tend_memory() }
         if now_ns >= next_sweep {
             ctx.process.refresh()
-            if ctx.pause_until_ms == 0 && ctx.sweeping { ctx.db.tend(now_ms, 20000) }
-            next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
+            let behind = ctx.pause_until_ms == 0 && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
+            next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
             if !listener_watched {
                 std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
                 listener_watched = true
