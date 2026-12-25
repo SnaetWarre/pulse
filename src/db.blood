@@ -13,6 +13,8 @@ pub struct List {
     pub bytes: u64 = 0
     /// How much of `Db.held` is this value's.
     counted: u64 = 0
+    /// Where `Db.sizes` counts it.
+    step: u8 = 0
 }
 
 /// A hash: field to value, with an expiry per field where one is set. A set is one too: its
@@ -28,6 +30,8 @@ pub struct Hash {
     pub ints: bool = false
     /// How much of `Db.held` is this value's.
     counted: u64 = 0
+    /// Where `Db.sizes` counts it.
+    step: u8 = 0
     /// The hash of the key that owns this value, by which field expiry finds it.
     owner: u64 = 0
     /// Generation of the latest heap index entry for this hash.
@@ -44,6 +48,8 @@ pub struct ZSet {
     pub big: bool = false
     /// How much of `Db.held` is this value's.
     counted: u64 = 0
+    /// Where `Db.sizes` counts it.
+    step: u8 = 0
 }
 
 /// Values of one type. A key holds a position in the pool of its type, so moving, renaming or
@@ -79,7 +85,7 @@ struct Entry {
     /// How much of `blob` is the key.
     klen: u32
     kind: Kind
-    /// Per-key metadata bits: bit 0 is NO-EVICT (BLESS).
+    /// The `KEY_` bits.
     flags: u8 = 0
     blob: Vec<u8>
     /// Position in the pool of `kind`, unused for a string.
@@ -91,6 +97,10 @@ struct Entry {
 
 /// NO-EVICT key flag.
 pub const KEY_NO_EVICT: u8 = 1
+/// The string was changed in place, so its encoding is `raw` however short it is.
+const KEY_RAW: u8 = 2
+/// The string is the result of a sum of floats, so its encoding is never `int`.
+const KEY_TEXT: u8 = 4
 
 /// The largest `lfu-log-factor`, as in Redis.
 priv const LFU_FACTOR_MAX: u64 = 2_147_483_647
@@ -177,7 +187,23 @@ struct Saved {
     cursor: u64 = 0
     due: Due = Due {}
     hash_heap: HashHeap = HashHeap {}
+    sizes: Vec<u64> = []
 }
+
+/// How many steps of size `Db.sizes` has for one type.
+pub const SIZES: u64 = 48
+
+fn no_sizes() -> Vec<u64> { Vec.filled(SIZES * 8, 0) }
+
+/// Where the steps of a type begin in `Db.sizes`.
+@inline(always)
+fn first_step(kind: Kind) -> u64 {
+    match kind { .Str => 0, .List => 1, .Hash => 2, .Set => 3, .ZSet => 4, .Stream => 5, .Array => 6, .Json => 7 } * SIZES
+}
+
+/// The step of a size: 0 for nothing, else one more than the power of two below it.
+@inline(always)
+fn step_of(n: u64) -> u8 { (64 - n.leading_zeros()).to_u8() }
 
 pub struct Db {
     /// Which database is currently loaded in the fields below.
@@ -193,6 +219,11 @@ pub struct Db {
     pub news: bool = false
     /// How many keys expired.
     pub expired_keys: u64 = 0
+    /// How many fields of hashes and members of sets expired.
+    pub expired_subkeys: u64 = 0
+    /// Of both, how many went before any command asked for them.
+    pub swept_keys: u64 = 0
+    pub swept_subkeys: u64 = 0
     /// Set while the memory policy counts accesses (LFU), with its two settings.
     pub lfu: bool = false
     /// Set while it counts changes and not uses (LRM).
@@ -241,6 +272,9 @@ pub struct Db {
     volatile: u64 = 0
     /// Where the next `sweep` starts.
     cursor: u64 = 0
+    /// How many values of the active database have each size, `SIZES` for each `Kind`. What a string has
+    /// counts at once, a collection when a command looks at the next one, as for `held`.
+    sizes: Vec<u64> = no_sizes()
     /// Values that `free_some` still has to free.
     waste: Waste = Waste {}
     due: Due = Due {}
@@ -406,7 +440,7 @@ pub fn Db.replace(mut db: Db, k: [u8], kind: Kind) -> Found {
     let hash = hash_of(db, k)
     let flags = 0u8
     if seek(db, k, hash) is .Some(i) {
-        flags = db.entries[i].flags
+        flags = db.entries[i].flags & KEY_NO_EVICT
         remove_at(mut db, i)
     }
     let id = new_value(mut db, kind, hash)
@@ -444,6 +478,7 @@ pub fn Db.flush(mut db: Db) {
     db.cursor = 0
     db.due = Due {}
     db.hash_heap = HashHeap {}
+    db.sizes = no_sizes()
     db.pending_expired = []
 }
 
@@ -468,6 +503,8 @@ pub fn Db.use_db(mut db: Db, n: u64) -> bool {
 
 /// Moves the active database into `saved`, which gets room for database `n` too.
 priv fn save_active(mut db: Db, n: u64) {
+    db.count_open()
+    db.open_kind = .Str
     while db.saved.len() <= db.active || db.saved.len() <= n { db.saved.push(Saved {}) }
     db.saved[db.active] = Saved {
         entries: std.mem.take(mut db.entries)
@@ -477,6 +514,7 @@ priv fn save_active(mut db: Db, n: u64) {
         cursor: db.cursor
         due: db.due
         hash_heap: std.mem.take(mut db.hash_heap)
+        sizes: std.mem.take(mut db.sizes)
     }
 }
 
@@ -490,6 +528,7 @@ priv fn load(mut db: Db, n: u64) {
     db.cursor = next.cursor
     db.due = next.due
     db.hash_heap = move next.hash_heap
+    db.sizes = if next.sizes.len() > 0 { move next.sizes } else { no_sizes() }
     db.active = n
 }
 
@@ -517,6 +556,7 @@ pub fn Db.flush_all(mut db: Db) {
     db.cursor = 0
     db.due = Due {}
     db.hash_heap = HashHeap {}
+    db.sizes = no_sizes()
     db.pending_expired = []
     drop_pools(mut db)
 }
@@ -708,6 +748,13 @@ priv fn grow(mut db: Db, n: u64, cap: u64) {
     db.next = Next {}
 }
 
+/// Where `sizes` counts the value of `e`.
+@inline(always)
+priv fn size_place(db: Db, e: Entry) -> u64 {
+    if e.kind == .Str { return step_of(e.blob.len() - e.klen.to_u64()).to_u64() }
+    first_step(e.kind) + counted_step(db, e.kind, e.id).to_u64()
+}
+
 /// Adds an entry for a key that has none. `blob` starts with the key.
 priv fn add(mut db: Db, move e: Entry) {
     let n = db.entries.len()
@@ -720,6 +767,7 @@ priv fn add(mut db: Db, move e: Entry) {
         db.due.hear(e.expire_ms)
     }
     if e.flags & KEY_NO_EVICT != 0 { count_blessed(mut db, e.expire_ms, true) }
+    db.sizes[size_place(db, e)] += 1
     e.access = if db.lfu { lfu_minutes(db) << 8 | LFU_NEW } else { db.clock }
     db.entries.push(move e)
 }
@@ -758,6 +806,7 @@ fn remove_at(mut db: Db, i: u64) {
 priv fn detach_at(mut db: Db, i: u64) -> Entry {
     if db.entries[i].expire_ms != 0 { db.volatile -= 1 }
     db.held -= pulse.dict.block_size(db.entries[i].blob.cap())
+    db.sizes[size_place(db, db.entries[i])] -= 1
     if db.entries[i].flags & KEY_NO_EVICT != 0 { count_blessed(mut db, db.entries[i].expire_ms, false) }
     unlink(mut db.slots, db.entries, i)
     let last = db.entries.len() - 1
@@ -882,11 +931,15 @@ pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
         return
     }
     note_expiry(mut db, i, expire_ms)
+    db.entries[i].flags &= KEY_NO_EVICT
     if db.entries[i].kind != .Str {
+        db.sizes[size_place(db, db.entries[i])] -= 1
         release(mut db, db.entries[i].kind, db.entries[i].id)
         db.entries[i].kind = .Str
+        db.sizes[0] += 1
     }
     let cap = db.entries[i].blob.cap()
+    let was = db.entries[i].blob.len()
     if cap > 64 && cap / 4 > k.len() + v.len() {
         // Give back the memory of a much longer value.
         db.entries[i].blob = join(k, v)
@@ -894,7 +947,7 @@ pub fn Db.set(mut db: Db, k: [u8], v: [u8], expire_ms: i64) {
         db.entries[i].blob.truncate(k.len())
         db.entries[i].blob.push_bytes(v)
     }
-    resized(mut db, i, cap)
+    resized(mut db, i, cap, was)
     touch(mut db, i)
 }
 
@@ -937,18 +990,25 @@ pub fn Db.str_mut(mut db: Db, k: [u8], now: i64) -> Option<[u8]> from { db } fai
     .Some(blob[klen..blob.len()])
 }
 
-/// Makes `v` the string at `k`, which keeps its expiry.
+/// Makes the string at `k`, which has just been set, `raw`, or else text that is no number.
+pub fn Db.mark(mut db: Db, k: [u8], raw: bool) {
+    if seek(db, k, hash_of(db, k)) is .Some(i) { db.entries[i].flags |= if raw { KEY_RAW } else { KEY_TEXT } }
+}
+
+/// Makes `v` the string at `k`, as if changed in place. It keeps its expiry.
 pub fn Db.str_put(mut db: Db, k: [u8], v: [u8], now: i64) fails { WrongType } {
     if Db.find(mut db, k, now) is .Some(i) {
         if db.entries[i].kind != .Str { fail WrongType {} }
         let cap = db.entries[i].blob.cap()
+        let was = db.entries[i].blob.len()
         db.entries[i].blob.truncate(k.len())
         db.entries[i].blob.push_bytes(v)
-        resized(mut db, i, cap)
+        db.entries[i].flags |= KEY_RAW
+        resized(mut db, i, cap, was)
         touch(mut db, i)
         return
     }
-    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, blob: join(k, v) })
+    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, flags: KEY_RAW, blob: join(k, v) })
 }
 
 priv fn parse_strict_i64(s: [u8]) -> Option<i64> {
@@ -993,9 +1053,11 @@ pub fn Db.incr(mut db: Db, k: [u8], delta: i64, now: i64) -> i64 fails { WrongTy
     let .Some(old) = parse_strict_i64(text(db, i)) else { fail NotInteger {} }
     let sum: i64 = try { old.checked_add(delta)? } catch { std.Overflow { .. } => fail WouldOverflow {} }
     let cap = db.entries[i].blob.cap()
+    let was = db.entries[i].blob.len()
     db.entries[i].blob.truncate(k.len())
     db.entries[i].blob.push_i64(sum)
-    resized(mut db, i, cap)
+    db.entries[i].flags &= KEY_NO_EVICT
+    resized(mut db, i, cap, was)
     touch(mut db, i)
     sum
 }
@@ -1079,7 +1141,7 @@ pub fn Db.look_any(mut db: Db, k: [u8], now: i64) -> Option<(Kind, u32)> {
 /// A key's raw metadata flags, or `.None` when it is missing.
 pub fn Db.key_flags(mut db: Db, k: [u8], now: i64) -> Option<u8> {
     let .Some(i) = Db.find(mut db, k, now) else { return .None }
-    .Some(db.entries[i].flags)
+    .Some(db.entries[i].flags & KEY_NO_EVICT)
 }
 
 /// Adds the NO-EVICT flag. `.None` when missing, `.Some(true)` when newly added.
@@ -1164,7 +1226,7 @@ pub fn Db.entry_key(db: Db, i: u64) -> [u8] from { db } {
 pub fn Db.entry_kind(db: Db, i: u64) -> Kind { db.entries[i].kind }
 
 /// The metadata flags of entry `i`.
-pub fn Db.flags_of_entry(db: Db, i: u64) -> u8 { db.entries[i].flags }
+pub fn Db.flags_of_entry(db: Db, i: u64) -> u8 { db.entries[i].flags & KEY_NO_EVICT }
 
 /// Whether entry `i` is unexpired at `now` (`now == 0` disables expiry).
 pub fn Db.entry_live(db: Db, i: u64, now: i64) -> bool {
@@ -1313,6 +1375,7 @@ pub fn Db.sweep(mut db: Db, now: i64, budget: u64) -> u64 {
             drop_expired(mut db, key, i)
             db.due = due
             removed += 1
+            db.swept_keys += 1
         } else {
             if exp != 0 && exp < db.due.seen { db.due.seen = exp }
             i += 1
@@ -1481,6 +1544,7 @@ pub fn Db.hash_expire_fields(mut db: Db, id: u32, now: i64) -> Vec<Vec<u8>> {
     let budget = db.hashes.at[id].map.len() + 1u64
     let _ = db.hashes.at[id].map.expire_collect(now, budget, mut fields)
     if fields.len() == 0 { hash_index(mut db, id); return fields }
+    db.expired_subkeys += fields.len()
     let key = owner_of(db, id)
     db.journal_hash_del(key.view_of(), fields, db.hashes.at[id].set)
     if !drop_hash_if_empty(mut db, id, key.view_of()) { hash_index(mut db, id) }
@@ -1504,6 +1568,8 @@ pub fn Db.tick(mut db: Db, now: i64) {
             continue
         }
         left -= fields.len()
+        db.expired_subkeys += fields.len()
+        db.swept_subkeys += fields.len()
         let set = db.hashes.at[e.id].set
         db.journal_hash_del(key.view_of(), fields, set)
         let emptied = drop_hash_if_empty(mut db, e.id, key.view_of())
@@ -1616,9 +1682,10 @@ pub fn Db.encoding(mut db: Db, k: [u8], now: i64) -> Option<str> {
     let kind = db.entries[i].kind
     if kind == .Str {
         let v = text(db, i)
-        if is_redis_int(v) { return .Some("int") }
-        // Redis makes a HyperLogLog by appending, which gives a raw string whatever its length.
-        if k.len() + v.len() <= 41u64 && !pulse.hll.is_valid(v) { return .Some("embstr") }
+        let flags = db.entries[i].flags
+        if flags & KEY_RAW != 0 { return .Some("raw") }
+        if flags & KEY_TEXT == 0 && is_redis_int(v) { return .Some("int") }
+        if k.len() + v.len() <= 41 { return .Some("embstr") }
         return .Some("raw")
     }
     if kind == .List {
@@ -1650,8 +1717,10 @@ pub fn Db.str_append(mut db: Db, k: [u8], v: [u8], now: i64, max_len: u64) -> u6
         let old = db.entries[i].blob.len() - klen
         if old > max_len || v.len() > max_len - old { fail TooLong {} }
         let cap = db.entries[i].blob.cap()
+        let was = db.entries[i].blob.len()
         db.entries[i].blob.push_bytes(v)
-        resized(mut db, i, cap)
+        db.entries[i].flags |= KEY_RAW
+        resized(mut db, i, cap, was)
         touch(mut db, i)
         return old + v.len()
     }
@@ -1678,8 +1747,10 @@ pub fn Db.str_setrange(mut db: Db, k: [u8], offset: u64, v: [u8], now: i64, max_
         let old = db.entries[i].blob.len() - klen
         let new_len = if need > old { need } else { old }
         let cap = db.entries[i].blob.cap()
+        let was = db.entries[i].blob.len()
         db.entries[i].blob.resize_u8(klen + new_len, 0)
-        resized(mut db, i, cap)
+        db.entries[i].flags |= KEY_RAW
+        resized(mut db, i, cap, was)
         let buf = db.entries[i].blob.view_of_mut()
         std.slice.copy_bytes(mut buf[klen + offset .. klen + offset + v.len()], v)
         touch(mut db, i)
@@ -1691,7 +1762,7 @@ pub fn Db.str_setrange(mut db: Db, k: [u8], offset: u64, v: [u8], now: i64, max_
     blob.push_bytes(k)
     blob.resize_u8(k.len() + need, 0)
     std.slice.copy_bytes(mut blob[k.len() + offset .. k.len() + need], v)
-    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, blob: move blob })
+    add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, flags: KEY_RAW, blob: move blob })
     need
 }
 
@@ -1714,7 +1785,7 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
         let blob: Vec<u8> = Vec.with_capacity(k.len() + need)
         blob.push_bytes(k)
         blob.resize_u8(k.len() + need, 0)
-        add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, blob: move blob })
+        add(mut db, Entry { hash: hash_of(db, k), klen: k.len().to_u32(), kind: .Str, flags: KEY_RAW, blob: move blob })
         let i = db.entries.len() - 1u64
         let pos = db.entries[i].klen.to_u64() + byte
         if bit == 1u8 { db.entries[i].blob[pos] = db.entries[i].blob[pos] | mask }
@@ -1731,9 +1802,11 @@ pub fn Db.str_setbit(mut db: Db, k: [u8], offset: u64, bit: u8, now: i64, max_le
     if byte >= old_len {
         if byte >= max_len { fail TooLong {} }
         let cap = db.entries[i].blob.cap()
+        let was = db.entries[i].blob.len()
         db.entries[i].blob.resize_u8(klen + byte + 1u64, 0)
-        resized(mut db, i, cap)
+        resized(mut db, i, cap, was)
     }
+    db.entries[i].flags |= KEY_RAW
     let pos = klen + byte
     if bit == 1u8 {
         db.entries[i].blob[pos] = db.entries[i].blob[pos] | mask

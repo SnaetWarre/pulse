@@ -98,6 +98,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         let step = p2.next(req.view_of())
         if step is .Ready {
             let part = std.bytes.Bytes.with_capacity(64u64)
+            let wishes = ctx.wishes.len()
             let act = pulse.cmd.dispatch_queued(mut ctx, mut ses, p2, req.view_of(), now, mut part)
             ctx.commands_processed += 1
             ses.traffic.cmds += 1
@@ -105,6 +106,7 @@ fn cmd_exec(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             if closed { continue }
             if act is .Close { closed = true }
             if !skipped && ses.reply_mode == 0 || pulse.cmd.is_confirmation(p2, req.view_of()) {
+                for w in wishes..ctx.wishes.len() { ctx.wishes[w].at += out.len() }
                 if silent { ses.loud.push_bytes(part.view_of()) } else { out.push_bytes(part.view_of()) }
             }
             p2.finish()

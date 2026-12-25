@@ -194,7 +194,7 @@ priv fn serve_uring(
     true
 }
 
-priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
+priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, more: bool, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
     if !more {
         r.receiving = false
         r.cancelling = false
@@ -219,7 +219,7 @@ priv fn on_recv(mut ring: std.sys.Uring, mut r: Conn, done: std.sys.UringCqe, mo
     run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
+priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
     let buf = ring.take_send_buf()
     r.sending = false
     r.in_flight = 0
@@ -250,7 +250,7 @@ priv fn on_send(mut ring: std.sys.Uring, mut r: Conn, res: i32, mut ctx: pulse.c
     run_client(mut r, mut ctx, now, lim)
 }
 
-priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
+priv fn run_client(mut r: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
     // Unsent replies from a short send must go first, or they could grow without limit.
     if r.sending || r.paused || r.closing || r.out_at > 0 {
         return

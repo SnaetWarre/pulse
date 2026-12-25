@@ -68,7 +68,7 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
                 }
                 parser.finish()
             }
-            .Bad(_) => {
+            .Bad(_) | .Quoted => {
                 fail Corrupt { at: base + parser.start }
             }
             .Need => {

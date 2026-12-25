@@ -65,6 +65,17 @@ fn counted(db: Db, kind: Kind, id: u32) -> u64 {
     }
 }
 
+/// Where `Db.sizes` counts the value at `id` of its pool.
+fn counted_step(db: Db, kind: Kind, id: u32) -> u8 {
+    match kind {
+        .Str | .Array | .Json => 0,
+        .List => db.lists.at[id].step,
+        .Hash | .Set => db.hashes.at[id].step,
+        .ZSet => db.zsets.at[id].step,
+        .Stream => db.streams.at[id].step,
+    }
+}
+
 /// The memory that a value takes now, without what is in its key's entry.
 fn value_size(db: Db, kind: Kind, id: u32) -> u64 {
     match kind {
@@ -82,11 +93,35 @@ fn recount(mut db: Db, kind: Kind, id: u32) {
     db.held = db.held + size - counted(db, kind, id)
     match kind {
         .Str | .Array | .Json => {},
-        .List => db.lists.at[id].counted = size,
-        .Hash | .Set => db.hashes.at[id].counted = size,
-        .ZSet => db.zsets.at[id].counted = size,
-        .Stream => db.streams.at[id].counted = size,
+        .List => { db.lists.at[id].counted = size; let n = db.lists.at[id].items.len(); regroup(mut db.sizes, .List, mut db.lists.at[id].step, n) },
+        .Hash | .Set => {
+            db.hashes.at[id].counted = size
+            let n = db.hashes.at[id].map.len()
+            regroup(mut db.sizes, if db.hashes.at[id].set { .Set } else { .Hash }, mut db.hashes.at[id].step, n)
+        },
+        .ZSet => { db.zsets.at[id].counted = size; let n = db.zsets.at[id].scores.len(); regroup(mut db.sizes, .ZSet, mut db.zsets.at[id].step, n) },
+        .Stream => { db.streams.at[id].counted = size; let n = db.streams.at[id].len(); regroup(mut db.sizes, .Stream, mut db.streams.at[id].step, n) },
     }
+}
+
+/// Counts a collection that now has `n` elements where it belongs.
+fn regroup(mut sizes: Vec<u64>, kind: Kind, mut step: u8, n: u64) {
+    let now = step_of(n)
+    if now == step { return }
+    let from = first_step(kind)
+    sizes[from + step.to_u64()] -= 1
+    sizes[from + now.to_u64()] += 1
+    step = now
+}
+
+/// How many values of type `kind` in database `n` have each size. Step 0 is for empty ones, and step i for
+/// sizes from 2^(i-1).
+pub fn Db.sizes_of(mut db: Db, n: u64, kind: Kind) -> Vec<u64> {
+    db.count_open()
+    let from = first_step(kind)
+    if n == db.active { return db.sizes[from..from + SIZES].to_vec() }
+    if n >= db.saved.len() || db.saved[n].sizes.len() == 0 { return Vec.filled(SIZES, 0) }
+    db.saved[n].sizes[from..from + SIZES].to_vec()
 }
 
 /// Call before a command changes the value at `id`: `held` follows when the next one is looked at.
@@ -108,9 +143,15 @@ fn Db.count_open(mut db: Db) {
     if db.open_kind != .Str { recount(mut db, db.open_kind, db.open_id) }
 }
 
-/// A string at entry `i` changed, whose buffer had room for `cap` bytes.
+/// A string at entry `i` changed, whose buffer had room for `cap` bytes and held `was`.
 @inline(always)
-fn resized(mut db: Db, i: u64, cap: u64) {
+fn resized(mut db: Db, i: u64, cap: u64, was: u64) {
+    let len = db.entries[i].blob.len()
+    if len != was {
+        let klen = db.entries[i].klen.to_u64()
+        db.sizes[step_of(was - klen).to_u64()] -= 1
+        db.sizes[step_of(len - klen).to_u64()] += 1
+    }
     let now = db.entries[i].blob.cap()
     if now != cap { db.held = db.held + pulse.dict.block_size(now) - pulse.dict.block_size(cap) }
 }

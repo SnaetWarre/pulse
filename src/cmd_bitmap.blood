@@ -560,6 +560,7 @@ fn bitop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
         }
     }
     ctx.db.set(dst, res.view_of(), 0)
+    ctx.db.mark(dst, true)
     ctx.changed(dst)
     ctx.event(pulse.ctx.EV_STRING, "set", dst)
     pulse.resp.integer(mut out, max.to_i64())

@@ -1833,6 +1833,83 @@ def hotkeys(ctx):
             c.close()
 
 
+@test("files_of_commands", checks=("steps",) + tuple(f"step {i}" for i in range(19)), timeout=60)
+def files_of_commands(ctx):
+    """ACL SAVE, ACL LOAD and CONFIG REWRITE, compared with Redis."""
+    def run(binary, home):
+        os.mkdir(home)
+        acl, conf = os.path.join(home, "u.acl"), os.path.join(home, "r.conf")
+        port, got = free_port(), []
+
+        def write(path, text):
+            with open(path, "w") as f:
+                f.write(text)
+
+        def load(text):
+            write(acl, text)
+            got.append(admin.command("ACL", "LOAD"))
+
+        def whoami(c):
+            try:
+                return c.command("ACL", "WHOAMI")
+            except (OSError, ConnClosed):
+                return "gone"
+
+        write(acl, "user default on nopass ~* &* +@all\n\nuser bob on >pw ~a* +@connection +acl\nuser al on >pw +@all &*\n")
+        write(conf, f"# mine\nport {port}\nbind 127.0.0.1\naclfile u.acl\ntimeout 5\ntimeout 6\nsave 1 2\n")
+        proc = subprocess.Popen([binary, "r.conf"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=home)
+        try:
+            wait_until(lambda: raw_answers("127.0.0.1", port))
+            admin, bob, al, plain_one = (Conn("127.0.0.1", port) for _ in range(4))
+            bob.command("AUTH", "bob", "pw")
+            al.command("AUTH", "al", "pw")
+            al.command("SUBSCRIBE", "x")
+            got.append(admin.command("ACL", "SAVE"))
+            got.append(open(acl).read())
+            load("user default on nopass ~* &* +@all\nuser bob on >new +@connection +acl\nuser al on >pw +@all &x\n")
+            got.append([whoami(bob), al.command("PING")[0]])
+            load("user default on nopass ~* &* +@all\nuser bob on\nuser bob off\nfoo\n")
+            load("user x on\nuser y (~a +get)\n")
+            got.append([whoami(bob), whoami(plain_one), whoami(admin), admin.command("ACL", "LIST")])
+            admin.command("ACL", "SETUSER", "z", "on", ">p")
+            for args in (("MULTI",), ("ACL", "SAVE"), ("CONFIG", "SET", "maxmemory", "3mb", "requirepass", "a b", "timeout", "9"), ("CONFIG", "REWRITE"), ("PING",), ("EXEC",)):
+                got.append(admin.command(*args))
+            got.append(open(acl).read())
+            lines = open(conf).read().replace(str(port), "PORT").replace(home, "HOME").split("\n")
+            got.append(lines[:7])
+            # Redis also writes down some defaults.
+            got.append(sorted(line for line in lines[7:] if line and line.split()[0] not in ("save", "latency-tracking-info-percentiles")))
+            os.remove(acl)
+            got.append(admin.command("ACL", "LOAD"))
+            os.chmod(home, 0o500)
+            got.append([admin.command("ACL", "SAVE"), admin.command("CONFIG", "REWRITE"), admin.command("PING")])
+            got.append(sorted(os.listdir(home)))
+        finally:
+            os.chmod(home, 0o700)
+            proc.kill()
+            proc.wait()
+        return got
+
+    ours = run(PULSE_BIN or REDIS_SERVER, os.path.join(ctx.tmpdir, "ours"))
+    theirs = run(REDIS_SERVER, os.path.join(ctx.tmpdir, "theirs"))
+    for i, (a, b) in enumerate(zip(ours, theirs)):
+        ctx.check(f"step {i}", a == b or os.geteuid() == 0 and i > 16, f"{a!r} instead of {b!r}")
+    ctx.check("steps", len(ours) == len(theirs))
+
+
+@test("quoted_inline", checks=("replies",))
+def quoted_inline(ctx):
+    """Requests without a RESP header can have quotes."""
+    srv = ctx.start_target()
+    s = socket.create_connection((srv.host, srv.port))
+    s.settimeout(5)
+    s.sendall(b"SET 'a key' \"x\\x41\\n\"\r\nGET \"a key\"\nDEL 'a key'\nECHO \"a\"b\r\nPING\r\n")
+    got = b""
+    while chunk := s.recv(4096):
+        got += chunk
+    ctx.check("replies", got == b"+OK\r\n$3\r\nxA\n\r\n:1\r\n-ERR Protocol error: unbalanced quotes in request\r\n", repr(got))
+
+
 @test("startup_settings", checks=("file", "errors", "names", "debug", "users"), timeout=60)
 def startup_settings(ctx):
     """A configuration file and options, compared with Redis."""

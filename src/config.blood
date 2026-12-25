@@ -437,6 +437,9 @@ pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         ctx.over_ms = 0
         if ctx.over_since != 0 { ctx.over_since = ctx.now_ms }
         ctx.db.expired_keys = 0
+        ctx.db.expired_subkeys = 0
+        ctx.db.swept_keys = 0
+        ctx.db.swept_subkeys = 0
         ctx.keyspace_hits = 0
         ctx.keyspace_misses = 0
         ctx.net = pulse.ctx.Net {}
@@ -446,7 +449,9 @@ pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         return .Continue
     }
     if pulse.cmd.name_is(sub, "REWRITE") {
-        return pulse.cmd.fail_with(mut out, "ERR The server is running without a config file")
+        if ctx.config_file.len == 0 { return pulse.cmd.fail_with(mut out, "ERR The server is running without a config file") }
+        pulse.files.wish(mut ctx, .RewriteConfig, mut out)
+        return .Continue
     }
     if pulse.cmd.name_is(sub, "HELP") {
         let lines: Vec<str> = [
@@ -527,55 +532,15 @@ pub struct Fault { pub text: str }
 
 /// The words of a line, where quotes hold words with spaces together, or nothing if a quote stays open.
 pub fn words(line: [u8]) -> Option<Vec<Vec<u8>>> {
+    let text = line.to_vec()
+    let spans: Vec<std.bytes.Span> = []
+    if !pulse.resp.split(mut text.view_of_mut(), 0, line.len(), mut spans) { return .None }
     let r: Vec<Vec<u8>> = []
-    let i: u64 = 0
-    while true {
-        while i < line.len() && is_space(line[i]) { i += 1 }
-        if i == line.len() { return .Some(r) }
-        let word: Vec<u8> = []
-        let quote: u8 = 0
-        while true {
-            if i == line.len() {
-                if quote != 0 { return .None }
-                break
-            }
-            let c = line[i]
-            i += 1
-            if quote == 0 {
-                if is_space(c) { break }
-                if c == '"' || c == '\'' { quote = c } else { word.push(c) }
-            } else if c == quote {
-                // Only a space may follow.
-                if i < line.len() && !is_space(line[i]) { return .None }
-                break
-            } else if c == '\\' && quote == '\'' && i < line.len() && line[i] == '\'' {
-                word.push('\'')
-                i += 1
-            } else if c == '\\' && quote == '"' && i < line.len() {
-                let e = line[i]
-                i += 1
-                if e == 'x' && i + 2 <= line.len() && hex(line[i]) is .Some(high) && hex(line[i + 1]) is .Some(low) {
-                    word.push(high * 16 + low)
-                    i += 2
-                } else {
-                    word.push(match e { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8, 'a' => 7, _ => e })
-                }
-            } else {
-                word.push(c)
-            }
-        }
-        r.push(word)
-    }
-    .None
+    for s in spans { r.push(text.view_of()[s.off.to_u64()..s.off.to_u64() + s.len.to_u64()].to_vec()) }
+    .Some(r)
 }
 
 fn is_space(c: u8) -> bool { c == ' ' || c >= 9 && c <= 13 || c == 0 }
-
-fn hex(c: u8) -> Option<u8> {
-    if c >= '0' && c <= '9' { return .Some(c - '0') }
-    let l = c | 32
-    if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
-}
 
 /// The options of the command line as lines of a configuration file. What belongs only to Pulse goes to `s`.
 pub fn options(args: [str], mut s: Start) -> Vec<u8> fails { Fault } {
@@ -658,7 +623,8 @@ fn wrong(number: u64, line: [u8], why: str) -> Fault {
     Fault { text: "\n*** FATAL CONFIG FILE ERROR (Redis 8.12.2) ***\nReading the configuration file, at line $number\n>>> '${pulse.ctx.bytes_to_str(line)}'\n$why" }
 }
 
-fn trimmed(line: [u8]) -> [u8] from { line } {
+/// The text without space around it.
+pub fn trimmed(line: [u8]) -> [u8] from { line } {
     let from: u64 = 0
     let to = line.len()
     while from < to && is_space(line[from]) { from += 1 }
@@ -726,7 +692,7 @@ fn take(mut s: Start, w: Vec<Vec<u8>>) -> Option<str> {
         "appendonly" => if text == "yes" { return .Some("Pulse can't do this yet. Use '--aof <path>'") },
         "cluster-enabled" | "daemonize" | "syslog-enabled" => if text == "yes" { return .Some("Pulse does not support this yet") },
         "tls-port" => if text != "0" { return .Some("Pulse does not support this yet") },
-        "aclfile" | "unixsocket" => if text.len > 0 { return .Some("Pulse does not support this yet") },
+        "unixsocket" => if text.len > 0 { return .Some("Pulse does not support this yet") },
         "replicaof" | "slaveof" => {
             if text != "no one" { return .Some("Pulse does not support this yet") }
             text = ""
@@ -776,9 +742,116 @@ fn bound(w: Vec<Vec<u8>>) -> Option<std.sys.Ipv4Addr> {
     r
 }
 
+/// The settings that can be empty on purpose.
+priv const EMPTY: [str; 4] = ["logfile", "ignore-warnings", "locale-collate", "notify-keyspace-events"]
+
+/// What a setting looks like in a configuration file: one line, or several. Each comes with whether it has
+/// to be there, because it differs from the default.
+fn as_lines(name: str, value: str, default: str) -> Vec<(Vec<u8>, bool)> {
+    let r: Vec<(Vec<u8>, bool)> = []
+    let key = std.bytes.of_str(name)
+    let b = std.bytes.Bytes.new()
+    b.push_str("$name ")
+    if name == "save" || name == "client-output-buffer-limit" {
+        let words = value.split(" ")
+        let size: u64 = if name == "save" { 2 } else { 4 }
+        if words.len() < size { return [(b"save \"\"".to_vec(), default.len > 0)] }
+        for i in 0..words.len() / size {
+            let one = std.bytes.Bytes.new()
+            for j in 0..size {
+                let w = words[i * size + j]
+                if j > 0 { one.push_byte(' ') }
+                one.push_str(if w == "slave" { "replica" } else if j == 1 || j == 2 { if size == 4 { sized(w) } else { w.clone() } } else { w.clone() })
+            }
+            let usual = false
+            if size == 4 {
+                let d = default.split(" ")
+                usual = d.len() == words.len()
+                if usual { for j in 0..4 { if d[i * 4 + j] != words[i * 4 + j] { usual = false } } }
+            }
+            let line = std.bytes.Bytes.new()
+            line.push_str("$name ")
+            line.push_bytes(one.view_of())
+            r.push((line.into_vec(), !usual))
+        }
+        return r
+    }
+    if is_memory_param(key) { b.push_str(sized(value)) }
+    else if choices_of(key).len > 0 || pulse.cmd.parse_int(std.bytes.of_str(default)) is .Some(_)
+        || name == "bind" || name == "latency-tracking-info-percentiles" || name == "oom-score-adj-values" { b.push_str(value) }
+    else if value.len == 0 && !listed(EMPTY, key) { return r }
+    else { pulse.cmd_debug.push_quoted(mut b, std.bytes.of_str(value)) }
+    r.push((b.into_vec(), value != default))
+    r
+}
+
+/// A size in the largest unit that divides it.
+fn sized(value: str) -> str {
+    let n = pulse.cmd.parse_int(std.bytes.of_str(value)) ?? return value.clone()
+    if n <= 0 { return value.clone() }
+    if n % 1_073_741_824 == 0 { return "${n / 1_073_741_824}gb" }
+    if n % 1_048_576 == 0 { return "${n / 1_048_576}mb" }
+    if n % 1024 == 0 { return "${n / 1024}kb" }
+    value.clone()
+}
+
+/// The configuration file `old` with the settings and `users` as they are now. Lines that say something
+/// else, such as comments, stay where they are, and new lines come last.
+pub fn rewritten(old: [u8], ctx: pulse.ctx.Ctx, users: Vec<Vec<u8>>) -> Vec<u8> {
+    let names: Vec<str> = ["user"]
+    let wanted: Vec<Vec<(Vec<u8>, bool)>> = [[]]
+    for u in users { wanted[0].push((u.clone(), true)) }
+    for d in pulse.table.CONFIG_DEFAULTS {
+        if (pulse.ctx.setting(std.bytes.of_str(d.name)) ?? "") != d.name || names.contains(d.name) { continue }
+        // Pulse listens elsewhere than Redis unless told, and Redis always writes down the directory.
+        let default = if d.name == "bind" { "127.0.0.1" } else if d.name == "dir" { "" } else { d.value }
+        names.push(d.name.clone())
+        wanted.push(as_lines(d.name, ctx.config_get(std.bytes.of_str(d.name)) ?? d.value, default))
+    }
+    let used: Vec<u64> = Vec.filled(names.len(), 0)
+    let b = std.bytes.Bytes.new()
+    let signed = false
+    let blank = false
+    let from: u64 = 0
+    while from < old.len() {
+        let end = std.bytes.find_byte(old, from, old.len(), '\n')
+        let line = trimmed(old[from..end])
+        from = end + 1
+        let text = line.to_vec()
+        if line.eq(SIGNATURE) { signed = true }
+        if line.len() > 0 && line[0] != '#' {
+            let w = words(line) ?? []
+            if w.len() > 0 {
+                let name = if pulse.ctx.eq_ci(w[0], "user") { "user" } else { pulse.ctx.setting(w[0]) ?? "" }
+                for i in 0..names.len() {
+                    if names[i] != name { continue }
+                    text = if used[i] < wanted[i].len() { wanted[i][used[i]].0.clone() } else { [] }
+                    used[i] += 1
+                }
+            }
+        }
+        // What went leaves an empty line, but never two in a row.
+        if text.len() == 0 && blank { continue }
+        blank = text.len() == 0
+        b.push_bytes(text)
+        b.push_byte('\n')
+    }
+    for i in 0..names.len() {
+        for j in used[i]..wanted[i].len() {
+            if !wanted[i][j].1 { continue }
+            if !signed { b.push_bytes(SIGNATURE); b.push_byte('\n'); signed = true }
+            b.push_bytes(wanted[i][j].0)
+            b.push_byte('\n')
+        }
+    }
+    b.into_vec()
+}
+
+const SIGNATURE: [u8; 29] = b"# Generated by CONFIG REWRITE"
+
 /// The settings that change what Pulse does.
-priv const IN_USE: [str; 34] = [
-    "bind", "port", "databases", "enable-debug-command", "enable-module-command", "hash-max-listpack-entries",
+priv const IN_USE: [str; 35] = [
+    "aclfile", "bind", "port", "databases", "enable-debug-command", "enable-module-command", "hash-max-listpack-entries",
     "hash-max-listpack-value", "hll-sparse-max-bytes", "latency-monitor-threshold", "latency-tracking", "latency-tracking-info-percentiles", "lfu-decay-time",
     "lfu-log-factor", "list-max-listpack-size", "maxclients", "maxmemory", "maxmemory-eviction-tenacity", "maxmemory-policy", "maxmemory-samples", "notify-keyspace-events", "proto-max-bulk-len", "requirepass", "acl-pubsub-default", "acllog-max-len",
     "set-max-intset-entries", "set-max-listpack-entries", "set-max-listpack-value", "slowlog-entry-max-argc",

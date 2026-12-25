@@ -109,12 +109,12 @@ priv enum SendStep {
 }
 
 /// Serves until SIGINT or SIGTERM, then returns once every written change is on disk.
-pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt } {
+pub fn run(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.config.Fault } {
     serve(cfg)?
     std.sys.Stdio.eprintln("pulse: stopped")
 }
 
-priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt } {
+priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, pulse.process.Sys } fails { std.sys.IoError, pulse.aof.Corrupt, pulse.config.Fault } {
     let poll = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poll) ?? ()
 
@@ -178,6 +178,13 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let _ = ctx.config_set(b"bind", ctx.host.clone())
     let _ = ctx.config_set(b"port", "$port")
     let _ = ctx.config_set(b"databases", "${cfg.databases}")
+    if (ctx.config_get(b"aclfile") ?? "").len > 0 {
+        if cfg.users.len() > 0 { fail pulse.config.Fault { text: "Configuring Redis with users defined in redis.conf and at the same setting an ACL file path is invalid. This setup is very likely to lead to configuration errors and security holes, please define either an ACL file or declare users directly in your redis.conf, but not both." } }
+        match pulse.files.load_users(ctx) {
+            .Ok(users) => { let _ = pulse.cmd_acl.adopt(mut ctx, users, 0) },
+            .Err(why) => fail pulse.config.Fault { text: "Aborting Redis startup because of ACL errors: $why" },
+        }
+    }
     pulse.cmd_acl.add_declared(mut ctx, cfg.users)
     let idle = pulse.config.idle(cfg)
     if idle.len > 0 { std.sys.Stdio.eprintln("pulse: these settings have no effect yet: $idle") }
@@ -379,7 +386,7 @@ priv fn handle_client_impl(
     failed: bool,
     mut send_list: Vec<i32>,
     lim: Limits,
-) -> bool needs { std.sys.Poll, std.sys.Net } {
+) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Net } {
     if failed {
         return false
     }
@@ -484,7 +491,7 @@ priv fn send_replies(mut poll: std.sys.Poller, mut c: Conn, lim: Limits) -> bool
 }
 
 /// Runs the commands in `inbox`, up to the end of the client's turn.
-priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
+priv fn process(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
     if !c.yielded { c.turn_from = c.parser.start }
     c.yielded = false
     c.session.traffic.input = c.inbox.len() - c.parser.start
@@ -519,7 +526,7 @@ priv fn record(mut c: Conn, mut ctx: pulse.ctx.Ctx, active: bool) {
 }
 
 @inline(never)
-priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
+priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) needs { std.sys.Fs } {
     if c.session.blocked { return }
     ctx.actor = c.session.id
     let from = c.turn_from
@@ -535,12 +542,14 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
             c.guest = ctx.must_log_in(c.session)
             c.parser.next_for(c.inbox.view_of(), c.guest)
         }
+        if step is .Quoted { step = c.parser.unquote(mut c.inbox.slice_mut(0, c.inbox.len())) }
         match step {
-            .Need => break,
+            .Need | .Quoted => break,
             .Ready => {
                 let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
                 c.parser.finish()
                 run.total += 1
+                if ctx.wishes.len() > 0 && pulse.files.fulfil(mut ctx, c.session.id, mut c.outbox) { action = .Close }
                 if action is .Close {
                     c.closing = true
                     break
@@ -886,14 +895,15 @@ priv fn blocked_request(ses: pulse.ctx.Session) -> Vec<u8> {
 }
 
 /// Runs one request that isn't in the client's input.
-priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64) {
+priv fn run_request(mut ctx: pulse.ctx.Ctx, mut c: Conn, req: [u8], now_ms: i64) needs { std.sys.Fs } {
     ctx.actor = c.session.id
     let p = pulse.resp.Parser.new()
     if p.next(req) is .Ready && pulse.cmd.exec_ctx(mut ctx, mut c.session, p, req, now_ms, mut c.outbox) is .Close { c.closing = true }
+    if ctx.wishes.len() > 0 && pulse.files.fulfil(mut ctx, c.session.id, mut c.outbox) { c.closing = true }
 }
 
 /// Runs the command of a blocked client again. Returns whether its wait is over.
-priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool {
+priv fn retry_blocked(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) -> bool needs { std.sys.Fs } {
     let req = blocked_request(c.session)
     c.session.blocked = false
     c.session.retrying = true
@@ -918,7 +928,7 @@ priv fn end_wait(mut ctx: pulse.ctx.Ctx, mut c: Conn, from: u64) {
 }
 
 /// Runs the command that a pause held back.
-priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) {
+priv fn resume(mut ctx: pulse.ctx.Ctx, mut c: Conn, now_ms: i64) needs { std.sys.Fs } {
     let req = blocked_request(c.session)
     c.session.block_args.clear()
     ctx.unblock(mut c.session)
@@ -951,7 +961,7 @@ priv fn run_orders(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i
 }
 
 /// Ends the waits whose time is up.
-priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
+priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs } {
     ctx.count_turn()
     // What expired between two commands is nobody's doing.
     ctx.actor = 0
@@ -974,7 +984,7 @@ priv fn serve_timeouts(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: V
 }
 
 /// Runs what a client has sent, unless something holds it up. Then it gets its turn another way.
-priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms: i64, lim: Limits) {
+priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms: i64, lim: Limits) needs { std.sys.Fs } {
     if !c.paused && !c.sending && !c.closing { process(mut c, mut ctx, now_ms, lim) } else { c.yielded = false }
     queue_send(mut list, mut c)
 }
@@ -982,7 +992,7 @@ priv fn carry_on(mut ctx: pulse.ctx.Ctx, mut c: Conn, mut list: Vec<i32>, now_ms
 /// Sees to `Db.news`: sends out messages, serves the clients that waited for what just changed, and
 /// lets them and connection `first` carry on. As in Redis, all that comes before the next command
 /// of `first`, and the clients served carry on after it.
-priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) {
+priv fn settle(mut ctx: pulse.ctx.Ctx, mut conns: Vec<Conn>, mut list: Vec<i32>, first: u64, now_ms: i64, lim: Limits) needs { std.sys.Fs } {
     let served: std.VecDeque<u64> = std.VecDeque.new()
     let resumed: Option<u64> = .None
     let at = first

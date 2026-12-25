@@ -142,3 +142,30 @@ test "the place of a deleted user is used again only when that is safe" {
     assert users.find(b"d") == .Some(1)
     assert users.find(b"a") == .None
 }
+
+/// The users in an ACL file, or what is wrong with it without the end that all errors have.
+fn parsed(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    match pulse.cmd_acl.parse(std.bytes.of_str(text), "f", false) {
+        .Ok(users) => for u in users {
+            if b.len() > 0 { b.push_byte('|') }
+            u.push_line(mut b)
+        },
+        .Err(why) => {
+            if !why.ends_with(" WARNING: ACL errors detected, no change to the previously active ACL rules was performed") { return "no end: $why" }
+            b.push_bytes(std.bytes.of_str(why)[0..why.len - 90])
+        },
+    }
+    b.to_str() ?? ""
+}
+
+test "an ACL file" {
+    let none = "sanitize-payload resetchannels -@all"
+    assert parsed("") == ""
+    assert parsed("# user a on\n\n  user a on   +get\r\n\t#x\nuser b") == "user a on $none +get|user b off $none"
+    assert parsed("user a (%R~x +get) (~b &c)") == "user a off $none (%R~x resetchannels -@all +get) (~b resetchannels &c -@all)"
+    assert parsed("user a\nuser b\nuser a\n\nuser a +foo") == "WARNING: Duplicate user 'a' found on line 3. WARNING: Duplicate user 'a' found on line 5."
+    assert parsed("user a +foo b\nuser\nUser a\nuser b <c") == "f:1: Error in applying operation '+foo': Unknown command or category name in ACL. f:1: Syntax error. f:2 should start with user keyword followed by the username. f:3 should start with user keyword followed by the username. f:4: The password you are trying to remove from the user does not exist."
+    // Redis itself crashes on this.
+    assert parsed("user a (+get ~a") == "f:1: Unmatched parenthesis in acl selector starting at '(+get'."
+}

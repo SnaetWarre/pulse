@@ -378,6 +378,8 @@ pub struct Ctx {
     pub run_id: str = ""
     /// The path of the configuration file.
     pub config_file: str = ""
+    /// What the running command wants done with files.
+    pub wishes: Vec<pulse.files.Wish> = []
     pub process: pulse.process.Facts = pulse.process.Facts {}
     pub replid: str = ""
     /// DEBUG SET-ACTIVE-EXPIRE: whether the sweep removes expired keys.

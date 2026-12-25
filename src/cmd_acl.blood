@@ -17,7 +17,11 @@ pub fn dispatch(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.res
         pulse.table.C_ACL_DRYRUN => dryrun(ctx, p, buf, mut out),
         pulse.table.C_ACL_GENPASS => genpass(mut ctx, p, buf, mut out),
         pulse.table.C_ACL_LOG => show_log(mut ctx, ses, p, buf, mut out),
-        pulse.table.C_ACL_SAVE | pulse.table.C_ACL_LOAD => pulse.cmd.fail_with(mut out, "ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration."),
+        pulse.table.C_ACL_SAVE | pulse.table.C_ACL_LOAD => {
+            if (ctx.config_get(b"aclfile") ?? "").len == 0 { return .Some(pulse.cmd.fail_with(mut out, "ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration.")) }
+            pulse.files.wish(mut ctx, if id == pulse.table.C_ACL_SAVE { .SaveUsers } else { .LoadUsers }, mut out)
+            .Continue
+        },
         pulse.table.C_ACL_HELP => pulse.cmd.reply_lines(mut out, HELP),
         _ => return .None,
     })
@@ -169,7 +173,7 @@ fn show_log(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
 // ---------------------------------------------------------------------------
 // Users
 
-fn open_channels(ctx: pulse.ctx.Ctx) -> bool { (ctx.config_get(b"acl-pubsub-default") ?? "") == "allchannels" }
+pub fn open_channels(ctx: pulse.ctx.Ctx) -> bool { (ctx.config_get(b"acl-pubsub-default") ?? "") == "allchannels" }
 
 /// Makes what a line `user <name> <rule>…` of the configuration says, or tells what is wrong with it.
 /// Such a user starts from nothing, `default` too.
@@ -191,6 +195,112 @@ pub fn add_declared(mut ctx: pulse.ctx.Ctx, users: Vec<Vec<Vec<u8>>>) {
     for words in users {
         if declared(words, open) is .Ok(u) { ctx.users.put(move u, []) }
     }
+}
+
+const NO_CHANGE: str = "WARNING: ACL errors detected, no change to the previously active ACL rules was performed"
+
+/// The users in the text of an ACL file, or everything that is wrong with it. `path` is for the errors.
+pub fn parse(text: [u8], path: str, open: bool) -> Result<Vec<pulse.acl.User>, str> {
+    let users: Vec<pulse.acl.User> = []
+    let names: Map<Vec<u8>, bool> = Map.new()
+    let b = std.bytes.Bytes.new()
+    let number: u64 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        let line = pulse.config.trimmed(text[from..end])
+        from = end + 1
+        number += 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        let words: Vec<Vec<u8>> = []
+        let at: u64 = 0
+        while at <= line.len() {
+            let stop = std.bytes.find_byte(line, at, line.len(), ' ')
+            words.push(line[at..stop].to_vec())
+            at = stop + 1
+        }
+        if !words[0].view_of().eq(b"user") || words.len() < 2 {
+            b.push_str("$path:$number should start with user keyword followed by the username. ")
+            continue
+        }
+        if names.contains(words[1]) {
+            b.push_str("WARNING: Duplicate user '")
+            b.push_bytes(words[1])
+            b.push_str("' found on line $number. ")
+            continue
+        }
+        names.insert(words[1].clone(), true)
+        let name = words.try_remove(1) ?? []
+        let _ = words.try_remove(0)
+        let u = pulse.acl.fresh(name.view_of(), open)
+        let rules = try { pulse.acl.joined(words)? } catch {
+            pulse.acl.Unmatched { word } => {
+                b.push_str("$path:$number: Unmatched parenthesis in acl selector starting at '")
+                b.push_bytes(word)
+                b.push_str("'. ")
+                continue
+            },
+        }
+        for rule in rules {
+            let why = u.rule(rule.view_of(), open) ?? continue
+            b.push_str("$path:$number: ")
+            if why == pulse.acl.UNKNOWN {
+                b.push_str("Error in applying operation '")
+                b.push_bytes(rule)
+                b.push_str("': ")
+            }
+            b.push_str("$why. ")
+        }
+        u.settle()
+        users.push(move u)
+    }
+    if b.len() == 0 { return .Ok(users) }
+    b.push_str(NO_CHANGE)
+    .Err(pulse.ctx.bytes_to_str(b.view_of()))
+}
+
+/// Takes `users` in the place of all there are. Clients of a user that is gone have to go, as well as those
+/// with subscriptions that their user may not have any more. Returns whether client `sid` is one of them.
+pub fn adopt(mut ctx: pulse.ctx.Ctx, users: Vec<pulse.acl.User>, sid: u64) -> bool {
+    let kept: Map<Vec<u8>, bool> = Map.new()
+    for u in users { kept.insert(u.name.clone(), true) }
+    let gone: Vec<u64> = []
+    for at in 1..ctx.users.all.len() { if ctx.users.all[at] is .Some(u) { if !kept.contains(u.name) { gone.push(at) } } }
+    let me = false
+    for at in gone { if dismiss(mut ctx, at, sid) { me = true } }
+    if !kept.contains(b"default".to_vec()) { ctx.users.put(pulse.acl.first_user(), []) }
+    let busy = places_in_use(ctx)
+    for u in users { ctx.users.put(u.clone(), busy) }
+    for at in 0..ctx.users.all.len() { if hush(mut ctx, at, sid) { me = true } }
+    me
+}
+
+/// The places of deleted users that clients still have.
+fn places_in_use(ctx: pulse.ctx.Ctx) -> Vec<u64> {
+    let busy: Vec<u64> = []
+    if ctx.users.has_gaps() { for c in ctx.clients { if c.id != 0 && ctx.users.all[c.user] is .None { busy.push(c.user) } } }
+    busy
+}
+
+/// Deletes the user in place `at` and ends its clients. Returns whether client `sid` is one of them.
+fn dismiss(mut ctx: pulse.ctx.Ctx, at: u64, sid: u64) -> bool {
+    ctx.users.delete(at)
+    let me = false
+    for c in 1..ctx.clients.len() {
+        if ctx.clients[c].id == 0 || ctx.clients[c].user != at && !ctx.heard_as(c, at) { continue }
+        if ctx.clients[c].id == sid { me = true } else { ctx.kill(c) }
+    }
+    me
+}
+
+/// Ends the clients with subscriptions that the user in place `at` may not have. Returns whether client `sid` is one.
+fn hush(mut ctx: pulse.ctx.Ctx, at: u64, sid: u64) -> bool {
+    let me = false
+    for i in 1..ctx.clients.len() {
+        if ctx.clients[i].id == 0 || hears_only_allowed(ctx, i, at) { continue }
+        if ctx.clients[i].id == sid { me = true } else { ctx.kill(i) }
+    }
+    me
 }
 
 fn good_name(name: [u8]) -> bool {
@@ -224,17 +334,10 @@ fn setuser(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser,
         }
     }
     u.settle()
-    let busy: Vec<u64> = []
-    if ctx.users.has_gaps() { for c in ctx.clients { if c.id != 0 && ctx.users.all[c.user] is .None { busy.push(c.user) } } }
-    ctx.users.put(move u, busy)
+    ctx.users.put(move u, places_in_use(ctx))
     pulse.resp.simple(mut out, "OK")
     let at = ctx.users.find(name) ?? return .Continue
-    let me = false
-    for i in 1..ctx.clients.len() {
-        if ctx.clients[i].id == 0 || hears_only_allowed(ctx, i, at) { continue }
-        if ctx.clients[i].id == ses.id { me = true } else { ctx.kill(i) }
-    }
-    if me { .Close } else { .Continue }
+    if hush(mut ctx, at, ses.id) { .Close } else { .Continue }
 }
 
 /// Whether the user in place `at` may have the subscriptions that the client in `slot` made as that
@@ -253,12 +356,8 @@ fn deluser(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser,
     for i in 2..p.argc() { if p.arg(buf, i).eq(b"default") { return pulse.cmd.fail_with(mut out, "ERR The 'default' user cannot be removed") } }
     for i in 2..p.argc() {
         let at = ctx.users.find(p.arg(buf, i)) ?? continue
-        ctx.users.delete(at)
         n += 1
-        for c in 1..ctx.clients.len() {
-            if ctx.clients[c].id == 0 || ctx.clients[c].user != at && !ctx.heard_as(c, at) { continue }
-            if ctx.clients[c].id == ses.id { me = true } else { ctx.kill(c) }
-        }
+        if dismiss(mut ctx, at, ses.id) { me = true }
     }
     pulse.resp.integer(mut out, n)
     if me { .Close } else { .Continue }
@@ -286,8 +385,8 @@ fn getuser(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf
     .Continue
 }
 
-/// ACL LIST, or ACL USERS when not `whole`: by name.
-fn list(ctx: pulse.ctx.Ctx, whole: bool, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+/// The users as lines of a configuration file, or only their names when not `whole`, by name.
+pub fn lines(ctx: pulse.ctx.Ctx, whole: bool) -> Vec<Vec<u8>> {
     let lines: Vec<(Vec<u8>, Vec<u8>)> = []
     for one in ctx.users.all {
         let .Some(u) = one else { continue }
@@ -296,8 +395,16 @@ fn list(ctx: pulse.ctx.Ctx, whole: bool, mut out: std.bytes.Bytes) -> pulse.cmd.
         lines.push((u.name.clone(), b.into_vec()))
     }
     lines.sort_by(|a: (Vec<u8>, Vec<u8>), b: (Vec<u8>, Vec<u8>)| -> std.Ordering { a.0.cmp(b.0) })
-    pulse.resp.array(mut out, lines.len())
-    for (_, line) in lines { pulse.resp.bulk(mut out, line.view_of()) }
+    let r: Vec<Vec<u8>> = []
+    for (_, line) in lines { r.push(line.clone()) }
+    r
+}
+
+/// ACL LIST or ACL USERS.
+fn list(ctx: pulse.ctx.Ctx, whole: bool, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
+    let all = lines(ctx, whole)
+    pulse.resp.array(mut out, all.len())
+    for line in all { pulse.resp.bulk(mut out, line.view_of()) }
     .Continue
 }
 

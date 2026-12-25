@@ -1,0 +1,88 @@
+/// What commands do with files. A command itself can't reach any: it leaves a wish, which the server
+/// fulfils right after it.
+namespace pulse.files
+
+/// What a command wants done.
+@derive(Copy, Eq)
+pub enum Task { LoadUsers, SaveUsers, RewriteConfig }
+
+/// `at` is where the reply `+OK` stands, in case it goes wrong, and `text` what to save.
+pub struct Wish { pub task: Task, pub at: u64, pub text: Vec<u8> = [] }
+
+/// Leaves a wish, and replies as if it went well.
+pub fn wish(mut ctx: pulse.ctx.Ctx, task: Task, mut out: std.bytes.Bytes) {
+    let b = std.bytes.Bytes.new()
+    if task == .SaveUsers { for line in pulse.cmd_acl.lines(ctx, true) { b.push_bytes(line); b.push_byte('\n') } }
+    ctx.wishes.push(Wish { task, at: out.len(), text: b.into_vec() })
+    pulse.resp.simple(mut out, "OK")
+    ctx.db.news = true
+}
+
+/// Fulfils the wishes of the command that has just run. Returns whether its client has to go.
+pub fn fulfil(mut ctx: pulse.ctx.Ctx, sid: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let gone = false
+    let moved: i64 = 0
+    for w in std.mem.take(mut ctx.wishes) {
+        let why: Option<str> = match w.task {
+            .LoadUsers => match load_users(ctx) {
+                .Ok(users) => {
+                    if pulse.cmd_acl.adopt(mut ctx, users, sid) { gone = true }
+                    .None
+                },
+                .Err(text) => .Some("ERR $text"),
+            },
+            .SaveUsers => if replace(in_dir(ctx, ctx.config_get(b"aclfile") ?? ""), w.text, ctx.process.id) is .None { .None } else { .Some("ERR There was an error trying to save the ACLs. Please check the server logs for more information") },
+            .RewriteConfig => rewrite_config(ctx),
+        }
+        let .Some(text) = why else { continue }
+        // Without a reply, as after CLIENT REPLY OFF, there is nothing to correct.
+        let at = (w.at.to_i64() + moved).to_u64()
+        if at + 5 > out.len() { continue }
+        let rest = out.view_of()[at + 5..out.len()].to_vec()
+        out.truncate(at)
+        pulse.resp.error(mut out, std.bytes.of_str(text))
+        moved += out.len().to_i64() - at.to_i64() - 5
+        pulse.stats.note_error(mut ctx, out.view_of()[at..out.len()])
+        out.push_bytes(rest)
+    }
+    gone
+}
+
+fn in_dir(ctx: pulse.ctx.Ctx, path: str) -> str { pulse.config.absolute(path, ctx.config_get(b"dir") ?? "/") }
+
+/// The users that the file of the setting `aclfile` names.
+pub fn load_users(ctx: pulse.ctx.Ctx) -> Result<Vec<pulse.acl.User>, str> needs { std.sys.Fs } {
+    let name = ctx.config_get(b"aclfile") ?? ""
+    let text = try { std.sys.Fs.read(in_dir(ctx, name))? } catch { err => return .Err("Error loading ACLs, opening file '$name': ${err.kind}") }
+    pulse.cmd_acl.parse(text, name, pulse.cmd_acl.open_channels(ctx))
+}
+
+/// Writes the settings to the configuration file. Gives the error, if any.
+fn rewrite_config(ctx: pulse.ctx.Ctx) -> Option<str> needs { std.sys.Fs } {
+    let old = try { std.sys.Fs.read(ctx.config_file)? } catch { err => if err.kind == .NotFound { [] } else { return .Some("ERR Rewriting config file: ${err.kind}") } }
+    let users: Vec<Vec<u8>> = if (ctx.config_get(b"aclfile") ?? "") == "" { pulse.cmd_acl.lines(ctx, true) } else { [] }
+    let why = replace(ctx.config_file, pulse.config.rewritten(old, ctx, users), ctx.process.id) ?? return .None
+    .Some("ERR Rewriting config file: $why")
+}
+
+/// Puts a file with `text` in the place of the one at `path`, which stays whole if that fails. Gives the error, if any.
+fn replace(path: str, text: [u8], id: i32) -> Option<str> needs { std.sys.Fs } {
+    let draft = "$path.tmp-$id"
+    try {
+        write(draft, text)?
+        std.sys.Fs.rename(draft, path)?
+        .None
+    } catch {
+        err => {
+            std.sys.Fs.remove(draft) ?? ()
+            .Some("${err.kind}")
+        },
+    }
+}
+
+fn write(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
