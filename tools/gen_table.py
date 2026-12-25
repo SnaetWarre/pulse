@@ -445,7 +445,7 @@ def main():
     keys = {}
     for i, e in enumerate(entries):
         if len(e[0]) <= 7 and e[0].isalpha():
-            keys[len(e[0]) << 56 | sum(ord(c) << 8 * k for k, c in enumerate(e[0].lower()))] = i
+            keys[len(e[0]) << 56 | sum(ord(c) << 8 * k for k, c in enumerate(e[0]))] = i
     rng = random.Random(1)
     while True:
         magic = rng.getrandbits(64) | 1
