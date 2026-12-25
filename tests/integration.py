@@ -3009,6 +3009,53 @@ def malformed_huge_bulk_rss(ctx):
     ctx.check("ping_after", ping_ok(srv.host, srv.port), "PING failed after huge bulk dribble")
 
 
+@test("guest_can_not_fill_memory", checks=("limits", "rss_bounded", "after_login"), timeout=60)
+def guest_can_not_fill_memory(ctx):
+    """With a password set, a client that hasn't logged in can't make the server keep much."""
+    srv = ctx.start_target()
+    with ctx.conn(srv) as c:
+        expect_raw(c, ("CONFIG", "SET", "requirepass", "pw"), b"+OK\r\n")
+    login = b"*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n"
+    long = b"*2\r\n$3\r\nGET\r\n$16385\r\n" + b"x" * 16385 + b"\r\n"
+    for payload, want in (
+        (b"*11\r\n", b"-ERR Protocol error: unauthenticated multibulk length\r\n"),
+        (long, b"-ERR Protocol error: unauthenticated bulk length\r\n"),
+        (login + b"*1\r\n$5\r\nRESET\r\n" + long, b"+OK\r\n+RESET\r\n-ERR Protocol error: unauthenticated bulk length\r\n"),
+    ):
+        with socket.create_connection((srv.host, srv.port), timeout=5.0) as s:
+            s.sendall(payload)
+            got = b""
+            try:
+                while chunk := s.recv(4096):
+                    got += chunk
+            except ConnectionResetError:
+                pass
+        ctx.check("limits", got == want, f"{payload[:40]!r}: {got!r}")
+    with socket.create_connection((srv.host, srv.port), timeout=5.0) as s:
+        s.sendall(login + long)
+        got = b""
+        while len(got) < 10:
+            got += s.recv(100)
+        ctx.check("after_login", got == b"+OK\r\n$-1\r\n", f"got {got!r}")
+
+    before = read_rss_bytes(srv.proc.pid)
+    socks = []
+    try:
+        # One announces a long argument, the other sends short commands and reads no reply.
+        for payload in (b"*2\r\n$3\r\nGET\r\n$60000000\r\n" + b"x" * 50_000_000, b"*1\r\n$4\r\nQUIP\r\n" * 3_000_000):
+            s = socket.create_connection((srv.host, srv.port), timeout=1.0)
+            socks.append(s)
+            try:
+                s.sendall(payload)
+            except OSError:
+                pass
+        grown = read_rss_bytes(srv.proc.pid) - before
+        ctx.check("rss_bounded", grown < 10_000_000, f"grew by {grown} bytes")
+    finally:
+        for s in socks:
+            s.close()
+
+
 @test("malformed_http_post", checks=("closed", "body_not_run"))
 def malformed_http_post(ctx):
     """A web page can POST to localhost. The body must not run as commands."""

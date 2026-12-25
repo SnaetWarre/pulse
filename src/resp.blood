@@ -10,6 +10,10 @@ pub const MAX_ARGS: u64 = 1_048_576
 /// Longest inline request or length line, without its CRLF.
 pub const MAX_LINE: u64 = 65_536
 
+/// Most arguments, and most bytes in each, that a client may send before it logs in.
+const GUEST_ARGS: u64 = 10
+const GUEST_ARG: u64 = 16_384
+
 /// What `Parser.next` found.
 pub enum Step {
     /// The buffer ends inside a request: read more, then call `next` again.
@@ -205,7 +209,13 @@ pub fn Parser.next(mut p: Parser, buf: [u8]) -> Step {
             p.args.clear()
         }
     }
-    slow_next(mut p, buf)
+    slow_next(mut p, buf, false)
+}
+
+/// `next` for a client that may have to log in first: a `guest` can't make us buffer much.
+@inline(never)
+pub fn Parser.next_for(mut p: Parser, buf: [u8], guest: bool) -> Step {
+    if guest { slow_next(mut p, buf, true) } else { p.next(buf) }
 }
 
 /// Parses the request at `pos` if it is a whole array of at most nine arguments. A quick look for
@@ -215,7 +225,7 @@ pub fn Parser.whole(mut p: Parser, buf: [u8]) -> bool {
 }
 
 @cold
-priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
+priv fn slow_next(mut p: Parser, buf: [u8], guest: bool) -> Step {
     loop {
         if p.left > 0u64 {
             if p.bulk is .Some(len) {
@@ -244,6 +254,9 @@ priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
                         let .Some(num) = parse_number(buf[p.pos + 1u64 .. end]) else {
                             return .Bad("Protocol error: invalid bulk length")
                         }
+                        if guest && !num.neg && num.mag > GUEST_ARG {
+                            return .Bad("Protocol error: unauthenticated bulk length")
+                        }
                         if num.neg || num.mag > p.max {
                             return .Bad("Protocol error: invalid bulk length")
                         }
@@ -269,6 +282,9 @@ priv fn slow_next(mut p: Parser, buf: [u8]) -> Step {
                         }
                         if !num.neg && num.mag > p.max_args {
                             return .Bad("Protocol error: invalid multibulk length")
+                        }
+                        if guest && !num.neg && num.mag > GUEST_ARGS {
+                            return .Bad("Protocol error: unauthenticated multibulk length")
                         }
                         if num.neg || num.mag == 0u64 {
                             p.start = next

@@ -607,3 +607,45 @@ test "a SET EX at the request limit survives a reopen, though its journal form i
         assert db2.len() == 1
     }
 }
+
+test "a list that moves its only item to itself keeps its expiry after a reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "move.aof")?
+        let now: i64 = 1_000_000
+        let db = new_db()
+        {
+            let (a, _) = Aof.open(path, mut db)?
+            defer Aof.close(move a)
+            db.journaling = true
+            let _ = exec_all(mut db, req3(b"RPUSH", b"k", b"a"), now)
+            let _ = exec_all(mut db, req3(b"PEXPIRE", b"k", b"5000"), now)
+            let _ = exec_all(mut db, req5(b"LMOVE", b"k", b"k", b"LEFT", b"RIGHT"), now)
+            let _ = exec_all(mut db, req3(b"RPOPLPUSH", b"k", b"k"), now)
+            let _ = exec_all(mut db, req4(b"BRPOPLPUSH", b"k", b"k", b"0"), now)
+            expiry_is(mut db, b"k", now, now + 5000)
+            a.append(mut db)?
+        }
+        let db2 = new_db()
+        let (b, dropped) = Aof.open(path, mut db2)?
+        defer Aof.close(move b)
+        assert dropped == 0
+        expiry_is(mut db2, b"k", now, now + 5000)
+    }
+}
+
+test "a log with an item larger than any request opens" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aof")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.r#test.TempDir.join(td, "item.aof")?
+        let v: Vec<u8> = std.Vec.filled(150_000_000, 120)
+        std.sys.Fs.write(path, req3(b"RPUSH", b"l", v))?
+        let db = new_db()
+        let (a, dropped) = Aof.open(path, mut db)?
+        defer Aof.close(move a)
+        assert dropped == 0
+        assert db.len() == 1
+    }
+}
