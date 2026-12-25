@@ -723,3 +723,41 @@ pub fn random_picks(mut ctx: pulse.ctx.Ctx, n: u64, count: i64) -> Option<Vec<u6
     }
     .Some(picks)
 }
+
+/// An order that goes through `n` entries in runs of 16 from all over. Entries added together sit
+/// together, so a search that stops early must not start with the oldest ones only: the entries it
+/// wants may all be new.
+@derive(Copy)
+pub struct Scatter {
+    /// How many whole runs there are. What follows them comes last.
+    runs: u64
+    step: u64
+}
+
+priv const RUN: u64 = 16
+
+pub fn Scatter.over(n: u64) -> Scatter {
+    let runs = n / RUN
+    // The golden ratio spreads the first runs evenly, however few of them the search needs.
+    let step = runs / 1000 * 618 + runs % 1000 * 618 / 1000 + 1
+    while divisor(step, runs) > 1 { step += 1 }
+    Scatter { runs, step }
+}
+
+/// The entry to visit after `i` others.
+pub fn Scatter.at(s: Scatter, i: u64) -> u64 {
+    let run = i / RUN
+    if run >= s.runs { i } else { run * s.step % s.runs * RUN + i % RUN }
+}
+
+/// The greatest common divisor.
+priv fn divisor(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
