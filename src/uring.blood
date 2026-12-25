@@ -287,7 +287,7 @@ priv fn settle_client(mut ring: std.sys.Uring, mut r: Conn, lim: Limits) -> bool
         // A client that doesn't read could keep a send waiting for ever.
         if r.dropped && r.sending { ring.shutdown_rdwr(nat) }
         let busy = r.sending || r.paused
-        let want = !r.closing && !r.eof && (!busy || r.inbox.len() < lim.input)
+        let want = !r.closing && !r.eof && (!busy || r.inbox.len() < ahead(r, lim))
         if want && !r.receiving {
             if ring.push_recv_mshot(nat, op_data(OP_RECV, fd)) { r.receiving = true } else { ok = false }
         } else if !want && r.receiving && !r.cancelling {

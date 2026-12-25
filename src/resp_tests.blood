@@ -291,6 +291,19 @@ test "request size boundary" {
     assert p.next(b"*1\r\n$67108847\r\n") is .Need
 }
 
+test "a client that has to log in can't announce much" {
+    let many = Parser.new()
+    assert many.next_for(b"*11\r\n", true) is .Bad(msg) && msg == "Protocol error: unauthenticated multibulk length"
+    let long = Parser.new()
+    assert long.next_for(b"*2\r\n$4\r\nAUTH\r\n$16385\r\n", true) is .Bad(msg) && msg == "Protocol error: unauthenticated bulk length"
+    let known = Parser.new()
+    assert known.next_for(b"*11\r\n$16385\r\n", false) is .Need
+    let p = Parser.new()
+    assert p.next_for(b"*10\r\n$16384\r\n", true) is .Need
+    let q = Parser.new()
+    assert q.next_for(b"*2\r\n$4\r\nAUTH\r\n$2\r\npw\r\n", true) is .Ready
+}
+
 test "maximum inline line is accepted" {
     let line = std.bytes.Bytes.with_capacity(MAX_LINE + 2u64)
     for i in 0..MAX_LINE { line.push_byte(97u8) }

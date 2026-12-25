@@ -549,13 +549,12 @@ priv fn do_lmove(mut ctx: pulse.ctx.Ctx, src: [u8], dst: [u8], from_left: bool, 
     if block.len() == 0u64 { return false }
     pulse.resp.bulk(mut out, block[0].view_of())
     ctx.prop_start()
-    ctx.prop_array(2)
-    if from_left { ctx.prop_bulk("LPOP") } else { ctx.prop_bulk("RPOP") }
+    ctx.prop_array(5)
+    ctx.prop_bulk("LMOVE")
     ctx.prop_bulk(src)
-    ctx.prop_array(3)
-    if to_left { ctx.prop_bulk("LPUSH") } else { ctx.prop_bulk("RPUSH") }
     ctx.prop_bulk(dst)
-    ctx.prop_bulk(block[0].view_of())
+    if from_left { ctx.prop_bulk("LEFT") } else { ctx.prop_bulk("RIGHT") }
+    if to_left { ctx.prop_bulk("LEFT") } else { ctx.prop_bulk("RIGHT") }
     let cfg = ctx.list_lp_size
     let left = ctx.db.lists.at[sf.id].items.len()
     list_recalc(mut ctx, sf.id, cfg)

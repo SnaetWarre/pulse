@@ -42,6 +42,8 @@ priv struct Conn {
     /// The client sent everything it will. Run what is buffered, send the replies, then close.
     eof: bool = false
     closing: bool = false
+    /// It has to log in first, so it may not make us buffer much.
+    guest: bool = false
     /// Its connection is of no use any more: don't wait for a send to finish.
     dropped: bool = false
     queued: bool = false
@@ -520,7 +522,13 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     while !c.closing {
         if warmed == 0 { warmed = ctx.db.warm(c.inbox.view_of(), c.parser.start) }
         if warmed > 0 { warmed -= 1 }
-        match c.parser.next(c.inbox.view_of()) {
+        let step = if plain {
+            c.parser.next(c.inbox.view_of())
+        } else {
+            c.guest = ctx.password_set && !c.session.authenticated
+            c.parser.next_for(c.inbox.view_of(), c.guest)
+        }
+        match step {
             .Need => break,
             .Ready => {
                 let action = pulse.cmd.exec_next(mut ctx, mut c.session, c.parser, c.inbox.view_of(), now, mut c.outbox, mut plain, mut run)
@@ -578,9 +586,12 @@ priv fn run_inbox(mut c: Conn, mut ctx: pulse.ctx.Ctx, now: i64, lim: Limits) {
     }
 }
 
-/// Paused clients may still buffer as much input as one request may take.
+/// Most input a client may send ahead while it is paused or blocked: as much as one request may take,
+/// but little before it logs in.
+priv fn ahead(c: Conn, lim: Limits) -> u64 { if c.guest { lim.recv } else { lim.input } }
+
 priv fn wants_read(c: Conn, lim: Limits) -> bool {
-    !c.closing && !c.eof && ((!c.paused && !c.session.blocked) || c.inbox.len() < lim.input)
+    !c.closing && !c.eof && ((!c.paused && !c.session.blocked) || c.inbox.len() < ahead(c, lim))
 }
 
 priv fn unsent(c: Conn) -> u64 {
