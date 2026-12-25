@@ -58,7 +58,7 @@ priv fn serve_uring(
     let stopped = false
 
     while !stopped {
-        let wait_for: u32 = if touched.len() > 0 || ctx.evicting { 0 } else { 1 }
+        let wait_for: u32 = if touched.len() > 0 || ctx.evicting || ctx.db.wasting() { 0 } else { 1 }
         if !timer_set {
             let base = next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, accept_failed, next_sweep, next_sync, std.sys.Clock.now())
             let capped = if ctx.next_wake() != 0 {
@@ -92,6 +92,7 @@ priv fn serve_uring(
             accept_failed = false
         }
 
+        if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut touched, now_ms, lim)
         loop {
             let done = ring.pop_cqe()
