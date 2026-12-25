@@ -4,35 +4,9 @@ priv fn new_db() -> pulse.db.Db {
     pulse.db.Db.new(std.crypto.SipKey.from_bytes([11; 16]))
 }
 
-priv fn rq(args: [str]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('*')
-    out.push_u64(args.len())
-    out.push_str("\r\n")
-    for a in args {
-        out.push_byte('$')
-        out.push_u64(a.len())
-        out.push_str("\r\n")
-        out.push_bytes(a)
-        out.push_str("\r\n")
-    }
-    out.into_vec()
-}
-
-priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
-    let p = pulse.resp.Parser.new()
-    let step = p.next(req)
-    assert step is .Ready
-    let out = std.bytes.Bytes.new()
-    let _ = pulse.cmd.exec(mut db, p, req, now, mut out)
-    p.finish()
-    out.into_vec()
-}
-
-priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
-    let got = run(mut db, req, now)
-    assert std.bytes.eq(got.view_of(), want)
-}
+priv fn rq(args: [str]) -> Vec<u8> { pulse.cmd.rq(args) }
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } { pulse.cmd.run(mut db, req, now) }
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } { pulse.cmd.expect(mut db, req, now, want) }
 
 test "push pop pushx and markers" {
     let db = new_db()

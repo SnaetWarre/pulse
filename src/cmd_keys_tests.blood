@@ -5,51 +5,10 @@ priv fn new_db() -> pulse.db.Db {
     pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
 }
 
-priv fn rq(args: [str]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('*')
-    out.push_u64(args.len())
-    out.push_str("\r\n")
-    for a in args {
-        out.push_byte('$')
-        out.push_u64(a.len())
-        out.push_str("\r\n")
-        out.push_bytes(a)
-        out.push_str("\r\n")
-    }
-    out.into_vec()
-}
-
-priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('*')
-    out.push_u64(args.len())
-    out.push_str("\r\n")
-    for i in 0..args.len() {
-        let a = args[i].view_of()
-        out.push_byte('$')
-        out.push_u64(a.len())
-        out.push_str("\r\n")
-        out.push_bytes(a)
-        out.push_str("\r\n")
-    }
-    out.into_vec()
-}
-
-priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
-    let p = pulse.resp.Parser.new()
-    let step = p.next(req)
-    assert step is .Ready
-    let out = std.bytes.Bytes.new()
-    let _ = pulse.cmd.exec(mut db, p, req, now, mut out)
-    p.finish()
-    out.into_vec()
-}
-
-priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
-    let got = feed(mut db, req, now)
-    assert std.bytes.eq(got.view_of(), want)
-}
+priv fn rq(args: [str]) -> Vec<u8> { pulse.cmd.rq(args) }
+priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> { pulse.cmd.rqb(args) }
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } { pulse.cmd.run(mut db, req, now) }
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } { pulse.cmd.expect(mut db, req, now, want) }
 
 priv fn send(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
     let p = pulse.resp.Parser.new()
@@ -101,7 +60,7 @@ test "keys matches glob classes ranges escapes and avoids exponential backtracki
     req.push_str("\r\n")
     req.push_bytes(pat.view_of())
     req.push_str("\r\n")
-    let got = feed(mut db, req.into_vec(), 1000)
+    let got = run(mut db, req.into_vec(), 1000)
     let want = std.bytes.Bytes.new()
     want.push_str("*1\r\n$4001\r\n")
     want.push_bytes(t.view_of())
@@ -132,12 +91,12 @@ test "scan parsing, filters and cursor walk" {
     // COUNT is a hint over examined entries; walking from 0 to 0 sees every key.
     let req = std.bytes.Bytes.new()
     req.push_str("*4\r\n$4\r\nSCAN\r\n$1\r\n0\r\n$5\r\nCOUNT\r\n$1\r\n1\r\n")
-    let r0 = feed(mut db, req.view_of(), 1000)
+    let r0 = run(mut db, req.view_of(), 1000)
     assert std.bytes.eq(r0.view_of(), b"*2\r\n$1\r\n3\r\n*1\r\n$1\r\nl\r\n")
     // Cursor parsing accepts signs, spaces and huge values.
-    let huge = feed(mut db, rq(["SCAN", "-9223372036854775809"]), 1000)
+    let huge = run(mut db, rq(["SCAN", "-9223372036854775809"]), 1000)
     assert std.bytes.eq(huge.view_of(), b"*2\r\n$1\r\n0\r\n*4\r\n$1\r\nl\r\n$1\r\nc\r\n$1\r\nb\r\n$1\r\na\r\n")
-    let spaced = feed(mut db, rq(["SCAN", " 0"]), 1000)
+    let spaced = run(mut db, rq(["SCAN", " 0"]), 1000)
     assert spaced.len() > 0u64
 }
 
@@ -171,7 +130,7 @@ test "touch, unlink, expiry and type" {
     expect(mut db, rq(["TTL", "missing"]), 1000, b":-2\r\n")
     expect(mut db, rq(["TYPE", "t"]), 1000, b"+string\r\n")
     expect(mut db, rq(["TYPE", "missing"]), 1000, b"+none\r\n")
-    let help = feed(mut db, rq(["OBJECT", "HELP"]), 1000)
+    let help = run(mut db, rq(["OBJECT", "HELP"]), 1000)
     let prefix = std.bytes.Bytes.new()
     prefix.push_str("*15\r\n+OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:\r\n")
     assert help.len() > prefix.len() && std.bytes.eq(help.view_of()[0..prefix.len()], prefix.view_of())
@@ -365,7 +324,7 @@ test "randomkey picks a live key" {
     expect(mut db, rq(["SET", "only", "v"]), 1000, b"+OK\r\n")
     expect(mut db, rq(["RANDOMKEY"]), 1000, b"$4\r\nonly\r\n")
     expect(mut db, rq(["SET", "a", "1"]), 1000, b"+OK\r\n")
-    let got = feed(mut db, rq(["RANDOMKEY"]), 1000)
+    let got = run(mut db, rq(["RANDOMKEY"]), 1000)
     assert std.bytes.eq(got.view_of(), b"$1\r\na\r\n") || std.bytes.eq(got.view_of(), b"$4\r\nonly\r\n")
     expect(mut db, rq(["RANDOMKEY", "extra"]), 1000, b"-ERR wrong number of arguments for 'randomkey' command\r\n")
     // An expired key is skipped.
