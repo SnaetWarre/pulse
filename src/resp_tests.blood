@@ -282,8 +282,32 @@ test "protocol errors" {
     big_inline.push_byte(10u8)
     assert bad_is(big_inline.view_of(), "Protocol error: too big inline request")
 
-    assert bad_is(b"PING \"x\"\r\n", "Protocol error: unbalanced quotes in request")
-    assert bad_is(b"ECHO 'a'\r\n", "Protocol error: unbalanced quotes in request")
+}
+
+/// The arguments of an inline request, or why it is wrong.
+fn unquoted(line: [u8]) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(line)
+    let p = Parser.new()
+    let step = p.next(buf.view_of())
+    if step is .Quoted { step = p.unquote(mut buf.slice_mut(0, buf.len())) }
+    if step is .Bad(why) { return why.clone() }
+    let r = std.bytes.Bytes.new()
+    for i in 0..p.argc() {
+        if i > 0 { r.push_byte('|') }
+        r.push_bytes(p.arg(buf.view_of(), i))
+    }
+    r.to_str() ?? ""
+}
+
+test "quotes in an inline request" {
+    assert unquoted(b"PING \"x\"\r\n") == "PING|x"
+    assert unquoted(b"  SET 'a b'  \"c\\x41\\n\\q\" ''\n") == "SET|a b|cA\nq|"
+    assert unquoted(b"ECHO 'a\\'b\\n' a\"b c\"\r\n") == "ECHO|a'b\\n|ab c"
+    assert unquoted(b"ECHO\ra\x0bb\n") == "ECHO|a\x0bb"
+    for bad in [b"ECHO \"a\"b\n"[..], b"ECHO \"a\n", b"ECHO 'a\n", b"ECHO \"a\\\n"] {
+        assert unquoted(bad) == "Protocol error: unbalanced quotes in request"
+    }
 }
 
 test "request size boundary" {

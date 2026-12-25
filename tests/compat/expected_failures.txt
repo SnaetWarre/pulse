@@ -2,6 +2,5 @@
 # Each must fail in every RESP version. Take a line out when its case passes.
 keys/migrate-errors
 server/lolwut
-server/info-keysizes
 # Redis reports on jemalloc, its default allocator. Pulse uses another one.
 server/memory|malloc-stats/basic

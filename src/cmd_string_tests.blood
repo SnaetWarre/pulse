@@ -120,7 +120,7 @@ priv fn replay_all(mut db: pulse.db.Db, data: [u8]) -> bool {
                 p.finish()
             }
             .Need => { go = false }
-            .Bad(_) => { return false }
+            .Bad(_) | .Quoted => { return false }
         }
     }
     true

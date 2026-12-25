@@ -195,6 +195,7 @@ fn cmd_randomkey(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.re
 fn cmd_rename(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, nx: bool) -> pulse.cmd.Action {
     let src = p.arg(buf, 1)
     let dst = p.arg(buf, 2)
+    let was: Option<pulse.db.Kind> = if ctx.db.tell_new { ctx.db.kind_of(dst, now) } else { .None }
     let res = if nx { ctx.db.rename_key_nx(src, dst, now) } else { ctx.db.rename_key(src, dst, now) }
     match res {
         .Missing => return pulse.cmd.fail_with(mut out, "ERR no such key"),
@@ -209,6 +210,7 @@ fn cmd_rename(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         ctx.changed(dst)
         ctx.event(pulse.ctx.EV_GENERIC, "rename_from", src)
         ctx.event(pulse.ctx.EV_GENERIC, "rename_to", dst)
+        tell_over(mut ctx, ctx.db.active, dst, was, now)
     }
     if nx {
         pulse.resp.integer(mut out, 1)
@@ -216,6 +218,13 @@ fn cmd_rename(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         pulse.resp.simple(mut out, "OK")
     }
     .Continue
+}
+
+/// Tells subscribers that RENAME or COPY replaced the value of `k`, which was of type `was`.
+pub fn tell_over(mut ctx: pulse.ctx.Ctx, db: u64, k: [u8], was: Option<pulse.db.Kind>, now: i64) {
+    if was is .None { return }
+    ctx.event_in(db, pulse.ctx.EV_OVER, "overwritten", k)
+    if ctx.db.kind_in(db, k, now) != was { ctx.event_in(db, pulse.ctx.EV_RETYPED, "type_changed", k) }
 }
 
 fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
@@ -246,6 +255,7 @@ fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     if dest_db == ctx.db.active && src.eq(dst) {
         return pulse.cmd.fail_with(mut out, "ERR source and destination objects are the same")
     }
+    let was: Option<pulse.db.Kind> = if ctx.db.tell_new { ctx.db.kind_in(dest_db, dst, now) } else { .None }
     let res = ctx.db.copy_key(src, dst, dest_db, replace, now)
     match res {
         .OutOfRange => return pulse.cmd.fail_with(mut out, "ERR DB index is out of range"),
@@ -258,6 +268,7 @@ fn cmd_copy(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
     }
     ctx.changed_in(dest_db, dst)
     ctx.event_in(dest_db, pulse.ctx.EV_GENERIC, "copy_to", dst)
+    tell_over(mut ctx, dest_db, dst, was, now)
     pulse.resp.integer(mut out, 1)
     .Continue
 }

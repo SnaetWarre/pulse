@@ -42,12 +42,36 @@ pub fn info(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
             "latencystats" => pulse.cmd_stats.info_latencystats(mut b, ctx),
             "cluster" => b.push_str("# Cluster\r\ncluster_enabled:0\r\n"),
             "keyspace" => keyspace(mut b, ctx, now),
-            "keysizes" => b.push_str("# Keysizes\r\n"),
+            "keysizes" => keysizes(mut b, mut ctx),
             _ => b.push_str("# Streams\r\n"),
         }
     }
     pulse.resp.verbatim(mut out, ses.resp, b"txt", b.view_of())
     .Continue
+}
+
+/// How many values of each type have which size, by powers of two.
+fn keysizes(mut b: std.bytes.Bytes, mut ctx: pulse.ctx.Ctx) {
+    b.push_str("# Keysizes\r\n")
+    let kinds: [(pulse.db.Kind, str); 6] = [(.Str, "strings_sizes"), (.List, "lists_items"), (.Set, "sets_items"), (.ZSet, "zsets_items"), (.Hash, "hashes_items"), (.Stream, "streams_items")]
+    for n in 0..ctx.db.databases {
+        if ctx.db.db_len(n) == 0 { continue }
+        for (kind, name) in kinds {
+            let sizes = ctx.db.sizes_of(n, kind)
+            let mark = b.len()
+            b.push_str("db${n}_distrib_$name:")
+            let first = true
+            for i in 0..sizes.len() {
+                if sizes[i] == 0 { continue }
+                if !first { b.push_byte(',') }
+                first = false
+                let at: u64 = if i == 0 { 0 } else { 1 << (i - 1) }
+                b.push_str(if i > 40 { "${at >> 40}T" } else if i > 30 { "${at >> 30}G" } else if i > 20 { "${at >> 20}M" } else if i > 10 { "${at >> 10}K" } else { "$at" })
+                b.push_str("=${sizes[i]}")
+            }
+            if first { b.truncate(mark) } else { b.push_str("\r\n") }
+        }
+    }
 }
 
 /// `name:0` for each name in `names`.
@@ -102,8 +126,9 @@ fn stats(mut b: std.bytes.Bytes, ctx: pulse.ctx.Ctx) {
     pulse.cmd_stats.push_hundredths(mut b, net.rate(2) * 100 / 1024)
     b.push_str("\r\ninstantaneous_input_repl_kbps:0.00\r\ninstantaneous_output_repl_kbps:0.00\r\n")
     b.push_str("rejected_connections:${ctx.refused}\r\n")
-    push_zeros(mut b, "sync_full sync_partial_ok sync_partial_err expired_subkeys expired_subkeys_active")
-    b.push_str("expired_keys:${ctx.db.expired_keys}\r\nexpired_keys_active:0\r\nexpired_stale_perc:0.00\r\n")
+    push_zeros(mut b, "sync_full sync_partial_ok sync_partial_err")
+    b.push_str("expired_subkeys:${ctx.db.expired_subkeys}\r\nexpired_subkeys_active:${ctx.db.swept_subkeys}\r\n")
+    b.push_str("expired_keys:${ctx.db.expired_keys}\r\nexpired_keys_active:${ctx.db.swept_keys}\r\nexpired_stale_perc:0.00\r\n")
     push_zeros(mut b, "expired_time_cap_reached_count expire_cycle_cpu_milliseconds")
     b.push_str("evicted_keys:${ctx.db.evicted}\r\nblessed_keys:${ctx.db.blessed}\r\nevicted_clients:0\r\nevicted_scripts:0\r\n")
     let exceeded = if ctx.over_since == 0 { 0 } else { ctx.now_ms - ctx.over_since }

@@ -143,9 +143,11 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - A command that waits counts in `total_commands_processed` when it begins to wait. In Redis it counts when its wait ends.
 - When `CLIENT UNBLOCK` ends a wait, `SLOWLOG` lists it before the command that waited, and Redis after it.
 - Pulse listens on one IPv4 address, 127.0.0.1 unless told otherwise, and `CONFIG SET` can't change `port` or `bind` while it runs. It takes at most 16,384 databases.
-- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `aclfile`, `unixsocket`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default. `CONFIG REWRITE` is missing.
+- At startup Pulse refuses the settings `appendonly yes`, `cluster-enabled yes`, `daemonize yes`, `syslog-enabled yes`, `replicaof`, `unixsocket`, `tls-port`, `loadmodule` and `rename-command`. It prints the names of other settings that have no effect yet. `save` is empty by default.
+- `CONFIG REWRITE` and `ACL LOAD` inside a transaction do their work after `EXEC`, so the commands after them in it still see the old users.
 - `DEBUG` has `CHANGE-REPL-ID`, `DICT-RESIZING`, `ERROR`, `LOG`, `OBJECT`, `PAUSE-CRON`, `POPULATE`, `PROTOCOL`, `QUICKLIST-PACKED-THRESHOLD`, `REPLYBUFFER`, `SET-ACTIVE-EXPIRE` and `SLEEP`. The rest shows or changes internals that Pulse doesn't have.
-- Users come from `ACL SETUSER` and from `user` lines in the configuration file. An `aclfile` isn't supported, so `ACL SAVE` and `ACL LOAD` give the error that Redis gives without one, and changes are lost at a restart.
+- An `aclfile` that is a directory, or that has a zero byte in a line, is an error. Redis takes the directory for an empty file. An unmatched parenthesis in the file is an error too, and crashes Redis 8.12.2.
+- An inline request can be up to 64 KiB, and a zero byte in it counts as a space. Redis takes longer ones, and stops answering that client after a zero byte.
 - With `protected-mode`, clients from other machines get a shorter `DENIED` message.
 - `CONFIG GET dir` keeps symbolic links as they were given.
 - `--port 0` picks a free port. Redis refuses to start.
@@ -163,7 +165,6 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `DUMP` gives the same value, but not always the same bytes. Compression can pick other matches, and large hashes, sets and streams can be cut or ordered differently. Redis can `RESTORE` what Pulse dumps, and the other way round, including streams from older Redis versions. What `XADD` with `IDMPAUTO` remembers of a message is the exception: the two servers make different IDs from the same fields, so after such a move a repeated message is added once more. IDs given with `IDMP` stay valid.
 - `RESTORE` refuses more damaged payloads than Redis, such as one with bytes left over, or a stream whose IDs fall. Redis 8.12.2 can crash on some of those.
 - `RESTORE` refuses a value that compression made so large that it would take more than about 1 GiB, plus 64 bytes for each byte of the payload. An item of a list, hash, set or sorted set counts as its bytes and 128 more. Redis has no such limit.
-- The events `new` and `overwritten` (flags `n` and `o`) are not sent yet, for any command.
 - `XREADGROUP` with `CLAIM` leaves an entry alone whose delivery time is in the future, for example after the clock went back. Redis claims it and gives a negative idle time.
 - `RESTORE` of a small hash, set or sorted set takes 3 to 6 times as long as in Redis, about 9 to 24 microseconds for 100 items. Redis stores the packed bytes as they are, and Pulse builds its own tables.
 - `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` return other cursor values. Their guarantee is the same: an element that stays during the whole scan is returned.
@@ -171,7 +172,6 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `SUNIONCARD` with `APPROX` counts exactly, where Redis estimates.
 - An expired hash field or set member that nobody has removed yet still counts in Redis for a moment, for instance in the replies of `HLEN`, `SCARD`, `HDEL` and `SREM`. Pulse removes it before the command runs, and sends the `hexpired` or `sexpired` event then. `ZUNION` and its relatives refuse a set with expiring members, and in that moment only Redis still does.
 - `OBJECT ENCODING` goes by what a value is now. In Redis its history counts too, so the two can differ after:
-  - `APPEND`, `SETRANGE`, `SETBIT`, `BITFIELD` or `BITOP`, where Redis says `raw` for a short string;
   - `SDIFFSTORE`, or `SADD` with many repeated members in one command;
   - `HSETEX` with a time in the past and a long value, or `HIMPORT SET`, for which Redis has encodings of its own;
   - a new score in a sorted set that is larger than limits lowered since. A score of -0 can then stay -0 where Redis makes it 0.
@@ -180,8 +180,6 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - The last digit of a distance stored with `STOREDIST` differs in about 1 of 700 cases. A place whose distance is exactly the radius can then be in or out of the reply.
 - The distance between two places within about 100 m of opposite sides of the globe can differ by up to 0.1 m.
 - After a restart, a HyperLogLog value can be packed where it had run lengths, or the other way round, if `hll-sparse-max-bytes` was changed with `CONFIG SET`. Its count is the same.
-- `OBJECT ENCODING` says `embstr` or `int` for a short string that `APPEND`, `SETRANGE`, `SETBIT`, `BITFIELD` or `BITOP` wrote. Redis says `raw`.
-- `OBJECT ENCODING` says `raw` for a short HyperLogLog value whoever wrote it. Redis says `embstr` when `SET` did.
 - `PFMERGE` can split runs of equal registers in other places than Redis. The count is the same.
 - `PFADD` can leave other bytes in a HyperLogLog value that was damaged by hand, for instance with `SETRANGE`.
 - `PFDEBUG SIMD` only replies. `PFCOUNT` of several large values takes about 1.5 times as long as in Redis, and `PFMERGE` of them about twice as long.
@@ -194,6 +192,7 @@ Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted se
 - `maxclients` stays as it was set when the system allows fewer open files. Redis lowers it at startup, and refuses such a number in `CONFIG SET`.
 - `LCS` takes about a bit for each pair of bytes, where Redis takes four bytes, so it can answer where Redis is out of memory.
 - A request whose arguments don't end in `\r\n` is an error, and the connection closes. Redis skips two bytes there without a look at them.
+- `INFO keysizes` has no lines for `key-memory-histograms`, which can't be turned on.
 - `FLUSHDB` and `FLUSHALL` in a transaction drop the event `expired` of a key that ran out earlier in it.
 - `subexpiry` in `INFO keyspace` counts the hashes with an expiring field at that moment. Redis still counts one after `HPERSIST`.
 - `iids-duplicates` in `XINFO STREAM` starts at 0 again after a restart.

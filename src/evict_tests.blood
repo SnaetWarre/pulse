@@ -36,14 +36,37 @@ fn tally(db: Db, entries: Vec<Entry>, mut blessed: u64) -> u64 needs { std.test.
     sum
 }
 
-/// Counts everything again and compares it with what `held` says.
+/// Whether `sizes` is what counting the values of `entries` again gives.
+fn sizes_ok(db: Db, entries: Vec<Entry>, sizes: Vec<u64>) -> bool {
+    let all = no_sizes()
+    for e in entries {
+        let n = match e.kind {
+            .Str => e.blob.len() - e.klen.to_u64(),
+            .List => db.lists.at[e.id].items.len(),
+            .Hash | .Set => db.hashes.at[e.id].map.len(),
+            .ZSet => db.zsets.at[e.id].scores.len(),
+            .Stream => db.streams.at[e.id].len(),
+            _ => 0,
+        }
+        let step: u64 = 0
+        while n > 0 { step += 1; n /= 2 }
+        all[first_step(e.kind) + step] += 1
+    }
+    all == sizes || entries.len() == 0 && sizes.len() == 0
+}
+
+/// Counts everything again and compares it with what `held` and `sizes` say.
 fn audit(mut db: Db) needs { std.test.Asserts } {
     db.count_open()
     let blessed: u64 = 0
     let tables: u64 = 0
     for n in 0..db.databases { tables += db.table_of(n) }
     let sum = tables + tally(db, db.entries, mut blessed)
-    for s in db.saved { sum += tally(db, s.entries, mut blessed) }
+    assert sizes_ok(db, db.entries, db.sizes)
+    for s in db.saved {
+        sum += tally(db, s.entries, mut blessed)
+        assert sizes_ok(db, s.entries, s.sizes)
+    }
     assert db.tables == tables
     assert db.held == sum
     assert db.blessed + db.blessed_volatile * 1_000_000 == blessed

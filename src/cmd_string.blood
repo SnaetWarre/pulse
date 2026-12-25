@@ -993,7 +993,8 @@ fn incrbyfloat(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
     }
     let res = std.bytes.of_str(text)
     pulse.resp.bulk(mut out, res)
-    ctx.db.set(k, res, old_exp)
+    ctx.db.set_changed(k, res, old_exp)
+    ctx.db.mark(k, false)
     ctx.changed(k)
     ctx.event(pulse.ctx.EV_STRING, "incrbyfloat", k)
     ctx.prop_start()
@@ -1465,7 +1466,7 @@ priv fn apply_increx(mut ctx: pulse.ctx.Ctx, k: [u8], value: [u8], exp_kind: u8,
     if past {
         drop_key(mut ctx, k, now)
     } else {
-        ctx.db.set(k, value, final_exp)
+        ctx.db.set_changed(k, value, final_exp)
         ctx.changed(k)
         ctx.event(pulse.ctx.EV_STRING, event, k)
         if exp_kind == EXP_PERSIST {

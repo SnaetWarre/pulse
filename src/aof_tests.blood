@@ -69,7 +69,7 @@ priv fn exec_all(mut db: pulse.db.Db, wire: [u8], now: i64) -> Vec<u8> {
                 let _ = pulse.cmd.exec(mut db, parser, wire, now, mut out)
                 parser.finish()
             }
-            .Bad(_) => {
+            .Bad(_) | .Quoted => {
                 assert false
                 break
             }

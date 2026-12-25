@@ -99,7 +99,7 @@ fn first_names() -> Map<Vec<u8>, u64> {
     m
 }
 
-fn first_user() -> User {
+pub fn first_user() -> User {
     let u = User { name: b"default".to_vec(), on: true, nopass: true }
     u.permits[0].all_commands(true)
     u.permits[0].all_keys = true
@@ -177,7 +177,7 @@ pub fn push_hex(mut b: std.bytes.Bytes, bytes: [u8]) {
 
 /// Why a rule was not accepted.
 pub const SYNTAX: str = "Syntax error"
-const UNKNOWN: str = "Unknown command or category name in ACL"
+pub const UNKNOWN: str = "Unknown command or category name in ACL"
 const BAD_HASH: str = "The password hash must be exactly 64 characters and contain only lowercase hexadecimal characters"
 const NO_PASSWORD: str = "The password you are trying to remove from the user does not exist"
 const NO_SUB_ARG: str = "Allowing first-arg of a subcommand is not supported"
