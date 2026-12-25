@@ -5,6 +5,13 @@ priv fn fresh() -> Dict {
     Dict.new(std.crypto.SipKey.from_bytes([7; 16]))
 }
 
+/// An empty dict in the form that large ones have, for what is about that form.
+priv fn unpacked() -> Dict {
+    let d = fresh()
+    widen(mut d)
+    d
+}
+
 priv fn key8(i: u64) -> [u8; 8] {
     [
         (i & 0xff).to_u8(),
@@ -41,7 +48,7 @@ priv fn key_id(k: [u8]) -> u64 {
 }
 
 test "basic operations: empty, binary, overwrite, take, at, clear, hashed" {
-    let d = fresh()
+    let d = unpacked()
     assert d.len() == 0
     assert d.get(b"missing") is .None
     assert !d.contains(b"missing")
@@ -124,23 +131,21 @@ test "basic operations: empty, binary, overwrite, take, at, clear, hashed" {
     d.clear()
     assert d.len() == 0
     assert d.get(empty) is .None
-    assert d.slots.len() == 0
-    assert d.volatile == 0
-    assert d.expiries.len() == 0
+    assert d.wide.len() == 0
     // The key survives clear.
     assert d.set(b"after-clear", b"ok")
     assert has(d, b"after-clear", b"ok")
 }
 
 test "0, 1, 16, 17 entries and compact form" {
-    let d = fresh()
+    let d = unpacked()
     assert d.len() == 0
-    assert d.slots.len() == 0
+    assert d.wide[0].slots.len() == 0
 
     let k0 = key8(0)
     assert d.set(k0, val8(0))
     assert d.len() == 1
-    assert d.slots.len() == 0
+    assert d.wide[0].slots.len() == 0
     assert has(d, k0, val8(0))
     assert d.remove(k0)
     assert d.len() == 0
@@ -150,7 +155,7 @@ test "0, 1, 16, 17 entries and compact form" {
         assert d.set(k, val8(i))
     }
     assert d.len() == 16
-    assert d.slots.len() == 0
+    assert d.wide[0].slots.len() == 0
     for i in 0..16u64 {
         let k = key8(i)
         assert has(d, k, val8(i))
@@ -159,7 +164,7 @@ test "0, 1, 16, 17 entries and compact form" {
     let k16 = key8(16)
     assert d.set(k16, val8(16))
     assert d.len() == 17
-    assert d.slots.len() == 32
+    assert d.wide[0].slots.len() == 32
     assert has(d, k16, val8(16))
     for i in 0..17u64 {
         let k = key8(i)
@@ -169,7 +174,7 @@ test "0, 1, 16, 17 entries and compact form" {
     // At 16 the slot table stays, so going back and forth here doesn't rebuild it.
     assert d.remove(key8(3))
     assert d.len() == 16
-    assert d.slots.len() == 32
+    assert d.wide[0].slots.len() == 32
     assert d.get(key8(3)) is .None
     for i in 0..17u64 {
         if i != 3 {
@@ -179,27 +184,27 @@ test "0, 1, 16, 17 entries and compact form" {
     }
     // Re-expanding rebuilds the table correctly.
     assert d.set(key8(3), val8(99))
-    assert d.slots.len() == 32
+    assert d.wide[0].slots.len() == 32
     assert has(d, key8(3), val8(99))
 
     // At 8 it goes, and lookups still work.
     for i in 0..8u64 { assert d.remove(key8(i)) }
-    assert d.len() == 9 && d.slots.len() == 32
+    assert d.len() == 9 && d.wide[0].slots.len() == 32
     assert d.remove(key8(8))
-    assert d.len() == 8 && d.slots.len() == 0
+    assert d.len() == 8 && d.wide[0].slots.len() == 0
     for i in 9..17u64 { assert has(d, key8(i), val8(i)) }
     assert d.get(key8(8)) is .None
 }
 
 test "reserve and capacity" {
-    let d = fresh()
+    let d = unpacked()
     d.reserve(0)
     assert d.len() == 0
-    assert d.slots.len() == 0
+    assert d.wide[0].slots.len() == 0
     d.reserve(100)
     assert d.len() == 0
-    assert d.slots.len() >= 128
-    assert d.entries.cap() >= 100
+    assert d.wide[0].slots.len() >= 128
+    assert d.wide[0].entries.cap() >= 100
     for i in 0..100u64 {
         let k = key8(i)
         assert d.set(k, val8(i))
@@ -212,7 +217,7 @@ test "reserve and capacity" {
     // Reserve after expiry storage exists grows that array too.
     assert d.set_expiry(key8(0), 1234)
     d.reserve(50)
-    assert d.expiries.cap() >= 150
+    assert d.wide[0].expiries.cap() >= 150
     assert d.expiry(key8(0)) is .Some(1234)
 }
 
@@ -248,11 +253,11 @@ test "random_index" {
 }
 
 test "value_mut and in-place replacement" {
-    let d = fresh()
+    let d = unpacked()
     assert d.value_mut(b"missing") is .None
     assert d.set(b"k", b"abcdef")
     assert d.len() == 1
-    let before_cap = d.entries[0].blob.cap()
+    let before_cap = d.wide[0].entries[0].blob.cap()
     let before_alloc = std.perf.heap_allocs()
     if d.value_mut(b"k") is .Some(v) {
         assert v.len() == 6
@@ -275,7 +280,7 @@ test "value_mut and in-place replacement" {
     let allocs_before = std.perf.heap_allocs()
     assert !d.set(b"k", b"123456")
     assert std.perf.heap_allocs() == allocs_before
-    assert d.entries[0].blob.cap() == before_cap
+    assert d.wide[0].entries[0].blob.cap() == before_cap
     assert has(d, b"k", b"123456")
 
     // Longer value still reuses capacity when it fits, and shrink recovers memory.
@@ -302,14 +307,14 @@ test "hash is keyed SipHash-1-3 matching std.SipHash for every short shape" {
 }
 
 test "inline boundary: 16 bytes inline, 17 on heap, and back" {
-    let d = fresh()
+    let d = unpacked()
     let k: [u8] = b"key4"
     let v16: [u8] = b"123456789012"
     let v17: [u8] = b"1234567890123"
     assert d.set(k, v16)
     assert d.len() == 1
-    assert d.entries[0].blob.len() == 0
-    assert (d.entries[0].meta >> 56) == 16
+    assert d.wide[0].entries[0].blob.len() == 0
+    assert (d.wide[0].entries[0].meta >> 56) == 16
     assert has(d, k, v16)
     let (ak, av) = d.at(0)
     assert ak.eq(k) && av.eq(v16)
@@ -321,46 +326,47 @@ test "inline boundary: 16 bytes inline, 17 on heap, and back" {
     assert has(d, k, b"12345678901X")
 
     assert !d.set(k, v17)
-    assert d.entries[0].blob.len() == 17
-    assert (d.entries[0].meta >> 56) == 0
+    assert d.wide[0].entries[0].blob.len() == 17
+    assert (d.wide[0].entries[0].meta >> 56) == 0
     assert has(d, k, v17)
     let (ak2, av2) = d.at(0)
     assert ak2.eq(k) && av2.eq(v17)
     assert d.bytes_used() > std.mem.size_of<Dict>()
 
     assert !d.set(k, v16)
-    assert d.entries[0].blob.len() == 0
-    assert (d.entries[0].meta >> 56) == 16
+    assert d.wide[0].entries[0].blob.len() == 0
+    assert (d.wide[0].entries[0].meta >> 56) == 16
     assert has(d, k, v16)
 
     // Empty key and empty value are inline with a zero-byte payload.
-    let d2 = fresh()
+    let d2 = unpacked()
     let empty: [u8] = []
     assert d2.set(empty, empty)
-    assert d2.entries[0].blob.len() == 0
-    assert (d2.entries[0].meta >> 56) == 0
+    assert d2.wide[0].entries[0].blob.len() == 0
+    assert (d2.wide[0].entries[0].meta >> 56) == 0
     assert d2.len() == 1
     assert d2.contains(empty)
     if d2.get(empty) is .Some(v) { assert v.len() == 0 } else { assert false }
     let huge_val: Vec<u8> = Vec.filled(17u64, 65u8)
     assert !d2.set(empty, huge_val)
-    assert d2.entries[0].blob.len() == 17
+    assert d2.wide[0].entries[0].blob.len() == 17
     if d2.get(empty) is .Some(v) { assert v.len() == 17 } else { assert false }
     assert !d2.set(empty, empty)
-    assert d2.entries[0].blob.len() == 0
-    assert d2.entries[0].meta >> 56 == 0
+    assert d2.wide[0].entries[0].blob.len() == 0
+    assert d2.wide[0].entries[0].meta >> 56 == 0
 }
 
 test "bytes_used accounts for arrays, slots, expiry and blobs" {
     let d = fresh()
     assert d.bytes_used() == std.mem.size_of<Dict>()
+    widen(mut d)
     for i in 0..17u64 {
         let k = key8(i)
         assert d.set(k, val8(i))
     }
     let after_insert = d.bytes_used()
     assert after_insert >= std.mem.size_of<Dict>()
-        + d.entries.cap() * std.mem.size_of<Entry>()
+        + d.wide[0].entries.cap() * std.mem.size_of<Entry>()
     assert d.set_expiry(key8(0), 1234)
     let after_expiry = d.bytes_used()
     assert after_expiry >= after_insert + 17 * std.mem.size_of<i64>()
@@ -412,8 +418,7 @@ priv fn sweep(mut d: Dict, now: i64, budget: u64) -> u64 {
 
 test "expiry storage, swap removal, budget sweep, next expiry" {
     let d = fresh()
-    assert d.volatile == 0
-    assert d.expiries.len() == 0
+    assert !d.has_expiries()
     assert d.next_expiry() is .None
 
     assert d.set(b"a", b"1")
@@ -426,8 +431,8 @@ test "expiry storage, swap removal, budget sweep, next expiry" {
     assert d.set_expiry(b"a", 100)
     assert d.set_expiry(b"b", 300)
     assert d.set_expiry(b"c", 200)
-    assert d.volatile == 3
-    assert d.expiries.len() == 3
+    assert d.wide[0].volatile == 3
+    assert d.wide[0].expiries.len() == 3
     assert d.expiry(b"a") is .Some(100)
     assert d.expiry(b"b") is .Some(300)
     assert d.expiry(b"c") is .Some(200)
@@ -446,7 +451,7 @@ test "expiry storage, swap removal, budget sweep, next expiry" {
     // Removing the middle entry moves the last entry's expiry with it.
     assert d.remove(b"b")
     assert d.len() == 2
-    assert d.volatile == 2
+    assert d.wide[0].volatile == 2
     assert d.expiry(b"b") is .None
     assert d.expiry(b"c") is .Some(200)
     assert d.expiry(b"a") is .Some(50)
@@ -455,11 +460,11 @@ test "expiry storage, swap removal, budget sweep, next expiry" {
     // clear_expiry on an existing key.
     assert d.clear_expiry(b"c")
     assert d.expiry(b"c") is .Some(0)
-    assert d.volatile == 1
+    assert d.wide[0].volatile == 1
     assert d.next_expiry() is .Some(50)
     assert d.clear_expiry(b"a")
-    assert d.volatile == 0
-    assert d.expiries.len() == 0
+    assert d.wide[0].volatile == 0
+    assert d.wide[0].expiries.len() == 0
     assert d.next_expiry() is .None
 
     // now == 0 and budget == 0 do nothing.
@@ -475,17 +480,17 @@ test "expiry storage, swap removal, budget sweep, next expiry" {
     assert d.get(b"a") is .None
     assert has(d, b"c", b"3")
     assert d.expiry(b"c") is .Some(200)
-    assert d.volatile == 1
+    assert d.wide[0].volatile == 1
     assert d.next_expiry() is .Some(200)
     assert sweep(mut d, 199, 100) == 0
     assert sweep(mut d, 200, 100) == 1
     assert d.len() == 0
-    assert d.volatile == 0
-    assert d.expiries.len() == 0
+    assert d.wide[0].volatile == 0
+    assert d.wide[0].expiries.len() == 0
     assert d.next_expiry() is .None
 
     // The budget limits a call; repeated calls finish the job.
-    let d2 = fresh()
+    let d2 = unpacked()
     for i in 0..8u64 {
         let k = key8(i)
         assert d2.set(k, val8(i))
@@ -500,7 +505,7 @@ test "expiry storage, swap removal, budget sweep, next expiry" {
         calls += 1
     }
     assert d2.len() == 0
-    assert d2.volatile == 0
+    assert d2.wide[0].volatile == 0
     assert calls < 100
 
     // A busy dict with one due entry obeys the budget and wraps around.
@@ -535,7 +540,7 @@ test "expiry times that keep changing" {
             let first: i64 = 0
             for w in want { if w != 0 && (first == 0 || w < first) { first = w } }
             assert (d.next_expiry() ?? 0) == first
-            assert d.due.len() <= 64 + 2 * size
+            assert !d.has_expiries() || d.wide[0].due.len() <= 64 + 2 * size
         }
         let gone: u64 = 0
         for w in want { if w != 0 && w <= 25 { gone += 1 } }
@@ -554,7 +559,7 @@ test "zero expiry path allocates nothing" {
     let d = fresh()
     assert d.set(b"a", b"1")
     assert d.set(b"b", b"2")
-    assert d.volatile == 0
+    assert d.wide.len() == 0
     assert expiry_zero_cost(mut d)
 }
 
@@ -753,8 +758,8 @@ priv fn dict_matches(d: Dict, m: Map<Vec<u8>, Vec<u8>>) -> bool {
     true
 }
 
-priv fn model_run_ok(seed: u64, steps: u64) -> bool {
-    let d = fresh()
+priv fn model_run_ok(seed: u64, steps: u64, wide: bool) -> bool {
+    let d = if wide { unpacked() } else { fresh() }
     let m: Map<Vec<u8>, Vec<u8>> = Map.new()
     let rng = rng_of(seed)
     for step in 0..steps {
@@ -858,13 +863,14 @@ priv fn model_run_ok(seed: u64, steps: u64) -> bool {
 }
 
 test "model against std.Map with thousands of mixed operations" (seed: u64) {
-    assert model_run_ok(seed ^ 0x1234_5678_9abc_def0u64, 4000)
+    assert model_run_ok(seed ^ 0x1234_5678_9abc_def0u64, 4000, false)
+    assert model_run_ok(seed ^ 0x1234_5678_9abc_def0u64, 4000, true)
 }
 
 test "model property shrinks seeds on failure" {
     verify.property(seed: 494, trials: 8, shrink_replays: 64) { mut t =>
         let s: u64 = t.draw<u64>()
-        model_run_ok(s, 1000)
+        model_run_ok(s, 1000, false) && model_run_ok(s, 1000, true)
     }
 }
 
@@ -877,7 +883,7 @@ test "one million entries" {
         assert d.set(k, b"v")
     }
     assert d.len() == n
-    assert d.slots.len() >= 1_000_000
+    assert d.wide[0].slots.len() >= 1_000_000
     // Spot checks across the whole range.
     let probes: [u64; 7] = [0, 1, 16, 17, 123_456, 999_998, 999_999]
     for p in probes {
@@ -969,9 +975,46 @@ test "expiries follow fields that are removed, added again and moved" {
     }
 }
 
+priv fn name(i: u64) -> Vec<u8> {
+    let k: Vec<u8> = []
+    k.push_bytes(b"field:")
+    k.push_u64(i)
+    k
+}
+
+test "a dict is packed while it is small and without expiries" {
+    let d = fresh()
+    for i in 0..512u64 { assert d.set(name(i), val8(i)) }
+    assert d.wide.len() == 0
+    let packed = d.size()
+    assert d.set(name(512), val8(512))
+    assert d.wide.len() == 1 && d.size() > packed * 2
+    for i in 0..513u64 { assert has(d, name(i), val8(i)) }
+    // It stays wide until most entries are gone.
+    for i in 100..513u64 { assert d.remove(name(i)) }
+    assert d.wide.len() == 1
+    for i in 10..100u64 { assert d.remove(name(i)) }
+    assert d.wide.len() == 0 && d.len() == 10
+    for i in 0..10u64 { assert has(d, name(i), val8(i)) }
+
+    // An expiry needs the wide form, and what is wide with expiries stays so.
+    assert d.set_expiry(name(3), 0) && !d.set_expiry(name(11), 5)
+    assert d.wide.len() == 0
+    assert d.set_expiry(name(3), 5)
+    assert d.wide.len() == 1 && d.expiry(name(3)) is .Some(5) && d.expiry(name(4)) is .Some(0)
+    for i in 0..10u64 { assert has(d, name(i), val8(i)) }
+
+    // So does a value that is too long.
+    let e = fresh()
+    assert e.set(b"a", b"1") && e.wide.len() == 0
+    let long: Vec<u8> = Vec.filled(256, 7)
+    assert !e.set(b"a", long) && e.wide.len() == 1 && has(e, b"a", long)
+}
+
 /// Whether `heap` is what the entries take.
 pub fn Dict.heap_ok(d: Dict) -> bool {
+    if d.wide.len() == 0 { return true }
     let sum: u64 = 0
-    for e in d.entries { sum += block_size(e.blob.cap()) }
-    sum == d.heap
+    for e in d.wide[0].entries { sum += block_size(e.blob.cap()) }
+    sum == d.wide[0].heap
 }
