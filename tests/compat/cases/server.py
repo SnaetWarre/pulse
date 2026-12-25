@@ -68,6 +68,8 @@ def build():
     ], cleanup=(("FLUSHALL",),)))
 
     cases.append(C("info", "info", [
+        # Else it counts what other cases ran on this server, also commands that only one side has.
+        cmd("CONFIG", "RESETSTAT"),
         cmd("INFO", cmp=shape("INFO contains process counters and timings")),
         cmd("INFO", "server", cmp=shape("INFO contains process counters and paths")),
         cmd("INFO", "clients", cmp=shape("INFO contains live connection stats")),
