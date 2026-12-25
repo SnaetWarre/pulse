@@ -592,6 +592,15 @@ pub fn Dict.clear(mut d: Dict) {
     drop_expiries(mut d)
 }
 
+/// Frees the last `n` entries of a dict that nobody uses any more. It must not be used after this.
+pub fn Dict.free_some(mut d: Dict, n: u64) {
+    d.slots = []
+    d.volatile = 0
+    drop_expiries(mut d)
+    let len = d.entries.len()
+    d.entries.truncate(if len > n { len - n } else { 0 })
+}
+
 /// Makes room for `additional` more entries.
 pub fn Dict.reserve(mut d: Dict, additional: u64) {
     if additional == 0 { return }

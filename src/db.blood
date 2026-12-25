@@ -241,6 +241,8 @@ pub struct Db {
     volatile: u64 = 0
     /// Where the next `sweep` starts.
     cursor: u64 = 0
+    /// Values that `free_some` still has to free.
+    waste: Waste = Waste {}
     due: Due = Due {}
     /// RESP requests that repeat every change since the server last wrote them to the AOF.
     journal: std.bytes.Bytes
@@ -291,15 +293,23 @@ pub fn Db.new(key: std.crypto.SipKey) -> Db {
 /// Keys held, counting expired ones nothing has removed yet (as Redis's DBSIZE does).
 pub fn Db.len(db: Db) -> u64 { db.entries.len() }
 
-/// Frees the value of an entry that goes away or changes type.
+/// Frees the value of an entry that goes away or changes type. A large one goes in steps.
 priv fn release(mut db: Db, kind: Kind, id: u32) {
     if db.open_id == id && same_pool(db.open_kind, kind) { db.open_kind = .Str }
     db.held -= counted(db, kind, id)
     match kind {
         .Str | .Array | .Json => {},
         .List => { db.lists.at[id] = List {}; db.lists.free.push(id) },
-        .Hash | .Set => { db.hashes.at[id] = Hash { map: pulse.dict.Dict.new(db.key) }; db.hashes.free.push(id) },
-        .ZSet => { db.zsets.at[id] = empty_zset(db.key); db.zsets.free.push(id) },
+        .Hash | .Set => {
+            let gone = std.mem.replace(mut db.hashes.at[id], Hash { map: pulse.dict.Dict.new(db.key) })
+            db.hashes.free.push(id)
+            if db.waste.takes(gone.map.len()) { db.waste.hashes.push(move gone) }
+        },
+        .ZSet => {
+            let gone = std.mem.replace(mut db.zsets.at[id], empty_zset(db.key))
+            db.zsets.free.push(id)
+            if db.waste.takes(gone.scores.len()) { db.waste.zsets.push(move gone) }
+        },
         .Stream => { db.streams.at[id] = pulse.stream.Stream.new(db.key); db.streams.free.push(id) },
     }
 }
@@ -425,6 +435,8 @@ pub fn Db.flush(mut db: Db) {
             release(mut db, gone[i].kind, gone[i].id)
         }
     }
+    db.waste.waiting += gone.len()
+    pile(mut db.waste.entries, move gone)
     db.slots = []
     db.next = Next {}
     db.volatile = 0
@@ -441,10 +453,7 @@ priv fn drop_pools(mut db: Db) {
     db.blessed_volatile = 0
     db.open_kind = .Str
     db.victims = []
-    db.lists = Pool { at: [] }
-    db.hashes = Pool { at: [] }
-    db.zsets = Pool { at: [] }
-    db.streams = Pool { at: [] }
+    waste_pools(mut db)
 }
 
 /// Loads database `n` into the active keyspace fields.
@@ -495,13 +504,17 @@ pub fn Db.swap_db(mut db: Db, a: u64, b: u64) -> bool {
 
 /// Clears every database.
 pub fn Db.flush_all(mut db: Db) {
-    db.entries = []
+    let gone = std.mem.take(mut db.saved)
+    gone.push(Saved { entries: std.mem.take(mut db.entries) })
+    for i in 0..gone.len() {
+        db.waste.waiting += gone[i].entries.len()
+        pile(mut db.waste.entries, std.mem.take(mut gone[i].entries))
+    }
     db.slots = []
     db.next = Next {}
     db.volatile = 0
     db.cursor = 0
     db.due = Due {}
-    db.saved = []
     db.hash_heap = HashHeap {}
     db.pending_expired = []
     drop_pools(mut db)

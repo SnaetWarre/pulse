@@ -1951,3 +1951,16 @@ pub fn ZSet.check_invariants(z: ZSet) -> bool {
     }
     true
 }
+
+/// About how many members a set that `free_some` works on still holds.
+pub fn ZSet.held(z: ZSet) -> u64 { z.nodes.len() * NODE_SHARE + z.small_members.len() }
+
+/// Members per node to count with when freeing.
+priv const NODE_SHARE: u64 = 16
+
+/// Frees nodes with about `n` members, of a set that nobody uses any more.
+pub fn ZSet.free_some(mut z: ZSet, n: u64) {
+    z.free_nodes = []
+    let nodes = n / NODE_SHARE
+    z.nodes.truncate(if z.nodes.len() > nodes { z.nodes.len() - nodes } else { 0 })
+}
