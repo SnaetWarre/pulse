@@ -21,7 +21,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MODULES = ["dict", "wide", "pack", "num", "glob", "crc", "sha1", "hll", "geo", "lzf", "stream", "stream_dump", "rdb"]
-REDIS_VERSION_BYTES = b"\x11\x00"  # RDB v17
 
 
 # ---------------------------------------------------------------------------
@@ -41,10 +40,6 @@ def find_program(name, env_names=()):
     if w:
         return w
     raise SystemExit(f"codec_diff: cannot find {name} (set PATH or {', '.join(env_names)})")
-
-
-def hx(b):
-    return b.hex()
 
 
 def free_port():
@@ -81,10 +76,6 @@ class Redis:
         for a in args:
             if isinstance(a, str):
                 a = a.encode()
-            elif isinstance(a, int):
-                a = str(a).encode()
-            elif isinstance(a, float):
-                a = repr(a).encode()
             out += b"$%d\r\n%s\r\n" % (len(a), a)
         self.s.sendall(out)
         return self.read()
@@ -111,21 +102,6 @@ class Redis:
             if n < 0:
                 return None
             return [self.read() for _ in range(n)]
-        if t == b"%":
-            n = int(line[1:-2])
-            return {self.read(): self.read() for _ in range(n)}
-        if t == b"~":
-            n = int(line[1:-2])
-            return {self.read() for _ in range(n)}
-        if t == b",":
-            return float(line[1:-2])
-        if t == b"#":
-            return line[1:-2] == b"t"
-        if t == b"_":
-            return None
-        if t in (b"!", b"="):
-            n = int(line[1:-2])
-            return self.f.read(n + 2)[:-2]
         raise ValueError(f"unexpected RESP reply: {line[:40]!r}")
 
 
@@ -136,7 +112,7 @@ class ServerManager:
         self.procs = []
         self.counter = 0
 
-    def start(self, cluster=False, dbfile=None, directory=None):
+    def start(self, cluster=False, directory=None):
         self.counter += 1
         port = free_port()
         if directory is None:
@@ -155,8 +131,6 @@ class ServerManager:
             "--loglevel", "warning",
             "--logfile", str(log),
         ]
-        if dbfile is not None:
-            args += ["--dbfilename", dbfile]
         if cluster:
             args += [
                 "--cluster-enabled", "yes",
@@ -197,8 +171,6 @@ class ServerManager:
         raise RuntimeError(f"{args[0]} did not become ready: {last_err}")
 
     def stop(self, proc):
-        if proc is None:
-            return
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -302,11 +274,6 @@ def crc64(data):
     return c
 
 
-def add_dump_footer(body):
-    b = body + REDIS_VERSION_BYTES
-    return b + crc64(b).to_bytes(8, "little")
-
-
 def rdb_len_enc(n):
     if n < 64:
         return bytes([n])
@@ -338,11 +305,6 @@ def rdb_rawstr(b):
 
 def wrap_dump_prefix(body, version=0x0011):
     b = body + struct.pack("<H", version)
-    return b + crc64(b).to_bytes(8, "little")
-
-
-def wrap_rdb_file(body, header=b"REDIS0017"):
-    b = header + body + b"\xff"
     return b + crc64(b).to_bytes(8, "little")
 
 
@@ -381,7 +343,7 @@ def diff_num(tool, r, results):
             refs.append("ok " + str(res))
         except RedisError:
             refs.append("err")
-        lines.append("num\tparse_i64\t" + hx(v))
+        lines.append("num\tparse_i64\t" + v.hex())
     out = tool.run(lines)
     mism = 0
     examples = []
@@ -433,7 +395,7 @@ def diff_num(tool, r, results):
                 refs.append(("err", None, None))
         except RedisError:
             refs.append(("err", None, None))
-        lines.append("num\tparse_double\t" + hx(v))
+        lines.append("num\tparse_double\t" + v.hex())
     out = tool.run(lines)
     mism = 0
     examples = []
@@ -552,13 +514,13 @@ def diff_num(tool, r, results):
                 refs.append(("notfinite", None))
             else:
                 refs.append(("other", msg))
-        lines.append("num\tincr_float\t" + hx(a.encode()) + "\t" + hx(b.encode()))
+        lines.append("num\tincr_float\t" + a.encode().hex() + "\t" + b.encode().hex())
     out = tool.run(lines)
     mism = 0
     examples = []
     for (a, b), ref, got in zip(icases, refs, out):
         if ref[0] == "ok":
-            want = "ok " + hx(ref[1])
+            want = "ok " + ref[1].hex()
         elif ref[0] == "bad":
             want = "bad"
         elif ref[0] == "notfinite":
@@ -609,7 +571,7 @@ def diff_glob(tool, r, results):
         r.cmd("SET", key, b"v")
         res = r.cmd("KEYS", b"G" + p)
         refs.append(1 if key in res else 0)
-    lines = ["glob\tmatches\t" + hx(p) + "\t" + hx(t) + "\t0" for p, t in cases]
+    lines = ["glob\tmatches\t" + p.hex() + "\t" + t.hex() + "\t0" for p, t in cases]
     out = tool.run(lines)
     mism = 0
     examples = []
@@ -635,7 +597,7 @@ def diff_crc(tool, servers, r, results):
     for _ in range(1001):
         body = "".join(rng.choice("0123456789abcdef") for _ in range(rng.randint(0, 400)))
         scripts.append(('return "' + body + '"').encode())
-    lines = ["sha1\thex\t" + hx(d) for d in scripts]
+    lines = ["sha1\thex\t" + d.hex() for d in scripts]
     out = tool.run(lines)
     mism = 0
     examples = []
@@ -878,7 +840,6 @@ def diff_hll(tool, r, results):
 
 def diff_geo(tool, r, results):
     r.cmd("FLUSHDB")
-    # Same deterministic sequence as the original development diff scripts.
     random.seed(2027)
     LAT_MIN = -85.05112878
     LAT_MAX = 85.05112878
@@ -1203,7 +1164,7 @@ def diff_bits(r, pulse, results):
 
 def lzf_string_dump(comp, ulen):
     body = b"\x00\xc3" + rdb_len_enc(len(comp)) + rdb_len_enc(ulen) + comp
-    return add_dump_footer(body)
+    return wrap_dump_prefix(body)
 
 
 def parse_lzf_string_dump(d):
@@ -1560,10 +1521,6 @@ def compare_keys(c1, k1, c2, k2, info):
     return False, "unknown kind"
 
 
-def wrap_dump_body(body):
-    return wrap_dump_prefix(body)
-
-
 def zl_entry(prevlen, val):
     if isinstance(val, int):
         if 0 <= val <= 12:
@@ -1678,8 +1635,8 @@ def legacy_payload(rng, typ, idx):
                 items.append(rng.choice([0, 1, 12, 123, -1, -128, 300, -5000, 70000, -100000, 2**40]))
             else:
                 items.append(rand_val(rng))
-        if idx % 30 == 0:
-            items.append(b"z" * 5000)
+        if idx % 30 == 5:
+            items.insert(0, b"z" * 5000)
         body = b"\x0a" + rdb_rawstr(make_ziplist(items))
         kind = "list"
     elif typ == 11:
@@ -1719,22 +1676,7 @@ def legacy_payload(rng, typ, idx):
         kind = "list"
     else:
         raise ValueError(typ)
-    return add_dump_footer(body), kind
-
-
-def compare_legacy(c, k1, k2, kind):
-    try:
-        if kind == "list":
-            return c.cmd("LRANGE", k1, "0", "-1") == c.cmd("LRANGE", k2, "0", "-1")
-        if kind == "set":
-            return sorted(c.cmd("SMEMBERS", k1)) == sorted(c.cmd("SMEMBERS", k2))
-        if kind == "hash":
-            return _hash_pairs(c.cmd("HGETALL", k1)) == _hash_pairs(c.cmd("HGETALL", k2))
-        if kind == "zset":
-            return c.cmd("ZRANGE", k1, "0", "-1", "WITHSCORES") == c.cmd("ZRANGE", k2, "0", "-1", "WITHSCORES")
-    except RedisError:
-        return False
-    return False
+    return wrap_dump_prefix(body), kind
 
 
 def diff_rdb_values(tool, r, results):
@@ -1903,10 +1845,11 @@ def diff_rdb_legacy(tool, r, results):
             if len(examples) < 8:
                 examples.append(f"type {typ} re-encoded rejected: {ex.msg}")
             continue
-        if not compare_legacy(r, "l1", "l2", kind):
+        ok, detail = compare_keys(r, "l1", r, "l2", {"kind": kind, "fields": []})
+        if not ok:
             mism += 1
             if len(examples) < 8:
-                examples.append(f"type {typ} readback differs")
+                examples.append(f"type {typ}: {detail}")
     for ex in examples:
         print("  rdb mismatch:", ex)
     results.record("rdb", "legacy encodings", len(cases), mism)
@@ -1943,11 +1886,9 @@ def diff_rdb_file(tool, servers, main_r, main_dir, results):
         else:
             newdata = bytes.fromhex(out[0][3:])
             loaddir = Path(servers.tmpdir) / f"rdb-load-{rnd}"
-            if loaddir.exists():
-                shutil.rmtree(loaddir)
             loaddir.mkdir(parents=True)
             (loaddir / "dump.rdb").write_bytes(newdata)
-            port, _d, proc = servers.start(dbfile="dump.rdb", directory=loaddir)
+            port, _d, proc = servers.start(directory=loaddir)
             lr = Redis(port)
             try:
                 for e in entries:
@@ -1991,17 +1932,14 @@ def main():
     ap.add_argument("--pulse", default=None, help="Pulse binary, which bits compares")
     ap.add_argument("--blood", default=None, help="blood compiler (default: BLOOD/PATH)")
     ap.add_argument("--tool", default=None, help="prebuilt codecs tool (skips the blood build)")
-    ap.add_argument("--seed", type=int, default=0, help="reserved; suites use fixed seeds")
     ap.add_argument("--only", default=None, help="comma list: num,glob,crc,hll,geo,bits,lzf,rdb_values,rdb_legacy,rdb_file")
     args = ap.parse_args()
-    _ = args.seed
 
     only = set(args.only.split(",")) if args.only else None
     if args.pulse is None and (only is None or "bits" in only):
         ap.error("bits needs --pulse")
 
     redis_server = args.redis_server or find_program("redis-server", ("REDIS_SERVER", "REDIS8"))
-    blood = args.blood or find_program("blood", ("BLOOD",))
     tmpdir = tempfile.mkdtemp(prefix="pulse-codec-diff.")
     servers = ServerManager(redis_server, tmpdir)
     results = Results()
@@ -2010,7 +1948,7 @@ def main():
         if args.tool:
             tool_path = args.tool
         else:
-            tool_path = build_tool(blood, tmpdir)
+            tool_path = build_tool(args.blood or find_program("blood", ("BLOOD",)), tmpdir)
         tool = Tool(tool_path)
         port, main_dir, main_proc = servers.start()
         r = Redis(port)

@@ -8,8 +8,8 @@ priv const WITH_PRODUCERS: u8 = 26
 pub const DUMP_TYPE: u8 = 27
 
 priv fn put_id(mut out: Vec<u8>, id: Id) {
-    pulse.rdb.push_u64_be(mut out, id.ms)
-    pulse.rdb.push_u64_be(mut out, id.seq)
+    out.push_u64_be(id.ms)
+    out.push_u64_be(id.seq)
 }
 
 priv fn put_id_lens(mut out: Vec<u8>, id: Id) {
@@ -67,7 +67,7 @@ priv fn write_group(mut out: Vec<u8>, g: Group) {
     let free: Vec<(u64, Id)> = []
     let _ = walk_range(g.pel, std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, p: Pending| -> () {
         put_id(mut out, id)
-        pulse.rdb.push_u64_le(mut out, p.delivery_time.to_u64())
+        out.push_u64_le(p.delivery_time.to_u64())
         pulse.rdb.push_len(mut out, p.count.to_u64())
         if p.owner == NO_CONSUMER { free.push((p.seq, id)) }
     })
@@ -76,8 +76,8 @@ priv fn write_group(mut out: Vec<u8>, g: Group) {
     for i in order {
         let c = g.consumers[i]
         pulse.rdb.write_string(mut out, c.name)
-        pulse.rdb.push_u64_le(mut out, c.seen.to_u64())
-        pulse.rdb.push_u64_le(mut out, if c.active == 0 { std.u64.MAX } else { c.active.to_u64() })
+        out.push_u64_le(c.seen.to_u64())
+        out.push_u64_le(if c.active == 0 { std.u64.MAX } else { c.active.to_u64() })
         pulse.rdb.push_len(mut out, c.pending.len())
         let _ = walk_range(c.pending, std.Bound.Unbounded, std.Bound.Unbounded, |id: Id, _v: u8| -> () { put_id(mut out, id) })
     }

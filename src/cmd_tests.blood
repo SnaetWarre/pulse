@@ -4,7 +4,8 @@ priv fn new_db() -> pulse.db.Db {
     pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
 }
 
-priv fn rq(args: [str]) -> Vec<u8> {
+// The tests of the other command files call these too.
+fn rq(args: [str]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_byte('*')
     out.push_u64(args.len())
@@ -19,7 +20,22 @@ priv fn rq(args: [str]) -> Vec<u8> {
     out.into_vec()
 }
 
-priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> (Vec<u8>, pulse.cmd.Action) needs { std.test.Asserts } {
+fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('*')
+    out.push_u64(args.len())
+    out.push_str("\r\n")
+    for a in args {
+        out.push_byte('$')
+        out.push_u64(a.len())
+        out.push_str("\r\n")
+        out.push_bytes(a.view_of())
+        out.push_str("\r\n")
+    }
+    out.into_vec()
+}
+
+fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> (Vec<u8>, pulse.cmd.Action) needs { std.test.Asserts } {
     let p = pulse.resp.Parser.new()
     let step = p.next(req)
     assert step is .Ready
@@ -29,18 +45,18 @@ priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> (Vec<u8>, pulse.cmd.Ac
     (out.into_vec(), act)
 }
 
-priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
+fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
     let pair = feed(mut db, req, now)
     let out = pair.0
     out
 }
 
-priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
+fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
     let got = run(mut db, req, now)
     assert std.bytes.eq(got.view_of(), want)
 }
 
-priv fn expect_bulk(mut db: pulse.db.Db, req: [u8], now: i64, data: [u8]) needs { std.test.Asserts } {
+fn expect_bulk(mut db: pulse.db.Db, req: [u8], now: i64, data: [u8]) needs { std.test.Asserts } {
     let want = std.bytes.Bytes.new()
     want.push_str("$")
     want.push_u64(data.len())
@@ -75,7 +91,7 @@ priv fn replay_one_into(mut db: pulse.db.Db, req: [u8]) -> bool needs { std.test
     ok
 }
 
-priv fn replay_all(mut db: pulse.db.Db, data: [u8]) -> bool {
+fn replay_all(mut db: pulse.db.Db, data: [u8]) -> bool {
     let p = pulse.resp.Parser.new()
     let go: bool = true
     while go {

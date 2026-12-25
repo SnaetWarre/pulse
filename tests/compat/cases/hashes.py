@@ -1,6 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, raw_bulk)
-from harness import picks
+from harness import make_case, cmd, sleep_ms, unordered, near, member_of, raw_bulk, picks
 
 FAMILY = "hashes"
 

@@ -4,34 +4,9 @@ priv fn new_db() -> pulse.db.Db {
     pulse.db.Db.new(std.crypto.SipKey.from_bytes([13; 16]))
 }
 
-priv fn rq(args: [str]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('*')
-    out.push_u64(args.len())
-    out.push_str("\r\n")
-    for a in args {
-        out.push_byte('$')
-        out.push_u64(a.len())
-        out.push_str("\r\n")
-        out.push_bytes(a)
-        out.push_str("\r\n")
-    }
-    out.into_vec()
-}
-
-priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
-    let p = pulse.resp.Parser.new()
-    assert p.next(req) is .Ready
-    let out = std.bytes.Bytes.new()
-    let _ = pulse.cmd.exec(mut db, p, req, now, mut out)
-    p.finish()
-    out.into_vec()
-}
-
-priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
-    let got = run(mut db, req, now)
-    assert std.bytes.eq(got.view_of(), want)
-}
+priv fn rq(args: [str]) -> Vec<u8> { pulse.cmd.rq(args) }
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } { pulse.cmd.run(mut db, req, now) }
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } { pulse.cmd.expect(mut db, req, now, want) }
 
 priv fn exec_ses(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, req: [u8], now: i64, mut out: std.bytes.Bytes) needs { std.test.Asserts } {
     let p = pulse.resp.Parser.new()
@@ -54,32 +29,7 @@ priv fn run_resp3(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { s
     out.into_vec()
 }
 
-priv fn replay_on(mut db: pulse.db.Db, p: pulse.resp.Parser, req: [u8]) -> bool {
-    let ctx = pulse.cmd.lend(mut db, 0)
-    let ses = pulse.ctx.Session.new()
-    ses.db = ctx.db.active
-    let sink = std.bytes.Bytes.new()
-    let ok = pulse.cmd.replay(mut ctx, mut ses, p, req, mut sink)
-    pulse.cmd.give_back(mut ctx, mut db)
-    ok
-}
-
-priv fn replay_all(mut db: pulse.db.Db, data: [u8]) -> bool {
-    let p = pulse.resp.Parser.new()
-    let go = true
-    while go {
-        let step = p.next(data)
-        match step {
-            .Ready => {
-                if !replay_on(mut db, p, data) { return false }
-                p.finish()
-            },
-            .Need => { go = false },
-            .Bad(_) => { return false },
-        }
-    }
-    true
-}
+priv fn replay_all(mut db: pulse.db.Db, data: [u8]) -> bool { pulse.cmd.replay_all(mut db, data) }
 
 test "hash basics and reply types" {
     let db = new_db()

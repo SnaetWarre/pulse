@@ -210,8 +210,8 @@ priv fn run_line(line: [u8], mut out: Vec<u8>, mut hlls: Map<Vec<u8>, Vec<u8>>) 
         let p = pulse.geo.decode(bits)
         let slon: str = ""
         let slat: str = ""
-        pulse.geo.push_coord(mut slon, p.lon)
-        pulse.geo.push_coord(mut slat, p.lat)
+        pulse.num.push_double(mut slon, p.lon)
+        pulse.num.push_double(mut slat, p.lat)
         out.push_str("ok ")
         push_hex(mut out, slon)
         out.push_byte(32u8)
@@ -223,8 +223,8 @@ priv fn run_line(line: [u8], mut out: Vec<u8>, mut hlls: Map<Vec<u8>, Vec<u8>>) 
         let p = pulse.geo.decode_score(f64_from_le(d, 0u64))
         let slon: str = ""
         let slat: str = ""
-        pulse.geo.push_coord(mut slon, p.lon)
-        pulse.geo.push_coord(mut slat, p.lat)
+        pulse.num.push_double(mut slon, p.lon)
+        pulse.num.push_double(mut slat, p.lat)
         out.push_str("ok ")
         push_hex(mut out, slon)
         out.push_byte(32u8)
@@ -304,7 +304,7 @@ priv fn run_line(line: [u8], mut out: Vec<u8>, mut hlls: Map<Vec<u8>, Vec<u8>>) 
                                 let ok = if is_box {
                                     pulse.geo.in_box(pt, center, w * scale, h * scale)
                                 } else {
-                                    pulse.geo.in_radius(pt, center, rad, unit)
+                                    pulse.geo.within(pulse.geo.distance(center, pt), rad * scale, center, pt)
                                 }
                                 if ok {
                                     out.push_byte(32u8)

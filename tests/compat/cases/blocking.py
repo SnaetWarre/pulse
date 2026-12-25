@@ -1,5 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd, send, read, sleep_ms, connect, close, near
 
 FAMILY = "blocking"
 
@@ -75,7 +74,7 @@ def build():
     cases.append(C("blocking-multi-pop", "blmpop", [
         cmd("SET", "str", "v"),
         cmd("RPUSH", "l1", "a", "b", "c"),
-        cmd("RPUSH", "z1", "1", "a", "2", "b"),
+        cmd("ZADD", "z1", "1", "a", "2", "b", "3", "c", "4", "d", "5", "e", "6", "f"),
         cmd("BLMPOP", "0.01", "2", "missing", "l1", "LEFT", timeout=1.5),
         cmd("BLMPOP", "0.01", "2", "l1", "missing", "RIGHT", "COUNT", "5", timeout=1.5),
         cmd("BLMPOP", "0.01", "2", "missing", "missing2", "LEFT", timeout=1.5),
@@ -95,9 +94,13 @@ def build():
         cmd("BZMPOP", "-1", "1", "z1", "MIN"),
         cmd("BZMPOP", "0.01", timeout=1.5),
         cmd("BZMOVE", "z1", "z2", "MIN", "0.01", "1", timeout=1.5),
+        cmd("BZMOVE", "z1", "z2", "MIN", "0.01", timeout=1.5),
+        cmd("BZMOVE", "z1", "z2", "MAX", "0.01", "COUNT", "1", timeout=1.5),
+        cmd("ZRANGE", "z1", "0", "-1", "WITHSCORES"),
         cmd("ZRANGE", "z2", "0", "-1", "WITHSCORES"),
         cmd("BZMOVE", "z1", "z2", "MAX", "0.01", "1", timeout=1.5),
         cmd("BZMOVE", "missing", "z2", "MIN", "0.01", "1", timeout=1.5),
+        cmd("BZMOVE", "missing", "z2", "MIN", "0.01", timeout=1.5),
         cmd("BZMOVE", "z1", "z2", "MIN", "0.01", "0", timeout=1.5),
         cmd("BZMOVE", "z1", "z2", "BOGUS", "0.01", "1"),
         cmd("BZMOVE", "z1", "z2", "MIN", "-1", "1"),

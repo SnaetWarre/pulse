@@ -119,6 +119,20 @@ fn find_bit(v: [u8], from: u64, to: u64, target: u8) -> Option<u64> {
     .None
 }
 
+/// The bits [from, to) that an inclusive range of bits or bytes covers, or None when it is empty.
+fn bit_span(v: [u8], start: i64, stop: i64, bit_unit: bool) -> Option<(u64, u64)> {
+    let unit: u64 = if bit_unit { 1u64 } else { 8u64 }
+    let n = (v.len() * 8u64 / unit).to_i64()
+    let lo = if start < 0i64 { start + n } else { start }
+    let hi = if stop < 0i64 { stop + n } else { stop }
+    if start < 0i64 && stop < 0i64 && start > stop { return .None }
+    if lo < 0i64 { lo = 0i64 }
+    if hi < 0i64 { hi = 0i64 }
+    if lo >= n || lo > hi { return .None }
+    if hi >= n { hi = n - 1i64 }
+    .Some((lo.to_u64() * unit, (hi + 1i64).to_u64() * unit))
+}
+
 fn getbit(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let (_, max_bits) = max_bits_kv(ctx)
     let .Some(off0) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
@@ -186,47 +200,9 @@ fn bitcount(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         if pulse.cmd.name_is(u, "BIT") { bit_unit = true }
         else if !pulse.cmd.name_is(u, "BYTE") { return pulse.cmd.reply_syntax(mut out) }
     }
-    let maybe = ctx.db.get(p.arg(buf, 1), now)?
-    if maybe is .None {
-        pulse.resp.integer(mut out, 0)
-        return .Continue
-    }
-    let v = maybe ?? []
-    let len = v.len()
-    if argc == 2u64 {
-        let total: u64 = count_bits(v, 0u64, len * 8u64)
-        pulse.resp.integer(mut out, total.to_i64())
-        return .Continue
-    }
-    if start < 0i64 && stop < 0i64 && start > stop { pulse.resp.integer(mut out, 0); return .Continue }
-    // Resolve the inclusive range.
-    let mut_lo = start
-    let mut_hi = stop
-    let mut_from: u64 = 0u64
-    let mut_to: u64 = 0u64
-    if bit_unit {
-        let total_bits = len * 8u64
-        let n = total_bits.to_i64()
-        if mut_lo < 0i64 { mut_lo = mut_lo + n }
-        if mut_hi < 0i64 { mut_hi = mut_hi + n }
-        if mut_lo < 0i64 { mut_lo = 0i64 }
-        if mut_hi < 0i64 { mut_hi = 0i64 }
-        if mut_lo >= n || mut_lo > mut_hi { pulse.resp.integer(mut out, 0); return .Continue }
-        if mut_hi >= n { mut_hi = n - 1i64 }
-        mut_from = mut_lo.to_u64()
-        mut_to = (mut_hi + 1i64).to_u64()
-    } else {
-        let n = len.to_i64()
-        if mut_lo < 0i64 { mut_lo = mut_lo + n }
-        if mut_hi < 0i64 { mut_hi = mut_hi + n }
-        if mut_lo < 0i64 { mut_lo = 0i64 }
-        if mut_hi < 0i64 { mut_hi = 0i64 }
-        if mut_lo >= n || mut_lo > mut_hi { pulse.resp.integer(mut out, 0); return .Continue }
-        if mut_hi >= n { mut_hi = n - 1i64 }
-        mut_from = mut_lo.to_u64() * 8u64
-        mut_to = (mut_hi + 1i64).to_u64() * 8u64
-    }
-    let total = count_bits(v, mut_from, mut_to)
+    let v: [u8] = ctx.db.get(p.arg(buf, 1), now)? ?? []
+    let span: Option<(u64, u64)> = if argc == 2u64 { .Some((0u64, v.len() * 8u64)) } else { bit_span(v, start, stop, bit_unit) }
+    let total = if span is .Some((from, to)) { count_bits(v, from, to) } else { 0u64 }
     pulse.resp.integer(mut out, total.to_i64())
     .Continue
 }
@@ -826,37 +802,11 @@ fn bitrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             return pulse.cmd.reply_syntax(mut out)
         }
     }
-    let maybe = ctx.db.get(p.arg(buf, 1), now)?
-    if maybe is .None {
+    let v: [u8] = ctx.db.get(p.arg(buf, 1), now)? ?? []
+    let .Some((from_bit, to_bit)) = bit_span(v, start0, end0, bit_unit) else {
         pulse.resp.array(mut out, 0u64)
         return .Continue
     }
-    let v = maybe ?? []
-    let len = v.len()
-    if len == 0u64 {
-        pulse.resp.array(mut out, 0u64)
-        return .Continue
-    }
-    let bits_total = len * 8u64
-    let total_units = if bit_unit { bits_total } else { len }
-    let n = total_units.to_i64()
-    let lo = start0
-    let hi = end0
-    if lo < 0i64 && hi < 0i64 && lo > hi {
-        pulse.resp.array(mut out, 0u64)
-        return .Continue
-    }
-    if lo < 0i64 { lo = lo + n }
-    if hi < 0i64 { hi = hi + n }
-    if lo < 0i64 { lo = 0i64 }
-    if hi < 0i64 { hi = 0i64 }
-    if lo >= n || lo > hi {
-        pulse.resp.array(mut out, 0u64)
-        return .Continue
-    }
-    if hi >= n { hi = n - 1i64 }
-    let from_bit = if bit_unit { lo.to_u64() } else { lo.to_u64() * 8u64 }
-    let to_bit = if bit_unit { (hi + 1i64).to_u64() } else { (hi + 1i64).to_u64() * 8u64 }
     let ones = count_bits(v, from_bit, to_bit)
     let total: u64 = if zeros { (to_bit - from_bit) - ones } else { ones }
     let count: u64 = if has_limit {

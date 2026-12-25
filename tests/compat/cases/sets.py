@@ -1,18 +1,10 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, raw_bulk)
-from harness import picks
+from harness import make_case, cmd, sleep_ms, unordered, near, member_of, raw_bulk, picks
 
 FAMILY = "sets"
 
 
 def C(cid, command, steps, **kw):
     return make_case(FAMILY, cid, command, steps, **kw)
-
-
-def arr1(vals):
-    return [prefix + raw_bulk(v)
-            for v in vals
-            for prefix in (b"*1\r\n", b"~1\r\n")]
 
 
 def build():
@@ -103,11 +95,11 @@ def build():
             [raw_bulk(b"a"), raw_bulk(b"b"), raw_bulk(b"c")],
             "SPOP without count returns a random member")),
         cmd("SCARD", "s"),
-        cmd("SPOP", "s", "1", cmp=member_of(
-            arr1([b"a", b"b", b"c"]),
+        cmd("SPOP", "s", "1", cmp=picks(
+            [b"a", b"b", b"c"],
             "SPOP with count 1 returns one random member as an array")),
-        cmd("SPOP", "s", "10", cmp=member_of(
-            arr1([b"a", b"b", b"c"]),
+        cmd("SPOP", "s", "10", cmp=picks(
+            [b"a", b"b", b"c"],
             "SPOP count larger than size returns the random remaining member")),
         cmd("EXISTS", "s"),
         cmd("SADD", "s2", "a", "b", "c", "d"),
@@ -122,8 +114,8 @@ def build():
         cmd("SRANDMEMBER", "t", cmp=member_of(
             [raw_bulk(b"a"), raw_bulk(b"b"), raw_bulk(b"c")],
             "SRANDMEMBER without count returns a random member")),
-        cmd("SRANDMEMBER", "t", "1", cmp=member_of(
-            arr1([b"a", b"b", b"c"]),
+        cmd("SRANDMEMBER", "t", "1", cmp=picks(
+            [b"a", b"b", b"c"],
             "SRANDMEMBER count 1 returns one random member array")),
         cmd("SRANDMEMBER", "t", "3", cmp=unordered(
             "SRANDMEMBER with count returns a random-order subset")),

@@ -8,15 +8,12 @@ raw reply bytes (or applies an explicitly named comparator with a reason).
 from __future__ import annotations
 
 import atexit
-import errno
 import os
 import random
 import re
 import shutil
-import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -58,18 +55,6 @@ def resp(*args):
 def raw_bulk(data):
     data = _to_bytes(data)
     return b"$%d\r\n" % len(data) + data + b"\r\n"
-
-
-def raw_simple(text):
-    return b"+" + _to_bytes(text) + b"\r\n"
-
-
-def raw_error(text):
-    return b"-" + _to_bytes(text) + b"\r\n"
-
-
-def raw_int(n):
-    return b":%d\r\n" % n
 
 
 class ProtocolError(Exception):
@@ -156,9 +141,6 @@ def parse_resp(raw):
             return item()
         raise ProtocolError(f"unexpected reply tag {tag!r}")
 
-    # A RESP3 attribute may precede the actual reply in one raw frame.
-    while i < n and raw[i:i + 1] == b"|":
-        item()
     return item()
 
 
@@ -721,14 +703,10 @@ class Case:
     command: str
     steps: list = field(default_factory=list)
     cleanup: tuple = ()
-    reset: bool = True
-    timeout: float = 5.0
     custom: object = None
-    meta: dict = field(default_factory=dict)
 
 
-def make_case(family, cid, command, steps, cleanup=(), reset=True,
-              timeout=5.0, custom=None, meta=None):
+def make_case(family, cid, command, steps, cleanup=(), custom=None):
     full = cid if cid.startswith(family + "/") else f"{family}/{cid}"
     return Case(
         id=full,
@@ -736,10 +714,7 @@ def make_case(family, cid, command, steps, cleanup=(), reset=True,
         command=command.lower(),
         steps=list(steps),
         cleanup=tuple(tuple(c) for c in cleanup),
-        reset=reset,
-        timeout=timeout,
         custom=custom,
-        meta=dict(meta or {}),
     )
 
 
@@ -766,23 +741,21 @@ def _raw_ping(host, port, timeout=0.25):
 
 
 class ServerProc:
-    def __init__(self, kind, binary, tmpdir, port=None, aof=None,
-                 extra_args=None, appendonly=None, timeout=8.0):
+    def __init__(self, kind, binary, tmpdir, aof=None, extra_args=None,
+                 appendonly=False):
         self.kind = kind
         self.binary = binary
         self.tmpdir = tmpdir
-        self.port = port if port is not None else free_port()
+        self.port = free_port()
         self.aof = aof
         self.extra_args = list(extra_args or [])
-        self.appendonly = bool(appendonly) if appendonly is not None else False
-        self.timeout = timeout
+        self.appendonly = appendonly
         self.host = "127.0.0.1"
         self.outpath = os.path.join(tmpdir, "server.out")
         self.errpath = os.path.join(tmpdir, "server.err")
         self.outfh = None
         self.errfh = None
         self.proc = None
-        self.ready_port = None
 
     def argv(self):
         if self.kind == "redis":
@@ -834,7 +807,7 @@ class ServerProc:
         )
         with _PROCESS_LOCK:
             ACTIVE_SERVERS.add(self)
-        deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + 8.0
         try:
             if self.kind == "redis":
                 while time.monotonic() < deadline:
@@ -858,10 +831,9 @@ class ServerProc:
                     )
                 m = pattern.search(self._read(self.errpath) + self._read(self.outpath))
                 if m:
-                    self.ready_port = int(m.group(1))
-                    if self.ready_port != self.port:
+                    if int(m.group(1)) != self.port:
                         raise RuntimeError(
-                            f"pulse ready port {self.ready_port} != {self.port}"
+                            f"pulse ready port {m.group(1)} != {self.port}"
                         )
                     return
                 time.sleep(0.01)
@@ -887,28 +859,14 @@ class ServerProc:
         with _PROCESS_LOCK:
             ACTIVE_SERVERS.discard(self)
 
-    def stop(self, timeout=2.0, graceful=True):
-        if self.proc is not None and self.proc.poll() is None:
+    def stop(self, timeout=2.0):
+        if self.alive():
             try:
-                if graceful:
-                    self.proc.terminate()
-                else:
-                    self.proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
+                self.proc.terminate()
                 self.proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    self.proc.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        self.close_files()
-        self._unregister()
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+        self.kill_now()
 
     def kill_now(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -939,6 +897,10 @@ atexit.register(cleanup_active_servers)
 
 # ---------------------------------------------------------------------------
 # Case execution
+
+
+# Seconds one case may take.
+CASE_TIMEOUT = 5.0
 
 
 @dataclass
@@ -986,6 +948,23 @@ def _display_cmd(args):
     return " ".join(_display_arg(a) for a in args)
 
 
+def pair(ct, cr, args, history, cmp=None):
+    """One command of a custom case, on both servers."""
+    line = "main " + _display_cmd(args)
+    history.append(line)
+    req = resp(*args)
+    ct.send_raw(req)
+    cr.send_raw(req)
+    rt = ct.read_reply(timeout=2.0)
+    rr = cr.read_reply(timeout=2.0)
+    ok, detail = compare_replies(rt, rr, cmp)
+    if not ok:
+        raise CaseFailure(
+            f"differential mismatch at '{line}'", history=history,
+            target_reply=rt, reference_reply=rr, diff=detail,
+            comparator="" if cmp is None else cmp["name"])
+
+
 class Worker:
     """One worker thread owns one target/reference server pair."""
 
@@ -997,13 +976,11 @@ class Worker:
         self.target = None
         self.reference = None
         self._counter = 0
-        self._dirs = []
 
     def _new_dir(self, label):
         d = os.path.join(self.root, f"{label}-{self._counter}")
         self._counter += 1
         os.makedirs(d, exist_ok=True)
-        self._dirs.append(d)
         return d
 
     def _start_side(self, side):
@@ -1015,9 +992,6 @@ class Worker:
                 cfg.get("kind", "redis"),
                 cfg["binary"],
                 d,
-                aof=cfg.get("aof"),
-                extra_args=cfg.get("extra_args"),
-                appendonly=cfg.get("appendonly"),
             )
             try:
                 proc.start()
@@ -1047,7 +1021,7 @@ class Worker:
         self._start_side(side)
 
     def start_extra(self, side, kind=None, binary=None, aof=None,
-                    extra_args=None, appendonly=None, tmpdir=None):
+                    extra_args=None, appendonly=False, tmpdir=None):
         """Start a dedicated server process for a custom case (not the pair)."""
         if kind is None:
             cfg = self.target_cfg if side == "target" else self.ref_cfg
@@ -1070,28 +1044,24 @@ class Worker:
         self.reference = None
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def _connect_pair(self, name, clients, conns, side_fault_box):
+    def _connect_pair(self, name, clients):
         t = self.target
         r = self.reference
         try:
             tc = open_client(t.host, t.port, self.resp_ver, side="target")
-        except Resp3HandshakeError as e:
-            side_fault_box.append("target")
+        except Resp3HandshakeError:
             raise
         except Exception as e:
-            side_fault_box.append("target")
             raise CaseFailure(
                 f"target connection failed: {e}", fault_side="target"
             )
         try:
             rc = open_client(r.host, r.port, self.resp_ver, side="reference")
-        except Resp3HandshakeError as e:
+        except Resp3HandshakeError:
             tc.close()
-            side_fault_box.append("reference")
             raise
         except Exception as e:
             tc.close()
-            side_fault_box.append("reference")
             raise CaseFailure(
                 f"reference connection failed: {e}", fault_side="reference"
             )
@@ -1100,7 +1070,7 @@ class Worker:
     def execute(self, case):
         start = time.monotonic()
         history = []
-        fault = [None]
+        fault = None
         clients = {}
         result_status = "pass"
         message = ""
@@ -1111,7 +1081,7 @@ class Worker:
 
         if case.custom is not None:
             try:
-                details = case.custom(self)
+                case.custom(self)
                 return Result(case.id, case.family, case.command,
                               self.resp_ver, "pass",
                               time.monotonic() - start, "")
@@ -1128,32 +1098,30 @@ class Worker:
                 )
         try:
             self.ensure_servers()
-            self._connect_pair("main", clients, None, fault)
+            self._connect_pair("main", clients)
             history.append("connect main" +
                            (" (HELLO 3)" if self.resp_ver == 3 else ""))
             tc, rc = clients["main"]
-            if case.reset:
-                history.append("(setup) main FLUSHDB")
-                for side, c in (("target", tc), ("reference", rc)):
-                    try:
-                        c.send_raw(resp("FLUSHDB"))
-                        c.read_reply(timeout=1.5)
-                    except (ReadTimeout, ConnClosed) as e:
-                        fault[0] = side
-                        raise CaseFailure(
-                            f"reset FLUSHDB failed on {side}: {e}",
-                            history=history, fault_side=side)
-            deadline = start + case.timeout
+            history.append("(setup) main FLUSHDB")
+            for side, c in (("target", tc), ("reference", rc)):
+                try:
+                    c.send_raw(resp("FLUSHDB"))
+                    c.read_reply(timeout=1.5)
+                except (ReadTimeout, ConnClosed) as e:
+                    raise CaseFailure(
+                        f"reset FLUSHDB failed on {side}: {e}",
+                        history=history, fault_side=side)
+            deadline = start + CASE_TIMEOUT
             for st in case.steps:
                 if time.monotonic() > deadline:
                     raise CaseFailure(
-                        f"case exceeded timeout {case.timeout}s",
+                        f"case exceeded timeout {CASE_TIMEOUT}s",
                         history=history)
                 if st.kind == "sleep":
                     time.sleep(float(st.data) / 1000.0)
                     history.append(f"(sleep) {st.data}ms")
                 elif st.kind == "connect":
-                    self._connect_pair(st.conn, clients, None, fault)
+                    self._connect_pair(st.conn, clients)
                     history.append(f"connect {st.conn}" +
                                    (" (HELLO 3)" if self.resp_ver == 3 else ""))
                 elif st.kind == "close":
@@ -1172,12 +1140,9 @@ class Worker:
                     if st.kind == "read":
                         history.append(f"read {st.conn}")
                         timeout = st.timeout or 1.5
-                        raw_t = raw_r = None
-                        err_side = None
                         try:
                             raw_t = ct.read_reply(timeout=timeout)
                         except (ReadTimeout, ConnClosed, ProtocolError, OSError) as e:
-                            err_side = "target"
                             raise CaseFailure(
                                 f"target read failed: {type(e).__name__}: {e}",
                                 history=history, fault_side="target")
@@ -1187,7 +1152,7 @@ class Worker:
                             raise CaseFailure(
                                 f"reference read failed: {type(e).__name__}: {e}",
                                 history=history, fault_side="reference")
-                        self._compare_step(st, raw_t, raw_r, history, case)
+                        self._compare_step(st, raw_t, raw_r, history)
                         continue
                     req = resp(*st.args)
                     line = f"{st.conn} {_display_cmd(st.args)}"
@@ -1197,7 +1162,6 @@ class Worker:
                         try:
                             ct.send_raw(req)
                         except (ReadTimeout, ConnClosed, OSError) as e:
-                            fault[0] = "target"
                             raise CaseFailure(
                                 f"target send failed: {type(e).__name__}: {e}",
                                 history=history, fault_side="target")
@@ -1210,7 +1174,6 @@ class Worker:
                         try:
                             raw_t = ct.read_reply(timeout=timeout)
                         except (ReadTimeout, ConnClosed, ProtocolError, OSError) as e:
-                            fault[0] = "target"
                             raise CaseFailure(
                                 f"target {_display_arg(st.args[0]) if st.args else ''} "
                                 f"failed: {type(e).__name__}: {e}",
@@ -1221,15 +1184,13 @@ class Worker:
                             raise CaseFailure(
                                 f"reference reply failed: {type(e).__name__}: {e}",
                                 history=history, fault_side="reference")
-                        if st.kind == "silent":
-                            continue
-                        self._compare_step(st, raw_t, raw_r, history, case)
+                        if st.kind == "cmd":
+                            self._compare_step(st, raw_t, raw_r, history)
                     else:  # send
                         history.append(line + "  (no reply yet)")
                         try:
                             ct.send_raw(req)
                         except (ReadTimeout, ConnClosed, OSError) as e:
-                            fault[0] = "target"
                             raise CaseFailure(
                                 f"target send failed: {type(e).__name__}: {e}",
                                 history=history, fault_side="target")
@@ -1256,8 +1217,7 @@ class Worker:
             reference_reply = e.reference_reply
             diff = e.diff
             comparator_name = e.comparator
-            if e.fault_side:
-                fault[0] = e.fault_side
+            fault = e.fault_side
         except Exception as e:
             result_status = "error"
             message = f"{type(e).__name__}: {e}"
@@ -1286,12 +1246,12 @@ class Worker:
                 tc.close()
                 rc.close()
             # Restart only a server that crashed or timed out.
-            if fault[0] in ("target", "reference"):
+            if fault is not None:
                 try:
-                    self.restart_side(fault[0])
+                    self.restart_side(fault)
                 except Exception as e:
                     result_status = "error"
-                    message += f" (restart {fault[0]} failed: {e})"
+                    message += f" (restart {fault} failed: {e})"
         duration = time.monotonic() - start
         return Result(
             case.id, case.family, case.command, self.resp_ver,
@@ -1322,22 +1282,21 @@ class Worker:
                 f"{dead.proc.returncode}: {dead.log_text()[-600:]}",
                 history=history, fault_side="target")
 
-    def _compare_step(self, st, raw_t, raw_r, history, case):
+    def _compare_step(self, st, raw_t, raw_r, history):
         ok, detail = compare_replies(raw_t, raw_r, st.cmp)
         if ok:
             return
-        post = []
         if st.cmp is None:
-            post.append("comparator=exact")
+            diff = detail
         else:
-            post.append(f"comparator={st.cmp['name']} ({st.cmp['reason']})")
+            diff = f"comparator={st.cmp['name']} ({st.cmp['reason']})"
             if st.cmp["name"] in ("member_of", "near"):
-                post.append(detail)
+                diff += " " + detail
         raise CaseFailure(
             f"differential mismatch at '{history[-1] if history else st.kind}'",
             history=history,
             target_reply=raw_t,
             reference_reply=raw_r,
-            diff=detail if st.cmp is None else " ".join(post),
+            diff=diff,
             comparator="" if st.cmp is None else st.cmp["name"],
         )

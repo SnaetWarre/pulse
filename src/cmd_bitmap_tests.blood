@@ -4,80 +4,13 @@ priv fn new_db() -> pulse.db.Db {
     pulse.db.Db.new(std.crypto.SipKey.from_bytes([0; 16]))
 }
 
-priv fn rq(args: [str]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('*')
-    out.push_u64(args.len())
-    out.push_str("\r\n")
-    for a in args {
-        out.push_byte('$')
-        out.push_u64(a.len())
-        out.push_str("\r\n")
-        out.push_str(a)
-        out.push_str("\r\n")
-    }
-    out.into_vec()
-}
-
-priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('*')
-    out.push_u64(args.len())
-    out.push_str("\r\n")
-    for a in args {
-        out.push_byte('$')
-        out.push_u64(a.len())
-        out.push_str("\r\n")
-        out.push_bytes(a.view_of())
-        out.push_str("\r\n")
-    }
-    out.into_vec()
-}
-
-priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> (Vec<u8>, pulse.cmd.Action) needs { std.test.Asserts } {
-    let p = pulse.resp.Parser.new()
-    let step = p.next(req)
-    assert step is .Ready
-    let out = std.bytes.Bytes.new()
-    let act = pulse.cmd.exec(mut db, p, req, now, mut out)
-    p.finish()
-    (out.into_vec(), act)
-}
-
-priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } {
-    let pair = feed(mut db, req, now)
-    pair.0
-}
-
-priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } {
-    let got = run(mut db, req, now)
-    assert std.bytes.eq(got.view_of(), want)
-}
-
-priv fn expect_bulk(mut db: pulse.db.Db, req: [u8], now: i64, data: [u8]) needs { std.test.Asserts } {
-    let want = std.bytes.Bytes.new()
-    want.push_str("$")
-    want.push_u64(data.len())
-    want.push_str("\r\n")
-    want.push_bytes(data)
-    want.push_str("\r\n")
-    expect(mut db, req, now, want.view_of())
-}
-
-priv fn run_cfg(mut db: pulse.db.Db, req: [u8], now: i64, max_len: str) -> Vec<u8> needs { std.test.Asserts } {
-    let ctx = pulse.cmd.lend(mut db, now)
-    let _ = ctx.config_set(b"proto-max-bulk-len", max_len)
-    let ses = pulse.ctx.Session.new()
-    ses.db = ctx.db.active
-    let p = pulse.resp.Parser.new()
-    let step = p.next(req)
-    assert step is .Ready
-    let out = std.bytes.Bytes.new()
-    let _ = pulse.cmd.exec_ctx(mut ctx, mut ses, p, req, now, mut out)
-    p.finish()
-    pulse.cmd.give_back(mut ctx, mut db)
-    out.into_vec()
-}
+priv fn rq(args: [str]) -> Vec<u8> { pulse.cmd.rq(args) }
+priv fn rqb(args: Vec<Vec<u8>>) -> Vec<u8> { pulse.cmd.rqb(args) }
+priv fn feed(mut db: pulse.db.Db, req: [u8], now: i64) -> (Vec<u8>, pulse.cmd.Action) needs { std.test.Asserts } { pulse.cmd.feed(mut db, req, now) }
+priv fn run(mut db: pulse.db.Db, req: [u8], now: i64) -> Vec<u8> needs { std.test.Asserts } { pulse.cmd.run(mut db, req, now) }
+priv fn expect(mut db: pulse.db.Db, req: [u8], now: i64, want: [u8]) needs { std.test.Asserts } { pulse.cmd.expect(mut db, req, now, want) }
+priv fn expect_bulk(mut db: pulse.db.Db, req: [u8], now: i64, data: [u8]) needs { std.test.Asserts } { pulse.cmd.expect_bulk(mut db, req, now, data) }
+priv fn run_cfg(mut db: pulse.db.Db, req: [u8], now: i64, max_len: str) -> Vec<u8> needs { std.test.Asserts } { pulse.cmd_string.run_cfg(mut db, req, now, max_len) }
 
 test "getbit and setbit" {
     let db = new_db()

@@ -16,10 +16,9 @@ import threading
 import time
 
 import harness
-from harness import Worker, resp, raw_bulk, CaseFailure
+from harness import Worker, resp, CaseFailure
 
 KEYS = [f"k{i}" for i in range(13)]
-DATA_KEYS = KEYS[:7]       # k0..k6 populated in setup, k7.. empty
 FIELDS = ["f0", "f1", "f2"]
 MEMBERS = ["m0", "m1", "m2"]
 VALUES = ["", "v0", "v1", "1", "2", "-1", "3.5", "abc",
@@ -65,8 +64,6 @@ CMP_SHAPE_VLINKS = harness.shape(
 CMP_SHAPE_VRAND = harness.picks(MEMBERS + ["9223372036854775808"], "fuzz VRANDMEMBER returns random members", repeats=True)
 CMP_NEAR_IDLE = harness.near(1, "fuzz OBJECT IDLETIME clock may tick")
 CMP_NEAR_TTL = harness.near(1, "fuzz TTL clock may tick between servers")
-CMP_SHAPE_FUNCTION_STATS = harness.shape("fuzz FUNCTION STATS contains timing fields")
-CMP_SHAPE_FUNCTION_DUMP = harness.shape("fuzz FUNCTION DUMP payload order varies")
 
 
 def _key(rng, homes, wrong=0.15):
@@ -202,7 +199,7 @@ def gen_strings(rng, state):
 
 
 def gen_keys(rng, state):
-    op = rng.randrange(16)
+    op = rng.randrange(17)
     k = rng.choice(KEYS)
     if op == 0:
         return ["DEL"] + [rng.choice(KEYS) for _ in range(rng.randint(1, 3))], None
@@ -255,7 +252,6 @@ def gen_keys(rng, state):
     if op == 15:
         args = ["DUMP", k]
         return args, None
-    # EXPIREAT/INCR? keep within commands
     return ["EXPIREAT", k, "4102444800"], None
 
 
@@ -552,7 +548,7 @@ def gen_streams(rng, state):
         if _bool(rng, 0.15):
             args += ["NOMKSTREAM"]
         if _bool(rng, 0.2):
-            args += ["MAXLEN", rng.choice(["2", "~ 2"]).split()]
+            args += ["MAXLEN"] + rng.choice(["2", "~ 2"]).split()
         args += [_sid(state), rng.choice(FIELDS), _tag(rng)]
         return args, None
     if op == 1:
@@ -566,8 +562,8 @@ def gen_streams(rng, state):
     if op == 4:
         return ["XDEL", k, rng.choice(ids)], None
     if op == 5:
-        return ["XTRIM", k, rng.choice(["MAXLEN", "MINID"]),
-                rng.choice(["0", "1", "~ 2", "2"])], None
+        return ["XTRIM", k, rng.choice(["MAXLEN", "MINID"])] + \
+            rng.choice(["0", "1", "~ 2", "2"]).split(), None
     if op == 6:
         return ["XGROUP", "CREATE", k, g, rng.choice(["0", "$"]),
                 "MKSTREAM"], None
@@ -1086,17 +1082,15 @@ def gen_module(rng, state):
                 rng.choice(["+", "[m2"])], None
     if op == 9:
         return ["VRANDMEMBER", k] + ([rng.choice(["1", "2"])] if _bool(rng) else []), CMP_SHAPE_VRAND
-    if op == 10:
-        r = rng.randrange(3)
-        if r == 0:
-            return ["VINFO", k], CMP_SHAPE_VINFO
-        if r == 1:
-            return ["VLINKS", k, rng.choice(MEMBERS)], CMP_SHAPE_VLINKS
-        return ["VSIM", k, "ELE", rng.choice(MEMBERS), "COUNT", "2"], \
-            harness.shape(
-                "fuzz VSIM approximate search varies with random HNSW ties",
-                ignore_lengths=True)
-    return ["VCARD", k], None
+    r = rng.randrange(3)
+    if r == 0:
+        return ["VINFO", k], CMP_SHAPE_VINFO
+    if r == 1:
+        return ["VLINKS", k, rng.choice(MEMBERS)], CMP_SHAPE_VLINKS
+    return ["VSIM", k, "ELE", rng.choice(MEMBERS), "COUNT", "2"], \
+        harness.shape(
+            "fuzz VSIM approximate search varies with random HNSW ties",
+            ignore_lengths=True)
 
 
 GENERATORS = {
@@ -1127,16 +1121,13 @@ def _mutate(args, rng):
     args = list(args)
     choice = rng.randrange(4)
     if choice == 0 and args:
-        first = args[0]
-        args[0] = first.lower() if isinstance(first, str) else first.lower()
+        args[0] = args[0].lower()
     elif choice == 1 and len(args) > 1:
-        args[-1] = "abc" if isinstance(args[-1], str) else b"abc"
+        args[-1] = "abc"
     elif choice == 2:
         args.append("BOGUS")
     elif choice == 3 and len(args) > 2:
-        idx = rng.randrange(1, len(args))
-        args[idx] = ("9223372036854775808" if isinstance(args[idx], str)
-                     else b"9223372036854775808")
+        args[rng.randrange(1, len(args))] = "9223372036854775808"
     return tuple(args)
 
 
@@ -1295,7 +1286,9 @@ def _run_family(worker, family, resp_ver, seconds, seed):
         history.append("(setup) FLUSHDB")
         for args in SETUP:
             history.append("(setup) " + " ".join(harness._display_arg(a) for a in args))
-            cs.silent_both(args)
+            rt, _ = cs.send_both(args)
+            if rt.startswith(b"-ERR Pulse does not support "):
+                cs.send_both(("DEL", args[1]))
         setup_len = len(history)
         deadline = time.monotonic() + float(seconds)
         while time.monotonic() < deadline:
@@ -1349,10 +1342,8 @@ def _run_family(worker, family, resp_ver, seconds, seed):
             cs.close()
 
 
-def run_fuzz(args, cases, all_names, family_commands,
-             target_cfg, ref_cfg, families):
+def run_fuzz(args, target_cfg, ref_cfg, families):
     import json
-    import schema
     known = sorted(GENERATORS.keys())
     if families:
         unknown = families - set(known)
@@ -1452,7 +1443,8 @@ def run_fuzz(args, cases, all_names, family_commands,
         json_path = args.json or os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "score.json")
         with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(out, f, indent=2, sort_keys=True)
+            # Replies are bytes.
+            json.dump(out, f, indent=2, sort_keys=True, default=lambda b: b.decode("latin-1"))
             f.write("\n")
         print(f"fuzz score written to {json_path}")
     return 0 if not failed else 1

@@ -259,12 +259,9 @@ pub fn push_distance(mut out: str, meters: f64, unit: Unit) {
     out.push_f64(v, 4u8)
 }
 
-/// Appends a coordinate as the reference formats GEOPOS replies.
-pub fn push_coord(mut out: str, v: f64) {
-    pulse.num.push_double(mut out, v)
-}
-
-priv fn geohash_string_from_point(p: Point) -> str {
+/// Geohash string for a stored zset double score.
+pub fn geohash_score(score: f64) -> str {
+    let p = decode_score(score)
     let lat_off = ((p.lat + 90.0f64) / 180.0f64 * GRID).to_u32()
     let lon_off = ((p.lon + 180.0f64) / 360.0f64 * GRID).to_u32()
     let bits = interleave(lat_off, lon_off)
@@ -279,19 +276,6 @@ priv fn geohash_string_from_point(p: Point) -> str {
     }
     out.push_byte(48u8) // the reference's 11th character is always '0'
     out
-}
-
-pub fn geohash(score: u64) -> str {
-    geohash_string_from_point(decode(score))
-}
-
-/// Geohash string for a stored zset double score.
-pub fn geohash_score(score: f64) -> str {
-    geohash_string_from_point(decode_score(score))
-}
-
-pub fn geohash_lonlat(lon: f64, lat: f64) -> str {
-    geohash(encode(lon, lat))
 }
 
 /// The rectangle around a circle. Its longitudes may pass 180 degrees, and it is a little too large.
@@ -323,10 +307,6 @@ priv fn around(center: Point, lat_half: f64, lon_half: f64) -> Rect {
     let (from, to) = if lon >= 180.0f64 { (LON_MIN, LON_MAX) } else { (center.lon - lon, center.lon + lon) }
     let (low, high) = (center.lat - lat, center.lat + lat)
     Rect { min_lon: from, max_lon: to, min_lat: if low < LAT_MIN { LAT_MIN } else { low }, max_lat: if high > LAT_MAX { LAT_MAX } else { high } }
-}
-
-pub fn in_radius(p: Point, center: Point, radius_m: f64, unit: Unit) -> bool {
-    distance(center, p) <= radius_m * unit_factor(unit)
 }
 
 /// Reference BYBOX membership: a latitude arc check plus a same-latitude parallel arc check
