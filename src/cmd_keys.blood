@@ -365,6 +365,11 @@ priv fn sift(mut items: Vec<SortItem>, from: u64, n: u64, text: [u8], keys: [u8]
     items[i] = it
 }
 
+/// Whether the client may read other keys than its own with SORT, or with SORT_RO when not `store`.
+fn reads_all(ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], store: bool) -> bool {
+    if ctx.users.all[ses.user] is .Some(u) { u.reads_all(p, buf, if store { pulse.table.C_SORT } else { pulse.table.C_SORT_RO }) } else { false }
+}
+
 fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, allow_store: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     let by: Option<Pattern> = .None
@@ -392,9 +397,11 @@ fn cmd_sort(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         } else if left >= 1 && pulse.cmd.name_is(o, "BY") {
             i += 1
             let pat = pattern_of(p.arg(buf, i))
+            if pat.star < pat.text.len() && !reads_all(ctx, ses, p, buf, allow_store) { return pulse.cmd.fail_with(mut out, "ERR BY option of SORT denied due to insufficient ACL permissions.") }
             if pat.star == pat.text.len() { nosort = true } else { by = .Some(pat) }
         } else if left >= 1 && pulse.cmd.name_is(o, "GET") {
             i += 1
+            if !reads_all(ctx, ses, p, buf, allow_store) { return pulse.cmd.fail_with(mut out, "ERR GET option of SORT denied due to insufficient ACL permissions.") }
             gets.push(pattern_of(p.arg(buf, i)))
         } else {
             return pulse.cmd.reply_syntax(mut out)

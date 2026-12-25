@@ -440,6 +440,7 @@ pub fn cmd_config(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         ctx.keyspace_hits = 0
         ctx.keyspace_misses = 0
         ctx.net = pulse.ctx.Net {}
+        ctx.users.refused = [0; 4]
         pulse.stats.reset(mut ctx)
         pulse.resp.simple(mut out, "OK")
         return .Continue
@@ -515,6 +516,8 @@ pub struct Start {
     pub input: bool = false
     /// The settings, the last one of a name counts.
     pub values: Vec<(str, str)> = []
+    /// The words of each `user` line.
+    pub users: Vec<Vec<Vec<u8>>> = []
     /// After an `include`, a `save` line forgets the ones before it, as in Redis.
     pub alone: bool = false
 }
@@ -683,7 +686,14 @@ fn included(path: str) -> Vec<str> needs { std.sys.Fs } {
 /// Takes one line of a configuration file. Gives what is wrong with it.
 fn take(mut s: Start, w: Vec<Vec<u8>>) -> Option<str> {
     let name = lower(w[0])
-    if name == "user" || name == "loadmodule" || name == "rename-command" { return .Some("Pulse does not support this yet") }
+    if name == "user" && w.len() > 1 {
+        let who = pulse.ctx.bytes_to_str(w[1])
+        for u in s.users { if u[1] == w[1] { return .Some("Error in user declaration '$who': Duplicate user found. A user can only be defined once in config files") } }
+        if pulse.cmd_acl.declared(w, false) is .Err(why) { return .Some("Error in user declaration '$who': $why") }
+        s.users.push(w.clone())
+        return .None
+    }
+    if name == "loadmodule" || name == "rename-command" { return .Some("Pulse does not support this yet") }
     let key = std.bytes.of_str(name)
     if pulse.ctx.setting(key) is .None { return .Some("Bad directive or wrong number of arguments") }
     let replica = name == "replicaof" || name == "slaveof"
@@ -767,10 +777,10 @@ fn bound(w: Vec<Vec<u8>>) -> Option<std.sys.Ipv4Addr> {
 }
 
 /// The settings that change what Pulse does.
-priv const IN_USE: [str; 32] = [
+priv const IN_USE: [str; 34] = [
     "bind", "port", "databases", "enable-debug-command", "enable-module-command", "hash-max-listpack-entries",
     "hash-max-listpack-value", "hll-sparse-max-bytes", "latency-monitor-threshold", "latency-tracking", "latency-tracking-info-percentiles", "lfu-decay-time",
-    "lfu-log-factor", "list-max-listpack-size", "maxclients", "maxmemory", "maxmemory-eviction-tenacity", "maxmemory-policy", "maxmemory-samples", "notify-keyspace-events", "proto-max-bulk-len", "requirepass",
+    "lfu-log-factor", "list-max-listpack-size", "maxclients", "maxmemory", "maxmemory-eviction-tenacity", "maxmemory-policy", "maxmemory-samples", "notify-keyspace-events", "proto-max-bulk-len", "requirepass", "acl-pubsub-default", "acllog-max-len",
     "set-max-intset-entries", "set-max-listpack-entries", "set-max-listpack-value", "slowlog-entry-max-argc",
     "slowlog-entry-max-string-len", "slowlog-log-slower-than", "slowlog-max-len", "tracking-table-max-keys", "zset-max-listpack-entries", "zset-max-listpack-value",
 ]

@@ -1515,7 +1515,8 @@ def run_client_script(srv, lines, wait):
         return got
 
     with Conn(srv.host, srv.port) as c:
-        for args in (("CONFIG", "SET", "requirepass", ""), ("FLUSHALL",), ("CONFIG", "SET", "notify-keyspace-events", "")):
+        for args in (("CONFIG", "SET", "requirepass", ""), ("FLUSHALL",), ("CONFIG", "SET", "notify-keyspace-events", ""),
+                     ("ACL", "DELUSER", "u", "v")):
             c.command(*args)
     for line in lines:
         if line.startswith("="):
@@ -1832,7 +1833,7 @@ def hotkeys(ctx):
             c.close()
 
 
-@test("startup_settings", checks=("file", "errors", "names", "debug"), timeout=60)
+@test("startup_settings", checks=("file", "errors", "names", "debug", "users"), timeout=60)
 def startup_settings(ctx):
     """A configuration file and options, compared with Redis."""
     path = os.path.join(ctx.tmpdir, "redis.conf")
@@ -1886,15 +1887,37 @@ def startup_settings(ctx):
                 proc.wait()
         ctx.check("file", r[0] == r[1], f"{text}: {r}")
 
+    # Users, before and after the setting that says which channels a new one may use.
+    users = write("users.conf", "user a on >p ~a* +get (+set ~b)\nacl-pubsub-default allchannels\nuser b on nopass allkeys +@all -@admin\nuser default on >q +@all ~* &*\n")
+    r = []
+    for binary in (program[0], REDIS_SERVER):
+        port = free_port()
+        proc = subprocess.Popen([binary, users, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ctx.tmpdir)
+        try:
+            wait_until(lambda: raw_answers("127.0.0.1", port))
+            c = Conn("127.0.0.1", port)
+            r.append([c.command(*args.split(" "))[0] for args in ("PING", "AUTH q", "ACL LIST", "CONFIG GET requirepass", "AUTH a p", "GET a", "GET b", "SET b 1", "PING", "AUTH b x", "ACL WHOAMI", "FLUSHALL")])
+            c.close()
+        finally:
+            proc.kill()
+            proc.wait()
+    ctx.check("users", r[0] == r[1], f"{r}")
+
     def refusal(*command):
         p = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=ctx.tmpdir, timeout=10)
         found = re.search(rb"at line \d+\n>>> .*\n.*|Can't open .*|can't open .*", p.stdout)
         return p.returncode, found and found[0]
 
     for args in (["--port", "x"], ["--port", "65536"], ["--port"], ["--databases", "0"], ["--maxmemory", "1x"], ["--appendfsync", "never"], ["--save", "1"], ["--requirepass"],
-                 ["--maxmemory", "1", "2"], [write("bad1", "port 0\nmaxmemory 'a'b\n")], [write("bad2", "port 0 # comment\n")], [write("bad3", "port 0\ninclude /nope\n")]):
+                 ["--maxmemory", "1", "2"], [write("bad1", "port 0\nmaxmemory 'a'b\n")], [write("bad2", "port 0 # comment\n")], [write("bad3", "port 0\ninclude /nope\n")],
+                 [write("bad6", "port 0\nuser a on\nuser a off\n")], [write("bad7", "port 0\nuser\n")]):
         ours, theirs = refusal(program[0], *args), refusal(REDIS_SERVER, *args)
         ctx.check("errors", ours == theirs and ours[0] == 1 and ours[1], f"{args}: {ours} {theirs}")
+
+    # Redis words these two differently, one of them in its log.
+    for text, why in (("user a +nope", b"Unknown command or category name in ACL"), ("user a (+get", b"Unmatched parenthesis in selector definition")):
+        p = subprocess.run([program[0], write("bad4", f"port 0\n{text}\n")], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=10)
+        ctx.check("users", p.returncode == 1 and (why in p.stdout or not PULSE_BIN), f"{text}: {p.returncode} {p.stdout}")
 
     # Two names for one setting, and what only the start can set.
     conns = [ctx.conn(ctx.start_target(["--enable-debug-command", "yes"])), ctx.conn(ctx.start_redis(["--enable-debug-command", "yes"]))]
