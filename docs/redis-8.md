@@ -121,9 +121,12 @@ Messages, expired-key events and waiting clients are served between two commands
 
 ## What differs from Redis
 
-Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY` and `INFO` commands.
+Measured against Redis 8.12.2 for the string, bitmap, list, hash, set, sorted set, stream, geo, HyperLogLog, key, pub/sub, `CLIENT`, `SLOWLOG`, `LATENCY`, `MONITOR`, `HOTKEYS`, `MEMORY`, `INFO`, `CLUSTER`, `COMMAND` and `CONFIG` commands.
 
 - `MIGRATE` is missing.
+- Pulse can't be a replica or have one. `REPLICAOF` and `SLAVEOF` take `NO ONE` only, `PSYNC`, `SYNC` and `REPLCONF` are missing, and `ROLE` always says `master` with offset 0. `WAIT` and `WAITAOF` work as on a Redis server without replicas. `WAITAOF 1 0 0` syncs the append-only file before it replies.
+- There is no cluster mode. `CLUSTER`, `ASKING`, `READONLY` and `READWRITE` give the error that Redis gives when it is off.
+- `LASTSAVE` gives the time the server started, because Pulse can't save snapshots yet.
 - When `CLIENT TRACKING` remembers more than `tracking-table-max-keys` keys, Pulse forgets some at the start of a turn of its event loop, and Redis before the next command. A client with `NOLOOP` always hears of that in Pulse. In Redis it doesn't when its own command came next.
 - A hash field that expired but is still there is removed by any hash command in Pulse, and tracking clients hear of the key then. In Redis some commands leave it, and clients hear of it when the server cleans up.
 - After `FLUSHALL` or `FLUSHDB`, Redis can reply one turn of its event loop later. Messages of `CLIENT TRACKING` in `BCAST` mode, which come at the end of a turn, can then come before the reply instead of after it. Commands of other clients can also run between the flush and what the same client sent after it.

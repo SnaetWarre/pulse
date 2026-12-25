@@ -158,6 +158,7 @@ fn render_arg_doc(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
         + if a.key_spec_index >= 0i32 { 1u64 } else { 0u64 }
         + if a.flags != 0u32 { 1u64 } else { 0u64 }
         + if a.since.len > 0u64 { 1u64 } else { 0u64 }
+        + if a.deprecated_since.len > 0u64 { 1u64 } else { 0u64 }
         + if a.summary.len > 0u64 { 1u64 } else { 0u64 }
         + if a.child_count.to_u64() > 0u64 { 1u64 } else { 0u64 }
     pulse.resp.map(mut out, resp, n)
@@ -177,9 +178,17 @@ fn render_arg_doc(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
         pulse.resp.bulk(mut out, "token")
         pulse.resp.bulk_str(mut out, a.token)
     }
+    if a.summary.len > 0u64 {
+        pulse.resp.bulk(mut out, "summary")
+        pulse.resp.bulk_str(mut out, a.summary)
+    }
     if a.since.len > 0u64 {
         pulse.resp.bulk(mut out, "since")
         pulse.resp.bulk_str(mut out, a.since)
+    }
+    if a.deprecated_since.len > 0u64 {
+        pulse.resp.bulk(mut out, "deprecated_since")
+        pulse.resp.bulk_str(mut out, a.deprecated_since)
     }
     if a.flags != 0u32 {
         pulse.resp.bulk(mut out, "flags")
@@ -193,10 +202,6 @@ fn render_arg_doc(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
                 pulse.resp.simple_str(mut out, pulse.table.ARG_FLAG_NAMES[i])
             }
         }
-    }
-    if a.summary.len > 0u64 {
-        pulse.resp.bulk(mut out, "summary")
-        pulse.resp.bulk_str(mut out, a.summary)
     }
     if a.child_count.to_u64() > 0u64 {
         pulse.resp.bulk(mut out, "arguments")
@@ -233,21 +238,11 @@ fn render_docs(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
         pulse.resp.bulk(mut out, "module")
         pulse.resp.bulk_str(mut out, c.module)
     }
-    if c.hist_count.to_u64() > 0u64 {
-        pulse.resp.bulk(mut out, "history")
-        pulse.resp.set(mut out, resp, c.hist_count.to_u64())
-        for i in 0..c.hist_count.to_u64() {
-            let h = pulse.table.HISTORY[c.hist_first.to_u64() + i]
-            pulse.resp.array(mut out, 2u64)
-            pulse.resp.bulk_str(mut out, h.since)
-            pulse.resp.bulk_str(mut out, h.change)
-        }
-    }
     if c.df_count.to_u64() > 0u64 {
         pulse.resp.bulk(mut out, "doc_flags")
         pulse.resp.set(mut out, resp, c.df_count.to_u64())
         for i in 0..c.df_count.to_u64() {
-            pulse.resp.bulk_str(mut out, pulse.table.DOC_FLAGS[c.df_first.to_u64() + i])
+            pulse.resp.simple(mut out, pulse.table.DOC_FLAGS[c.df_first.to_u64() + i])
         }
     }
     if c.deprecated_since.len > 0u64 {
@@ -257,6 +252,16 @@ fn render_docs(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
     if c.replaced_by.len > 0u64 {
         pulse.resp.bulk(mut out, "replaced_by")
         pulse.resp.bulk_str(mut out, c.replaced_by)
+    }
+    if c.hist_count.to_u64() > 0u64 {
+        pulse.resp.bulk(mut out, "history")
+        pulse.resp.set(mut out, resp, c.hist_count.to_u64())
+        for i in 0..c.hist_count.to_u64() {
+            let h = pulse.table.HISTORY[c.hist_first.to_u64() + i]
+            pulse.resp.array(mut out, 2u64)
+            pulse.resp.bulk_str(mut out, h.since)
+            pulse.resp.bulk_str(mut out, h.change)
+        }
     }
     if c.arg_count.to_u64() > 0u64 {
         pulse.resp.bulk(mut out, "arguments")

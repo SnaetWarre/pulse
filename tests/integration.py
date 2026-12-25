@@ -7,6 +7,7 @@ Run against a Pulse binary:
     python3 tests/integration.py --pulse ./pulse
 """
 
+import fcntl
 import argparse
 import concurrent.futures
 import math
@@ -2559,6 +2560,40 @@ def unread_replies_with_events(ctx):
         ctx.check("memory", used < 150_000_000, f"{used} bytes in use")
         want = reply_bulk(value)
         ctx.check("replies", all(c.read_reply_raw()[0] == want for _ in range(n)))
+
+
+@test("aof_wait_for_disk", checks=("reply", "timeout", "synced"), pulse_only=True, timeout=60)
+def aof_wait_for_disk(ctx):
+    srv = ctx.start_pulse(aof=os.path.join(ctx.tmpdir, "wait.aof"))
+    done = b"*2\r\n:1\r\n:0\r\n"
+    with ctx.conn(srv) as c:
+        c.command("SET", "k", "v")
+        replies = [c.command(*args)[0] for _ in range(20) for args in (("SET", "k", "v"), ("WAITAOF", "1", "0", "0"))]
+        ctx.check("reply", replies == [b"+OK\r\n", done] * 20, repr(replies))
+        c.send(resp("MULTI") + resp("SET", "k", "w") + resp("WAITAOF", "1", "1", "0") + resp("EXEC"))
+        raw = [c.read_reply_raw()[0] for _ in range(4)][3]
+        ctx.check("reply", raw == b"*2\r\n+OK\r\n" + done, repr(raw))
+        start = time.time()
+        raw = c.command("WAITAOF", "1", "1", "200")[0]
+        ctx.check("timeout", raw == done and time.time() - start >= 0.19, f"{raw!r} after {time.time() - start}")
+    # Syncing /dev/null fails, and Pulse stops then. So a reply here was sent before the sync.
+    # A server locks its file, so runs of this test on the same machine take turns.
+    with open(os.path.join(tempfile.gettempdir(), "pulse-dev-null.lock"), "a") as turn:
+        fcntl.flock(turn, fcntl.LOCK_EX)
+        for what in ("direct", "timeout", "exec"):
+            srv = ctx.start_pulse(aof="/dev/null")
+            with ctx.conn(srv) as c:
+                requests = {"direct": resp("WAITAOF", "1", "0", "0"), "timeout": resp("WAITAOF", "1", "1", "20"),
+                            "exec": resp("MULTI") + resp("WAITAOF", "1", "0", "0") + resp("EXEC")}[what]
+                c.send(resp("SET", "k", "v") + requests)
+                got = b""
+                try:
+                    while chunk := c.sock.recv(1000):
+                        got += chunk
+                except ConnectionError:
+                    pass
+                ctx.check("synced", b":1\r\n" not in got, f"{what}: {got!r}")
+            srv.proc.wait(timeout=10)
 
 
 @test("aof_databases_and_fields", checks=("database", "fields"), pulse_only=True, timeout=60)

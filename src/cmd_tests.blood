@@ -124,7 +124,7 @@ test "unknown command formatting" {
     let db = new_db()
     expect(mut db, rq(["FOO"]), 1000, b"-ERR unknown command 'FOO'\r\n")
     expect(mut db, rq(["FOO", "a", "b"]), 1000, b"-ERR unknown command 'FOO', with args beginning with: 'a' 'b' \r\n")
-    expect(mut db, rq(["FAILOVER", "ABORT"]), 1000, b"-ERR Pulse does not support 'failover' yet\r\n")
+    expect(mut db, rq(["PSYNC", "?", "-1"]), 1000, b"-ERR Pulse does not support 'psync' yet\r\n")
     // Command names are cut at 128 bytes.
     let n128 = std.bytes.Bytes.new()
     let i: u64 = 0
