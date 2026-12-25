@@ -35,7 +35,6 @@ EXCLUDED_PORTS = set(range(6379, 6391))
 # Which of how many tests at once this is. Each picks other ports. Linux gives out odd ones, so halve them first.
 PORT_SHARE = (0, 1)
 MAX_REQUEST = 64 * 1024 * 1024
-MAX_ARGS = 1024 * 1024
 RSS_MARGIN = 24 * 1024 * 1024
 
 
@@ -161,25 +160,6 @@ def make_listener():
     raise RuntimeError("could not find a free port")
 
 
-def raw_ping(host, port, timeout=0.3):
-    s = None
-    try:
-        s = socket.create_connection((host, port), timeout=timeout)
-        s.settimeout(timeout)
-        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        s.sendall(b"*1\r\n$4\r\nPING\r\n")
-        data = s.recv(64)
-        return data.startswith(b"+PONG")
-    except OSError:
-        return False
-    finally:
-        if s is not None:
-            try:
-                s.close()
-            except OSError:
-                pass
-
-
 class ServerProc:
     def __init__(self, kind, port, tmpdir, aof=None, extra_args=None):
         self.kind = kind
@@ -194,8 +174,6 @@ class ServerProc:
         self.errfh = None
         self.proc = None
         self.ready_line = None
-        self.ready_port = None
-        self.rc = None
         self._finished = False
 
     def cmd(self):
@@ -257,7 +235,7 @@ class ServerProc:
                         raise RuntimeError(
                             f"redis-server exited {self.proc.returncode}: {self.log_text()[-2000:]}"
                         )
-                    if raw_ping(self.host, self.port):
+                    if raw_answers(self.host, self.port):
                         return
                     time.sleep(0.02)
                 raise RuntimeError(f"redis-server did not become ready: {self.log_text()[-2000:]}")
@@ -273,12 +251,12 @@ class ServerProc:
                         if NETWORK and f"pulse: using {NETWORK}\n" not in self.stderr_text():
                             raise RuntimeError(f"pulse is not using {NETWORK}: {self.stderr_text()}")
                         self.ready_line = m.group(0)
-                        self.ready_port = int(m.group(1))
+                        ready_port = int(m.group(1))
                         if self.port == 0:
-                            self.port = self.ready_port
-                        if self.ready_port != self.port:
+                            self.port = ready_port
+                        if ready_port != self.port:
                             raise RuntimeError(
-                                f"pulse ready line port {self.ready_port} does not match {self.port}"
+                                f"pulse ready line port {ready_port} does not match {self.port}"
                             )
                         return
                     time.sleep(0.02)
@@ -305,22 +283,10 @@ class ServerProc:
         if self.proc is not None and self.proc.poll() is None:
             try:
                 self.proc.terminate()
-            except ProcessLookupError:
-                pass
-            try:
                 self.proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                try:
-                    self.proc.kill()
-                except ProcessLookupError:
-                    pass
-                try:
-                    self.proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        if self.proc is not None:
-            self.rc = self.proc.poll()
-        self._finish()
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                pass
+        self.kill_now()
 
     def kill_now(self):
         if self.proc is not None and self.proc.poll() is None:
@@ -332,8 +298,6 @@ class ServerProc:
                 self.proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 pass
-        if self.proc is not None:
-            self.rc = self.proc.poll()
         self._finish()
 
     def signal_and_wait(self, sig, timeout):
@@ -347,7 +311,6 @@ class ServerProc:
             self.kill_now()
             raise AssertionError(f"server did not exit within {timeout}s after {sig.name}")
         elapsed = time.monotonic() - t0
-        self.rc = rc
         self._finish()
         return rc, elapsed
 
@@ -367,18 +330,14 @@ class ConnClosed(Exception):
 
 
 class Conn:
-    def __init__(self, host, port, timeout=5.0, sock=None):
-        if sock is None:
-            self.sock = socket.create_connection((host, port), timeout=timeout)
-        else:
-            self.sock = sock
+    def __init__(self, host, port, timeout=5.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
         self.sock.settimeout(timeout)
         try:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
         self.buf = bytearray()
-        self.eof = False
         self.closed = False
 
     def __enter__(self):
@@ -408,10 +367,8 @@ class Conn:
         except socket.timeout:
             raise TimeoutError("timed out reading from server")
         except ConnectionResetError:
-            self.eof = True
             return False
         if not chunk:
-            self.eof = True
             return False
         self.buf.extend(chunk)
         return True
@@ -577,12 +534,6 @@ class Differ:
     def close(self):
         self.a.close()
         self.b.close()
-
-    def reconnect(self):
-        self.a.close()
-        self.b.close()
-        self.a = Conn(self.target.host, self.target.port, timeout=8.0)
-        self.b = Conn(self.reference.host, self.reference.port, timeout=8.0)
 
     def compare_raw(self, req, label, hgetall=False):
         self.a.send(req)
@@ -4133,7 +4084,7 @@ def lifecycle_idle_cpu(ctx):
 def run_one(test_obj):
     tmpdir = tempfile.mkdtemp(prefix="pulse-it-")
     ctx = Ctx(tmpdir, test_obj.checks)
-    result = {"error": None, "done": False}
+    result = {"error": None}
 
     def target():
         try:
@@ -4143,8 +4094,6 @@ def run_one(test_obj):
                 raise AssertionError(f"checks did not run: {missing}")
         except BaseException as e:
             result["error"] = f"{type(e).__name__}: {e}"
-        finally:
-            result["done"] = True
 
     worker = threading.Thread(target=target, name=f"test-{test_obj.name}", daemon=True)
     worker.start()

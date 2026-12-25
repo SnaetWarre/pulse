@@ -1,18 +1,10 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, raw_bulk)
-from harness import picks
+from harness import make_case, cmd, unordered, member_of, raw_bulk, picks
 
 FAMILY = "zsets"
 
 
 def C(cid, command, steps, **kw):
     return make_case(FAMILY, cid, command, steps, **kw)
-
-
-def arr1(vals):
-    return [prefix + raw_bulk(v)
-            for v in vals
-            for prefix in (b"*1\r\n", b"~1\r\n")]
 
 
 def build():
@@ -244,8 +236,8 @@ def build():
         cmd("ZRANDMEMBER", "z", cmp=member_of(
             [raw_bulk(b"a"), raw_bulk(b"b"), raw_bulk(b"c")],
             "ZRANDMEMBER without count picks a random member")),
-        cmd("ZRANDMEMBER", "z", "1", cmp=member_of(
-            arr1([b"a", b"b", b"c"]),
+        cmd("ZRANDMEMBER", "z", "1", cmp=picks(
+            [b"a", b"b", b"c"],
             "ZRANDMEMBER count 1 picks one random member")),
         cmd("ZRANDMEMBER", "z", "3", cmp=unordered(
             "ZRANDMEMBER count returns random order")),

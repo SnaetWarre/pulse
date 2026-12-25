@@ -1,5 +1,4 @@
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd, send, read, sleep_ms, connect, close, near
 
 FAMILY = "blocking"
 

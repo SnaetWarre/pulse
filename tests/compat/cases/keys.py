@@ -1,7 +1,6 @@
 import base64
 
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, raw_bulk)
+from harness import make_case, cmd, sleep_ms, unordered, near, member_of, raw_bulk
 
 FAMILY = "keys"
 FUTURE = "4102444800"  # 2100-01-01

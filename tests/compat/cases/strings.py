@@ -1,7 +1,6 @@
 import time
 
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of)
+from harness import make_case, cmd, near
 
 FAMILY = "strings"
 FUTURE = str(int(time.time()) + 10000)

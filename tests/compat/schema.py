@@ -15,7 +15,7 @@ import os
 import time
 
 from harness import (
-    Case, Step, cmd, unordered, near, shape, member_of, make_case,
+    cmd, unordered, near, shape, make_case,
 )
 
 GROUP_FAMILY = {
@@ -54,8 +54,6 @@ CONNECTION_MODE_COMMANDS = {
     "subscribe", "psubscribe", "ssubscribe", "monitor", "multi", "quit",
 }
 SKIP_AUTO_ALL = {"shutdown", "lolwut"}
-REPLICATION_PREFIXES = ("replicaof", "slaveof", "replconf", "psync", "sync",
-                        "role", "wait", "waitaof", "failover")
 
 
 def find_redis8():
@@ -209,16 +207,10 @@ class RenderContext:
         self.value_mode = value_mode
         self.command_tokens = tuple(command_tokens)
         self.key_counter = 0
-        self.val_counter = 0
-        self.rep_counter = 0
 
     def next_key(self):
         self.key_counter += 1
         return f"k{self.tag}_{self.key_counter}".encode()
-
-    def next_val(self):
-        self.val_counter += 1
-        return self.val_counter
 
 
 def _string_value(cmd, name, arg, ctx):
@@ -370,18 +362,18 @@ def _render_single(cmd, node, path, ctx):
             if path in ctx.conflicts:
                 for idx in (0, 1):
                     if idx < len(alts):
-                        items.extend(_render_node(cmd, alts[idx],
+                        items.extend(_render_single(cmd, alts[idx],
                                                   path + (idx,), ctx))
             else:
                 idx = ctx.alt_choice.get(path, 0)
                 if idx >= len(alts):
                     idx = 0
                 if alts:
-                    items.extend(_render_node(cmd, alts[idx],
+                    items.extend(_render_single(cmd, alts[idx],
                                               path + (idx,), ctx))
         elif typ == "block":
             for ci, child in enumerate(node.get("arguments", [])):
-                items.extend(_render_node(cmd, child, path + (ci,), ctx))
+                items.extend(_render_single(cmd, child, path + (ci,), ctx))
         elif typ == "pure-token":
             if not token:
                 items.append((_token(ctx, (node.get("token") or name).encode()),
@@ -399,17 +391,13 @@ def _render_single(cmd, node, path, ctx):
     return out
 
 
-def _render_node(cmd, node, path, ctx):
-    return _render_single(cmd, node, path, ctx)
-
-
 def _render_top_args(cmd, args, ctx):
     chunks = []
     for i, node in enumerate(args):
         optional = "optional" in node.get("flags", [])
         if optional and not (ctx.all_optional or (i,) in ctx.include):
             continue
-        items = _render_node(cmd, node, (i,), ctx)
+        items = _render_single(cmd, node, (i,), ctx)
         if ctx.duplicate_path == (i,):
             items = items + list(items)
         chunks.append((i, optional, items))
@@ -434,19 +422,6 @@ def _apply_default_alts(cmd, ctx):
     for (c, path), idx in DEFAULT_ALT.items():
         if c == cmd and path not in ctx.alt_choice:
             ctx.alt_choice[path] = idx
-
-
-def render_invocation(cmd, doc, ctx):
-    args = doc.get("arguments", []) or []
-    _apply_default_alts(cmd, ctx)
-    items = _render_top_args(cmd, args, ctx)
-    toks = [(_token(ctx, t.encode()) if ctx.lower_tokens else t.encode(),
-             True, "command", "") for t in ctx.command_tokens]
-    return toks + items
-
-
-def _strip_wrapped(items):
-    return items
 
 
 def _to_args(items):
@@ -499,13 +474,6 @@ def _has_kind(items, kind):
     return any(it[2] == kind for it in items)
 
 
-def _replace_items(items, kind, value):
-    return [
-        (value, it[1], it[2], it[3]) if (it[2] == kind and not it[1]) else it
-        for it in items
-    ]
-
-
 def _replace_first_kind(items, kind, value):
     done = False
     out = []
@@ -529,26 +497,6 @@ def _replace_all_keys(items, keys):
         else:
             out.append(it)
     return out
-
-
-def _choice_include(meta, base_include=None, base_choices=None,
-                    extra_path=None):
-    include = set(base_include or ())
-    choices = dict(base_choices or {})
-    if extra_path is not None:
-        if extra_path in meta["optional_paths"]:
-            info = meta["optional_paths"][extra_path]
-            include.add(extra_path)
-            include.update(info["ancestors"])
-            choices.update(info["choices"])
-        else:
-            # choice path: find optional ancestor info if itself optional
-            include.add(extra_path)
-            for p, info in meta["optional_paths"].items():
-                if p == extra_path:
-                    include.update(info["ancestors"])
-                    choices.update(info["choices"])
-    return include, choices
 
 
 def build_auto_cases():
@@ -582,18 +530,10 @@ def _auto_cases_for_command(name, doc, tokens, fam):
     cmd_tokens = tuple(tokens)
     cases = []
 
-    def mk(step_items_or_steps, cid, comparator=None, cleanup=()):
-        steps = []
-        if step_items_or_steps and isinstance(step_items_or_steps[0], Step):
-            steps = list(step_items_or_steps)
-        else:
-            steps = list(step_items_or_steps)
-        return make_case(fam, f"{name}/{cid}", name, steps,
-                         cleanup=cleanup)
+    def mk(steps, cid, cleanup=()):
+        return make_case(fam, f"{name}/{cid}", name, steps, cleanup=cleanup)
 
     # Basic invocations, each on fresh keys.
-    basic_specs = [("min", {"lower_tokens": False})]
-
     def render(tag, **kw):
         ctx = RenderContext(tag, command_tokens=cmd_tokens, **kw)
         _apply_default_alts(name, ctx)
@@ -610,10 +550,6 @@ def _auto_cases_for_command(name, doc, tokens, fam):
     has_tokens_or_args = any_schema_args and len(min_args) > len(cmd_tokens)
 
     is_mode_cmd = name in CONNECTION_MODE_COMMANDS
-    dynamic_cmp = DYNAMIC_BASIC.get(name)
-
-    def valid_step(tag, items, comparator=None, **kw):
-        return cmd(*_to_args(items), cmp=comparator or dynamic_cmp, **kw)
 
     # 1) basic case
     basic_steps = []
@@ -716,11 +652,7 @@ def _auto_cases_for_command(name, doc, tokens, fam):
             opt_steps.append(cmd(*_to_args(items), cmp=min_cmp))
             step_no += 1
             # duplicate first top-level optional node
-            first_opt = None
-            for i, n in enumerate(doc.get("arguments", []) or []):
-                if "optional" in n.get("flags", []):
-                    first_opt = (i,)
-                    break
+            first_opt = _first_opt(doc)
             if first_opt is not None:
                 items = render(f"{name}dup{step_no}", include={first_opt},
                                duplicate_path=first_opt)
@@ -744,47 +676,24 @@ def _auto_cases_for_command(name, doc, tokens, fam):
             opt_steps.append(cmd(*_to_args(items), cmp=min_cmp))
             step_no += 1
         if opt_steps:
-            # If all options are valid dynamic, still use shape.  If a bad
-            # combination errors, shape only compares error type; to keep
-            # error text exact we split error-ish variants (dup/conflict)
-            # into their own exact-comparison case below.
-            safe_opt = []
-            exact_opt = []
-            for idx, st in enumerate(opt_steps):
-                label = f"{name}o"
-                if dynamic_cmp is not None or name == "command":
-                    # dynamic commands already skip options, command has none
-                    safe_opt.append(st)
-                else:
-                    safe_opt.append(st)
-            cases.append(mk(safe_opt, "options"))
+            cases.append(mk(opt_steps, "options"))
         # duplicate/conflict exact error case separately (for all commands)
         err_opt = []
-        if first_opt_available(doc):
-            first_opt = _first_opt(doc)
+        first_opt = _first_opt(doc)
+        if first_opt is not None:
             items = render(f"{name}dup", include={first_opt},
                            duplicate_path=first_opt)
             err_opt.append(cmd(*_to_args(items)))
-            for ch_info in choices:
-                path = ch_info["path"]
-                inc = set(ch_info["ancestors"])
-                if ch_info["optional"]:
-                    inc.add(path)
-                ch = dict(ch_info["choices"])
-                items = render(f"{name}cf", include=inc, alt_choice=ch,
-                               conflicts={path})
-                err_opt.append(cmd(*_to_args(items)))
-        elif choices:
-            for ch_info in choices:
-                path = ch_info["path"]
-                inc = set(ch_info["ancestors"])
-                if ch_info["optional"]:
-                    inc.add(path)
-                ch = dict(ch_info["choices"])
-                items = render(f"{name}cf", include=inc, alt_choice=ch,
-                               conflicts={path})
-                err_opt.append(cmd(*_to_args(items)))
-        if err_opt and name not in NO_AUTO_OPTIONS:
+        for ch_info in choices:
+            path = ch_info["path"]
+            inc = set(ch_info["ancestors"])
+            if ch_info["optional"]:
+                inc.add(path)
+            ch = dict(ch_info["choices"])
+            items = render(f"{name}cf", include=inc, alt_choice=ch,
+                           conflicts={path})
+            err_opt.append(cmd(*_to_args(items)))
+        if err_opt:
             cases.append(mk(err_opt, "conflicts-duplicates"))
 
     # 3) errors: wrong arity, extra option, bad numeric
@@ -854,10 +763,6 @@ def _first_opt(doc):
     return None
 
 
-def first_opt_available(doc):
-    return _first_opt(doc) is not None
-
-
 def _auto_error_steps(name, doc, tokens):
     args = doc.get("arguments", []) or []
     base = [t.encode() for t in tokens]
@@ -868,9 +773,9 @@ def _auto_error_steps(name, doc, tokens):
     def render(tag, **kw):
         ctx = RenderContext(tag, command_tokens=tuple(tokens), **kw)
         _apply_default_alts(name, ctx)
-        return tuple(it[0] for it in cmd_items + _render_top_args(name, args, ctx))
+        return cmd_items + _render_top_args(name, args, ctx)
 
-    full = render(f"{name}err0")
+    full = _to_args(render(f"{name}err0"))
     if len(full) > len(base):
         # missing all required args
         steps.append(cmd(*base))
@@ -884,23 +789,11 @@ def _auto_error_steps(name, doc, tokens):
         steps.append(cmd(*(tuple(base) + (b"EXTRA",))))
         steps.append(cmd(*(tuple(base) + (b"a", b"b", b"c"))))
     # bad integer / bad double
-    ctx1 = RenderContext(f"{name}err1", command_tokens=tuple(tokens))
-    _apply_default_alts(name, ctx1)
-    items = cmd_items + _render_top_args(name, args, ctx1)
-    if _has_kind(items, "integer"):
-        ctx2 = RenderContext(f"{name}err2", command_tokens=tuple(tokens))
-        _apply_default_alts(name, ctx2)
-        bad = _replace_first_kind(
-            cmd_items + _render_top_args(name, args, ctx2),
-            "integer", b"abc")
-        steps.append(cmd(*_to_args(bad)))
-    if _has_kind(items, "double"):
-        ctx3 = RenderContext(f"{name}err3", command_tokens=tuple(tokens))
-        _apply_default_alts(name, ctx3)
-        bad = _replace_first_kind(
-            cmd_items + _render_top_args(name, args, ctx3),
-            "double", b"nan")
-        steps.append(cmd(*_to_args(bad)))
+    items = render(f"{name}err1")
+    for tag, kind, value in (("err2", "integer", b"abc"), ("err3", "double", b"nan")):
+        if _has_kind(items, kind):
+            bad = _replace_first_kind(render(f"{name}{tag}"), kind, value)
+            steps.append(cmd(*_to_args(bad)))
     return steps
 
 
@@ -912,9 +805,7 @@ def _auto_error_cases(name, doc, tokens, fam):
     steps = []
     if args:
         steps.append(cmd(*base))
-        steps.append(cmd(*(tuple(base) + (b"BOGUS",))))
-    else:
-        steps.append(cmd(*(tuple(base) + (b"BOGUS",))))
+    steps.append(cmd(*base, b"BOGUS"))
     # For most safe-skipped commands, a conflict or invalid numeric is safe.
     if name in ("hotkeys|start",):
         steps = [cmd(b"HOTKEYS", b"START", b"BOGUS")]

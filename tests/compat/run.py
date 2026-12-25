@@ -12,21 +12,19 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
 import json
 import os
 import queue
 import sys
 import threading
 import time
-from dataclasses import asdict, is_dataclass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import harness  # noqa: E402
-from harness import Worker, Case  # noqa: E402
+from harness import Worker  # noqa: E402
 import schema  # noqa: E402
 
 

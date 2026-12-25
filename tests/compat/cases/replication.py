@@ -1,31 +1,15 @@
 import time
 
 import harness
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, CaseFailure,
-                     resp, raw_bulk)
+from harness import (
+    make_case, cmd, send, read, connect, close, shape, CaseFailure, resp, raw_bulk, pair,
+)
 
 FAMILY = "replication"
 
 
 def C(cid, command, steps, **kw):
     return make_case(FAMILY, cid, command, steps, **kw)
-
-
-def _pair_cmd(ct, cr, args, history):
-    line = "main " + " ".join(harness._display_arg(a) for a in args)
-    history.append(line)
-    req = resp(*args)
-    ct.send_raw(req)
-    cr.send_raw(req)
-    rt = ct.read_reply(timeout=2.0)
-    rr = cr.read_reply(timeout=2.0)
-    if rt != rr:
-        raise CaseFailure(
-            f"differential mismatch at '{line}'", history=history,
-            target_reply=rt, reference_reply=rr,
-            diff=harness.first_diff(rt, rr))
-    return rt, rr
 
 
 def _replication_custom(worker):
@@ -62,7 +46,7 @@ def _replication_custom(worker):
         tr = harness.open_client(ct_replica.host, ct_replica.port)
         rr = harness.open_client(cr_replica.host, cr_replica.port)
         try:
-            _pair_cmd(tp, rp, ("SET", "pre", "value"), history)
+            pair(tp, rp, ("SET", "pre", "value"), history)
             # Configure replicas pointing at their respective primaries.
             args = ("REPLICAOF", "127.0.0.1", str(ct_primary.port))
             history.append("main REPLICAOF 127.0.0.1 <target-primary-port>")
@@ -112,23 +96,13 @@ def _replication_custom(worker):
                     diff=harness.first_diff(last_t or b"", last_r or b""))
 
             wait_for_value("pre", "value", "initial sync")
-            _pair_cmd(tp, rp, ("SET", "repl", "hello"), history)
+            pair(tp, rp, ("SET", "repl", "hello"), history)
             wait_for_value("repl", "hello", "write")
             # Check replica role reply shape/content parity.
-            history.append("main ROLE")
-            tr.send_raw(resp("ROLE"))
-            rr.send_raw(resp("ROLE"))
-            rt = tr.read_reply(timeout=2.0)
-            rr_raw = rr.read_reply(timeout=2.0)
             # Replica master host/port in ROLE differ between the two pairs,
             # so compare only the top-level role word and shape.
-            ok, detail = harness.compare_replies(
-                rt, rr_raw, shape("ROLE on a replica embeds its primary address"))
-            if not ok:
-                raise CaseFailure(
-                    "differential mismatch at replica ROLE", history=history,
-                    target_reply=rt, reference_reply=rr_raw, diff=detail,
-                    comparator="shape")
+            pair(tr, rr, ("ROLE",), history,
+                 shape("ROLE on a replica embeds its primary address"))
         finally:
             for c in (tp, rp, tr, rr):
                 c.close()

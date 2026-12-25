@@ -16,10 +16,9 @@ import threading
 import time
 
 import harness
-from harness import Worker, resp, raw_bulk, CaseFailure
+from harness import Worker, resp, CaseFailure
 
 KEYS = [f"k{i}" for i in range(13)]
-DATA_KEYS = KEYS[:7]       # k0..k6 populated in setup, k7.. empty
 FIELDS = ["f0", "f1", "f2"]
 MEMBERS = ["m0", "m1", "m2"]
 VALUES = ["", "v0", "v1", "1", "2", "-1", "3.5", "abc",
@@ -65,8 +64,6 @@ CMP_SHAPE_VLINKS = harness.shape(
 CMP_SHAPE_VRAND = harness.picks(MEMBERS + ["9223372036854775808"], "fuzz VRANDMEMBER returns random members", repeats=True)
 CMP_NEAR_IDLE = harness.near(1, "fuzz OBJECT IDLETIME clock may tick")
 CMP_NEAR_TTL = harness.near(1, "fuzz TTL clock may tick between servers")
-CMP_SHAPE_FUNCTION_STATS = harness.shape("fuzz FUNCTION STATS contains timing fields")
-CMP_SHAPE_FUNCTION_DUMP = harness.shape("fuzz FUNCTION DUMP payload order varies")
 
 
 def _key(rng, homes, wrong=0.15):
@@ -1085,17 +1082,15 @@ def gen_module(rng, state):
                 rng.choice(["+", "[m2"])], None
     if op == 9:
         return ["VRANDMEMBER", k] + ([rng.choice(["1", "2"])] if _bool(rng) else []), CMP_SHAPE_VRAND
-    if op == 10:
-        r = rng.randrange(3)
-        if r == 0:
-            return ["VINFO", k], CMP_SHAPE_VINFO
-        if r == 1:
-            return ["VLINKS", k, rng.choice(MEMBERS)], CMP_SHAPE_VLINKS
-        return ["VSIM", k, "ELE", rng.choice(MEMBERS), "COUNT", "2"], \
-            harness.shape(
-                "fuzz VSIM approximate search varies with random HNSW ties",
-                ignore_lengths=True)
-    return ["VCARD", k], None
+    r = rng.randrange(3)
+    if r == 0:
+        return ["VINFO", k], CMP_SHAPE_VINFO
+    if r == 1:
+        return ["VLINKS", k, rng.choice(MEMBERS)], CMP_SHAPE_VLINKS
+    return ["VSIM", k, "ELE", rng.choice(MEMBERS), "COUNT", "2"], \
+        harness.shape(
+            "fuzz VSIM approximate search varies with random HNSW ties",
+            ignore_lengths=True)
 
 
 GENERATORS = {

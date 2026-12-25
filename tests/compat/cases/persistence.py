@@ -1,32 +1,13 @@
 import os
-import time
 
 import harness
-from harness import (make_case, cmd, send, read, sleep_ms, connect, close,
-                     silent, unordered, near, shape, member_of, CaseFailure,
-                     resp, raw_bulk)
+from harness import make_case, cmd, sleep_ms, unordered, near, shape, pair
 
 FAMILY = "persistence"
 
 
 def C(cid, command, steps, **kw):
     return make_case(FAMILY, cid, command, steps, **kw)
-
-
-def _pair(ct, cr, args, history):
-    line = "main " + " ".join(harness._display_arg(a) for a in args)
-    history.append(line)
-    req = resp(*args)
-    ct.send_raw(req)
-    cr.send_raw(req)
-    rt = ct.read_reply(timeout=2.0)
-    rr = cr.read_reply(timeout=2.0)
-    if rt != rr:
-        raise CaseFailure(
-            f"differential mismatch at '{line}'", history=history,
-            target_reply=rt, reference_reply=rr,
-            diff=harness.first_diff(rt, rr))
-    return rt, rr
 
 
 def _aof_restart_custom(worker):
@@ -60,17 +41,17 @@ def _aof_restart_custom(worker):
         ct = harness.open_client(tp.host, tp.port)
         cr = harness.open_client(rp.host, rp.port)
         try:
-            _pair(ct, cr, ("SET", "keep", "value"), history)
-            _pair(ct, cr, ("SET", "expiring", "value", "PX", "100000"), history)
-            _pair(ct, cr, ("LPUSH", "list", "a", "b", "c"), history)
-            _pair(ct, cr, ("HSET", "hash", "f1", "v1", "f2", "v2"), history)
-            _pair(ct, cr, ("DEL", "gone", "missing"), history)
+            pair(ct, cr, ("SET", "keep", "value"), history)
+            pair(ct, cr, ("SET", "expiring", "value", "PX", "100000"), history)
+            pair(ct, cr, ("LPUSH", "list", "a", "b", "c"), history)
+            pair(ct, cr, ("HSET", "hash", "f1", "v1", "f2", "v2"), history)
+            pair(ct, cr, ("DEL", "gone", "missing"), history)
         finally:
             ct.close()
             cr.close()
         # Graceful stop: both persist their log before exiting.
-        tp.stop(timeout=3.0, graceful=True)
-        rp.stop(timeout=3.0, graceful=True)
+        tp.stop(timeout=3.0)
+        rp.stop(timeout=3.0)
         procs = []
         tp2 = start_target()
         procs.append(tp2)
@@ -79,44 +60,13 @@ def _aof_restart_custom(worker):
         ct = harness.open_client(tp2.host, tp2.port)
         cr = harness.open_client(rp2.host, rp2.port)
         try:
-            _pair(ct, cr, ("GET", "keep"), history)
-            _pair(ct, cr, ("GET", "expiring"), history)
-            history.append("main TTL expiring")
-            ct.send_raw(resp("TTL", "expiring"))
-            cr.send_raw(resp("TTL", "expiring"))
-            rt = ct.read_reply(timeout=2.0)
-            rr = cr.read_reply(timeout=2.0)
-            ok, detail = harness.compare_replies(
-                rt, rr,
-                near(1, "TTL after restart counts wall-clock seconds elapsed"))
-            if not ok:
-                raise CaseFailure(
-                    "differential mismatch at 'main TTL expiring'",
-                    history=history, target_reply=rt, reference_reply=rr,
-                    diff=detail, comparator="near")
-            history.append("main LRANGE list 0 -1")
-            ct.send_raw(resp("LRANGE", "list", "0", "-1"))
-            cr.send_raw(resp("LRANGE", "list", "0", "-1"))
-            rt = ct.read_reply(timeout=2.0)
-            rr = cr.read_reply(timeout=2.0)
-            if rt != rr:
-                raise CaseFailure(
-                    "differential mismatch at 'main LRANGE list 0 -1'",
-                    history=history, target_reply=rt, reference_reply=rr,
-                    diff=harness.first_diff(rt, rr))
-            history.append("main HGETALL hash")
-            ct.send_raw(resp("HGETALL", "hash"))
-            cr.send_raw(resp("HGETALL", "hash"))
-            rt = ct.read_reply(timeout=2.0)
-            rr = cr.read_reply(timeout=2.0)
-            ok, detail = harness.compare_replies(
-                rt, rr,
-                unordered("HGETALL field order is unspecified", pairs=True))
-            if not ok:
-                raise CaseFailure(
-                    "differential mismatch at 'main HGETALL hash'",
-                    history=history, target_reply=rt, reference_reply=rr,
-                    diff=detail, comparator="unordered")
+            pair(ct, cr, ("GET", "keep"), history)
+            pair(ct, cr, ("GET", "expiring"), history)
+            pair(ct, cr, ("TTL", "expiring"), history,
+                 near(1, "TTL after restart counts wall-clock seconds elapsed"))
+            pair(ct, cr, ("LRANGE", "list", "0", "-1"), history)
+            pair(ct, cr, ("HGETALL", "hash"), history,
+                 unordered("HGETALL field order is unspecified", pairs=True))
         finally:
             ct.close()
             cr.close()
