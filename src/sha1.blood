@@ -1,22 +1,5 @@
 /// SHA-1 digest, backed by the standard library's implementation.
 namespace pulse.sha1
 
-/// SHA-1 of `d` as 20 raw bytes.
-pub fn digest(d: [u8]) -> [u8; 20] {
-    std.crypto.sha1(d)
-}
-
 /// Lowercase hex SHA-1 of `d` (40 characters).
-pub fn hex(d: [u8]) -> str {
-    let h = digest(d)
-    let out: str = ""
-    let digits = "0123456789abcdef"
-    let i: u64 = 0u64
-    while i < 20u64 {
-        let b = h[i]
-        out.push_byte(digits.byte(((b >> 4u8) & 15u8).to_u64()) & 127u8)
-        out.push_byte(digits.byte((b & 15u8).to_u64()) & 127u8)
-        i += 1u64
-    }
-    out
-}
+pub fn hex(d: [u8]) -> str { std.enc.hex_str(std.crypto.sha1(d)) }

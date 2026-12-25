@@ -25,19 +25,7 @@ priv fn key8(i: u64) -> [u8; 8] {
     ]
 }
 
-priv fn val8(i: u64) -> [u8; 8] {
-    let x = i ^ 0x55aa_55aa_55aa_55aa
-    [
-        (x & 0xff).to_u8(),
-        ((x >> 8) & 0xff).to_u8(),
-        ((x >> 16) & 0xff).to_u8(),
-        ((x >> 24) & 0xff).to_u8(),
-        ((x >> 32) & 0xff).to_u8(),
-        ((x >> 40) & 0xff).to_u8(),
-        ((x >> 48) & 0xff).to_u8(),
-        ((x >> 56) & 0xff).to_u8(),
-    ]
-}
+priv fn val8(i: u64) -> [u8; 8] { key8(i ^ 0x55aa_55aa_55aa_55aa) }
 
 priv fn has(d: Dict, k: [u8], want: [u8]) -> bool {
     if d.get(k) is .Some(v) { v.eq(want) } else { false }
@@ -590,7 +578,6 @@ test "scan downward cursor contract" {
     let seen = Vec.filled(17u64, 0u8)
     let cursor = 0u64
     let calls = 0u64
-    let expected = 17u64
     let want_len = 5u64
     while cursor != 0 || calls == 0 {
         let (next, xs) = d.scan(cursor, want_len)
@@ -605,7 +592,6 @@ test "scan downward cursor contract" {
     }
     assert calls == 4
     for i in 0..17u64 { assert seen[i] == 1 }
-    assert expected == 17
 
     // A cursor past the current end clamps to the end rather than trapping.
     let (cx, xsx) = d.scan(1000, 1)

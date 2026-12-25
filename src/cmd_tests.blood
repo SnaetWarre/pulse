@@ -63,12 +63,7 @@ priv fn replay_on(mut db: pulse.db.Db, p: pulse.resp.Parser, req: [u8]) -> bool 
 
 priv fn replay_one(req: [u8]) -> bool needs { std.test.Asserts } {
     let db = new_db()
-    let p = pulse.resp.Parser.new()
-    let step = p.next(req)
-    assert step is .Ready
-    let ok = replay_on(mut db, p, req)
-    p.finish()
-    ok
+    replay_one_into(mut db, req)
 }
 
 priv fn replay_one_into(mut db: pulse.db.Db, req: [u8]) -> bool needs { std.test.Asserts } {

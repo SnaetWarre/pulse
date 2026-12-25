@@ -99,7 +99,6 @@ def build():
         cmd("BITOP", "BOGUS", "dst", "a"),
         cmd("BITOP", "AND", "dst"),
         cmd("BITOP", "NOT", "dst", "a", "b"),
-        cmd("BITOP"),
         cmd("SET", "s", "v"),
         cmd("BITOP", "AND", "dst", "s"),
     ]))

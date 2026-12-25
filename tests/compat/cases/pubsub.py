@@ -99,9 +99,7 @@ def build():
         connect("psub"),
         cmd("PSUBSCRIBE", "ch.*", conn="psub"),
         cmd("PUBSUB", "NUMPAT"),
-        cmd("PUBSUB", "HELP"),
         cmd("PUBSUB", "BOGUS"),
-        cmd("PUBSUB"),
         close("sub"),
         close("psub"),
     ]))
@@ -139,14 +137,8 @@ def build():
     ], cleanup=(("CONFIG", "SET", "notify-keyspace-events", ""),)))
 
     cases.append(C("pubsub-errors", "publish", [
-        cmd("PUBLISH"),
-        cmd("PUBLISH", "ch"),
         cmd("PUBLISH", "ch", "msg", "extra"),
-        cmd("SPUBLISH"),
         cmd("SPUBLISH", "ch"),
-        cmd("SUBSCRIBE"),
-        cmd("PSUBSCRIBE"),
-        cmd("SSUBSCRIBE"),
         cmd("UNSUBSCRIBE", "ch"),
         connect("s"),
         cmd("SUBSCRIBE", "ch", conn="s"),

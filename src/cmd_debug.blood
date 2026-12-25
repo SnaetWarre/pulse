@@ -141,14 +141,6 @@ pub fn show(mut ctx: pulse.ctx.Ctx, ses: pulse.ctx.Session, p: pulse.resp.Parser
 // ---------------------------------------------------------------------------
 // DEBUG
 
-fn unknown(mut out: std.bytes.Bytes, sub: [u8]) -> pulse.cmd.Action {
-    let b = std.bytes.Bytes.new()
-    b.push_str("ERR unknown subcommand or wrong number of arguments for '")
-    pulse.cmd.push_cstr(mut b, sub[0..pulse.cmd.least(sub.len(), 128)])
-    b.push_str("'. Try DEBUG HELP.")
-    pulse.cmd.fail_with(mut out, b.view_of())
-}
-
 fn debug(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> Option<pulse.cmd.Action> {
     let sub = p.arg(buf, 1)
     let argc = p.argc()
@@ -180,7 +172,7 @@ fn debug(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parse
     } else if argc == 3 && pulse.cmd.name_is(sub, "OBJECT") {
         return .Some(object(mut ctx, p.arg(buf, 2), now, mut out))
     } else {
-        return .Some(unknown(mut out, sub))
+        return .Some(pulse.cmd.reply_sub_shape(mut out, p, buf))
     }
     pulse.resp.simple(mut out, "OK")
     .Some(.Continue)

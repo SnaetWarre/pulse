@@ -112,7 +112,6 @@ fn parse(p: pulse.resp.Parser, buf: [u8]) -> Result<Hotkeys, str> {
     let metrics = pulse.cmd.parse_int(p.arg(buf, 3)) ?? 0
     if metrics < 1 || metrics > 2 { return .Err("METRICS count must be > 0 and <= 2") }
     let i: u64 = 4
-    if i == argc { return .Err("METRICS count does not match number of metric types provided") }
     for n in 0..metrics {
         if i == argc { return .Err("METRICS count does not match number of metric types provided") }
         if pulse.cmd.name_is(p.arg(buf, i), "CPU") {

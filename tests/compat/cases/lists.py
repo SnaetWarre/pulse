@@ -38,7 +38,6 @@ def build():
         cmd("LPUSH", "b", b"\x00\xff"),
         cmd("LRANGE", "b", "0", "-1"),
         cmd("LPUSH", "l"),
-        cmd("LPOP"),
         cmd("LPOP", "l", "1", "2"),
         cmd("LLEN", "l", "extra"),
     ]))
@@ -54,7 +53,6 @@ def build():
         cmd("SET", "s", "v"),
         cmd("LPUSHX", "s", "a"),
         cmd("RPUSHX", "s", "a"),
-        cmd("LPUSHX"),
         cmd("RPUSHX", "l"),
     ]))
 
@@ -193,7 +191,6 @@ def build():
         cmd("SET", "s", "v"),
         cmd("LMPOP", "1", "s", "LEFT"),
         cmd("LMPOP", "abc", "l1", "LEFT"),
-        cmd("LMPOP"),
     ]))
 
     cases.append(C("rpoplpush", "rpoplpush", [

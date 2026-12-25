@@ -7,8 +7,9 @@ test "crc16 xmodem vectors" {
     assert key_slot(b"foo") == 12182u16
     assert key_slot(b"{user1000}.following") == key_slot(b"{user1000}.followers")
     assert key_slot(b"foo{bar}zap") == key_slot(b"{bar}")
-    assert key_slot(b"{}x") == key_slot(b"{}x")
-    assert key_slot(b"x{y") == key_slot(b"x{y")
+    // Empty or open braces count as part of the key.
+    assert key_slot(b"{}x") == crc16(b"{}x") & 0x3fff
+    assert key_slot(b"x{y") == crc16(b"x{y") & 0x3fff
     assert key_slot(b"a{b}c{d}e") == key_slot(b"{b}")
 }
 

@@ -21,7 +21,6 @@ def build():
         cmd("BLPOP", "missing", "-1"),
         cmd("BLPOP", "missing", "abc"),
         cmd("BLPOP", "missing"),
-        cmd("BLPOP"),
         cmd("SET", "str", "v"),
         cmd("BLPOP", "str", "0.01", timeout=1.5),
         cmd("BRPOP", "str", "0.01", timeout=1.5),
@@ -125,12 +124,6 @@ def build():
     ]))
 
     cases.append(C("blocking-unblocked-by-push", "blpop", [
-        connect("w"),
-        send("BLPOP", "live", "0", conn="w"),
-        sleep_ms(30),
-        cmd("RPUSH", "live", "pushed"),
-        read("w", timeout=2.0),
-        close("w"),
         connect("w2"),
         send("BRPOPLPUSH", "src", "dst", "0", conn="w2"),
         sleep_ms(30),

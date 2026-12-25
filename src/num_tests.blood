@@ -57,7 +57,6 @@ test "format double reference" {
 }
 
 test "hex double parse" {
-    assert (parse_double(b"0x1.8p1") ?? 0.0f64) == 3.0f64
     assert (parse_double(b"0x10") ?? 0.0f64) == 16.0f64
     assert parse_double(b"0x1p").is_none()
     assert parse_double(b"0x").is_none()

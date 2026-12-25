@@ -167,7 +167,7 @@ pub fn parse_bound(s: [u8]) -> Option<f64> {
     let at: u64 = if d[0] == '-' || d[0] == '+' { 1 } else { 0 }
     if d.len() > at + 1 && d[at] == '0' && d[at + 1] | 32u8 == 'x' {
         let neg = d[0] == '-'
-        let rv = parse_hex_rval(d, at + 2, neg, 53, -1022, 1023) ?? return .None
+        let rv = parse_hex_rval(d, at + 2, 53, -1022, 1023) ?? return .None
         return .Some(double_from_rval(rv, neg))
     }
     for c in d {
@@ -318,8 +318,6 @@ priv const CACHED_E: [i32; 87] = [
     907i32, 933i32, 960i32, 986i32, 1013i32, 1039i32, 1066i32,
 ]
 
-priv fn cached_e(idx: u64) -> i32 { CACHED_E[idx] }
-
 @overflow(wrap)
 priv fn diy_normalize(f: u64, e: i32) -> Diy {
     let ff = f
@@ -393,13 +391,9 @@ priv fn grisu_round(mut d: Digits, delta: U128, rest0: U128, ten_k: U128, wp_w: 
     }
 }
 
+/// Tells the compiler that `b` is ASCII.
 priv fn push_ascii(mut out: str, b: u8) {
     out.push_byte(b & 127u8)
-}
-
-priv fn push_double_int(mut out: str, x: f64) {
-    let n = x.to_i64()
-    out.push_i64(n)
 }
 
 /// Appends the reference's `d2string` spelling of `x`: a `long long` in [-2^62, 2^62],
@@ -451,7 +445,7 @@ pub fn push_double(mut out: str, x: f64) {
     if idx < 0i64 { idx = 0i64 }
     if idx > 86i64 { idx = 86i64 }
     let uidx = idx.to_u64()
-    let cmk = Diy { f: CACHED_F[uidx], e: cached_e(uidx) }
+    let cmk = Diy { f: CACHED_F[uidx], e: CACHED_E[uidx] }
     let K0: i64 = -(-348i64 + (uidx << 3u64).to_i64())
 
     let W = diy_mul(w, cmk)
@@ -935,30 +929,18 @@ priv fn hex_val(c: u8) -> i32 {
     -1i32
 }
 
-@derive(Copy)
-priv struct HexParsed {
-    ok: bool
-    neg: bool
-    zero: bool
-    rv: RVal
-    sticky: bool
-}
-
 /// Parses hex mantissa/exponent starting after `0x` for a float of `prec`, `emin`, `emax`.
 @overflow(wrap)
-priv fn parse_hex_rval(d: [u8], start: u64, neg: bool, prec: u64, emin: i32, emax: i32) -> Option<RVal> {
+priv fn parse_hex_rval(d: [u8], start: u64, prec: u64, emin: i32, emax: i32) -> Option<RVal> {
     let n = d.len()
     let i: u64 = start
     let mant = big_zero()
     let seen_dot: bool = false
     let started: bool = false
     let kept: u64 = 0u64
-    let dig_count: u64 = 0u64
     let dropped: u64 = 0u64
     let dropped_nz: bool = false
     let frac: u64 = 0u64
-    let first_nz_idx: u64 = 0u64
-    let total_nibbles: u64 = 0u64
     let hex_digits: u64 = 0u64
     while i < n {
         let c = d[i]
@@ -986,9 +968,6 @@ priv fn parse_hex_rval(d: [u8], start: u64, neg: bool, prec: u64, emin: i32, ema
             dropped += 1u64
             if h != 0i32 { dropped_nz = true }
         }
-        let _ = dig_count
-        let _ = first_nz_idx
-        let _ = total_nibbles
         i += 1u64
     }
     if hex_digits == 0u64 { return .None }
@@ -1031,12 +1010,11 @@ priv fn parse_hex_rval(d: [u8], start: u64, neg: bool, prec: u64, emin: i32, ema
         den.shl_bits((-e2).to_u64())
     }
     let rv = round_ratio(num, den, dropped_nz, prec, emin, emax)
-    let _ = neg
     .Some(rv)
 }
 
 priv fn parse_hex_double(d: [u8], i: u64, neg: bool) -> Option<f64> {
-    let .Some(rv) = parse_hex_rval(d, i, neg, 53u64, -1022i32, 1023i32) else { return .None }
+    let .Some(rv) = parse_hex_rval(d, i, 53u64, -1022i32, 1023i32) else { return .None }
     if rv.kind == 2u8 { return .None }
     if rv.kind == 0u8 {
         // Hex input that underflows to zero (nonzero mantissa) is rejected; 0x0 is zero.
@@ -1123,12 +1101,11 @@ pub fn parse_ext(d: [u8]) -> Option<Ext> {
     if d[0] == 45u8 || d[0] == 43u8 { i = 1u64 }
     if i == n { return .None }
     if is_alpha(d[i]) {
-        let .Some(v) = parse_inf(d, i, neg) else { return .None }
-        let _ = v
+        if parse_inf(d, i, neg) is .None { return .None }
         return .Some(Ext { neg, exp: 0i32, sig: 0u64, kind: 2u8 })
     }
     if i + 1u64 < n && d[i] == 48u8 && (d[i + 1u64] == 120u8 || d[i + 1u64] == 88u8) {
-        let .Some(rv) = parse_hex_rval(d, i + 2u64, neg, EXT_PREC, EXT_EMIN, EXT_EMAX) else { return .None }
+        let .Some(rv) = parse_hex_rval(d, i + 2u64, EXT_PREC, EXT_EMIN, EXT_EMAX) else { return .None }
         if rv.kind == 0u8 {
             // zero mantissa is accepted; underflowed nonzero is rejected
             let z = parse_hex_is_zero_mant(d, i + 2u64)
@@ -1221,7 +1198,6 @@ pub fn parse_ext(d: [u8]) -> Option<Ext> {
 priv fn parse_hex_is_zero_mant(d: [u8], start: u64) -> bool {
     let n = d.len()
     let i: u64 = start
-    let any: bool = false
     let nz: bool = false
     let dot: bool = false
     while i < n {
@@ -1232,12 +1208,10 @@ priv fn parse_hex_is_zero_mant(d: [u8], start: u64) -> bool {
         } else {
             let h = hex_val(c)
             if h < 0i32 { break }
-            any = true
             if h != 0i32 { nz = true }
             i += 1u64
         }
     }
-    let _ = any
     !nz
 }
 
@@ -1257,13 +1231,10 @@ pub fn add_ext(a: Ext, b: Ext) -> Ext {
     // Order by magnitude.
     let big = a
     let small = b
-    let swapped: bool = false
     if big.exp < small.exp || (big.exp == small.exp && big.sig < small.sig) {
         big = b
         small = a
-        swapped = true
     }
-    let _ = swapped
     let neg = big.neg
     let diff: i32 = big.exp - small.exp
     let a128: U128 = u128_shl(u128_of(big.sig), 62u64)
@@ -1313,12 +1284,6 @@ pub fn add_ext(a: Ext, b: Ext) -> Ext {
     if shift <= 0i64 {
         let t = u128_shl(res, (-shift).to_u64())
         q = t.lo
-        // sticky below bit0: if sticky and t.hi==0? value slightly above; ignored except exact tie
-        // (can only matter if shift==0 and lower rounding bits zero)
-        if sticky {
-            // treat as tie-up only if q's discarded? here no discarded bits, sticky below LSB,
-            // which does not change rounding of an exact integer.
-        }
     } else {
         let sh = shift.to_u64()
         let q128 = u128_shr(res, sh)
@@ -1404,13 +1369,11 @@ pub fn push_ext_decimal(mut out: str, x: Ext) {
     while ci < chunks.len() {
         let v = chunks[ci]
         let k: u64 = 0u64
-        let limit: u64 = if ci + 1u64 == chunks.len() { 0u64 } else { 9u64 }
         while k < 9u64 {
             digits.push((v % 10u32).to_u8())
             v = v / 10u32
             k += 1u64
         }
-        let _ = limit
         ci += 1u64
     }
     // Trim leading zeros from the top chunk's padded digits.

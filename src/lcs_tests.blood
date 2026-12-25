@@ -24,10 +24,7 @@ test "every cell is as in the plain table" (seed: u64) {
 priv fn letters(mut r: u64, n: u64, kinds: u64) -> Vec<u8> {
     let v: Vec<u8> = []
     for _ in 0..n {
-        r ^= r << 13
-        r ^= r >> 7
-        r ^= r << 17
-        v.push_byte('a' + ((r >> 16) % kinds).to_u8())
+        v.push_byte('a' + (pulse.ctx.mix(mut r) % kinds).to_u8())
     }
     v
 }

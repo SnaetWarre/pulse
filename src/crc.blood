@@ -41,33 +41,9 @@ pub fn crc16(data: [u8]) -> u16 {
 /// Redis Cluster hash slot for a key, honoring a non-empty `{...}` hash tag.
 pub fn key_slot(key: [u8]) -> u16 {
     let n = key.len()
-    let found: bool = false
-    let i: u64 = 0u64
-    let mut_open: u64 = 0u64
-    while i < n {
-        if key[i] == 123u8 {
-            mut_open = i
-            found = true
-            break
-        }
-        i += 1u64
-    }
-    if found {
-        let close: u64 = 0u64
-        let hit: bool = false
-        let j: u64 = mut_open + 1u64
-        while j < n {
-            if key[j] == 125u8 {
-                close = j
-                hit = true
-                break
-            }
-            j += 1u64
-        }
-        if hit && close > mut_open + 1u64 {
-            return crc16(key[mut_open + 1u64..close]) & 0x3fffu16
-        }
-    }
+    let open = std.bytes.find_byte(key, 0u64, n, 123u8)
+    let close = if open < n { std.bytes.find_byte(key, open + 1u64, n, 125u8) } else { n }
+    if close < n && close > open + 1u64 { return crc16(key[open + 1u64..close]) & 0x3fffu16 }
     crc16(key) & 0x3fffu16
 }
 

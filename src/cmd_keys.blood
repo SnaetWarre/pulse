@@ -167,6 +167,10 @@ fn cmd_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
         }
         hits.push(idx)
     }
+    reply_scan(ctx, next, hits, mut out)
+}
+
+priv fn reply_scan(ctx: pulse.ctx.Ctx, next: u64, hits: Vec<u64>, mut out: std.bytes.Bytes) -> pulse.cmd.Action {
     let nb = std.bytes.Bytes.new()
     nb.push_u64(next)
     pulse.resp.array(mut out, 2u64)
@@ -568,13 +572,11 @@ fn cmd_ttl(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Par
     let _ = ctx.db.peek(k, now)
     let reply: i64 = match ctx.db.expiry(k, now) {
         .None => -2,
-        .Some(ms) => if ms == 0 {
-            -1
-        } else if at {
-            ms / unit + (if ms % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
-        } else {
+        .Some(0) => -1,
+        .Some(ms) => {
             // Rounded to the nearest unit, as Redis does.
-            (ms - now) / unit + (if (ms - now) % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
+            let left = if at { ms } else { ms - now }
+            left / unit + (if left % unit * 2 >= unit && unit > 1 { 1 } else { 0 })
         },
     }
     pulse.resp.integer(mut out, reply)
@@ -631,12 +633,7 @@ fn cmd_expire(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
         return pulse.cmd.reply_not_integer(mut out)
     }
     let .Some(expire_ms) = when(n, unit, at, now) else {
-        let b = std.bytes.Bytes.new()
-        b.push_str("ERR invalid expire time in '")
-        b.push_str(name)
-        b.push_str("' command")
-        pulse.resp.error(mut out, b.view_of())
-        return .Continue
+        return pulse.cmd_hash.fail_invalid_expire(mut out, name)
     }
     let past = expire_ms <= now
     if ctx.replay && (!at || past) { return pulse.cmd.reply_syntax(mut out) }
@@ -797,7 +794,7 @@ fn object_help(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         "    Print this help.",
     ]
     pulse.resp.array(mut out, lines.len())
-    for i in 0..lines.len() { pulse.resp.simple_str(mut out, lines[i]) }
+    for i in 0..lines.len() { pulse.resp.simple(mut out, lines[i]) }
     .Continue
 }
 
@@ -877,13 +874,7 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
         if flags & pulse.db.KEY_NO_EVICT == 0 { continue }
         hits.push(idx)
     }
-    let nb = std.bytes.Bytes.new()
-    nb.push_u64(next)
-    pulse.resp.array(mut out, 2u64)
-    pulse.resp.bulk(mut out, nb.view_of())
-    pulse.resp.array(mut out, hits.len())
-    for idx in hits { pulse.resp.bulk(mut out, ctx.db.entry_key(idx)) }
-    .Continue
+    reply_scan(ctx, next, hits, mut out)
 }
 
 // ---------------------------------------------------------------------------

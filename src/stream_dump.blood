@@ -71,9 +71,7 @@ priv fn write_group(mut out: Vec<u8>, g: Group) {
         pulse.rdb.push_len(mut out, p.count.to_u64())
         if p.owner == NO_CONSUMER { free.push((p.seq, id)) }
     })
-    let order: Vec<u64> = []
-    for i in 0..g.consumers.len() { if g.consumers[i].alive { order.push(i) } }
-    order.sort_by(|a, b| g.consumers[a].name.cmp(g.consumers[b].name))
+    let order = g.by_name()
     pulse.rdb.push_len(mut out, order.len())
     for i in order {
         let c = g.consumers[i]
@@ -98,9 +96,7 @@ pub fn Stream.write(s: Stream, mut out: Vec<u8>) {
     put_id_lens(mut out, s.first_id() ?? Id.min())
     put_id_lens(mut out, s.max_deleted)
     pulse.rdb.push_len(mut out, s.added)
-    let order: Vec<u64> = []
-    for i in 0..s.groups.len() { if s.groups[i].alive { order.push(i) } }
-    order.sort_by(|a, b| s.groups[a].name.cmp(s.groups[b].name))
+    let order = groups_by_name(s)
     pulse.rdb.push_len(mut out, order.len())
     for i in order { write_group(mut out, s.groups[i]) }
     pulse.rdb.push_len(mut out, s.idmp_duration)
