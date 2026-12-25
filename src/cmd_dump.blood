@@ -158,13 +158,13 @@ pub fn cmd_restore(mut ctx: pulse.ctx.Ctx, p: pulse.resp.Parser, buf: [u8], now:
     ctx.db.set_access(k, idle, freq, now)
     ctx.changed(k)
     ctx.prop_start()
-    ctx.prop_array(if absolute || at == 0 { 5 } else { 6 })
+    ctx.prop_array(if at == 0 { 5 } else { 6 })
     ctx.prop_bulk(b"RESTORE")
     ctx.prop_bulk(k)
     ctx.prop_i64(at)
     ctx.prop_bulk(payload)
     ctx.prop_bulk(b"REPLACE")
-    if !(absolute || at == 0) { ctx.prop_bulk(b"ABSTTL") }
+    if at != 0 { ctx.prop_bulk(b"ABSTTL") }
     ctx.event(pulse.ctx.EV_GENERIC, "restore", k)
     pulse.resp.simple(mut out, "OK")
     .Continue

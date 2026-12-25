@@ -233,16 +233,6 @@ fn render_docs(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
         pulse.resp.bulk(mut out, "module")
         pulse.resp.bulk_str(mut out, c.module)
     }
-    if c.hist_count.to_u64() > 0u64 {
-        pulse.resp.bulk(mut out, "history")
-        pulse.resp.set(mut out, resp, c.hist_count.to_u64())
-        for i in 0..c.hist_count.to_u64() {
-            let h = pulse.table.HISTORY[c.hist_first.to_u64() + i]
-            pulse.resp.array(mut out, 2u64)
-            pulse.resp.bulk_str(mut out, h.since)
-            pulse.resp.bulk_str(mut out, h.change)
-        }
-    }
     if c.df_count.to_u64() > 0u64 {
         pulse.resp.bulk(mut out, "doc_flags")
         pulse.resp.set(mut out, resp, c.df_count.to_u64())
@@ -257,6 +247,16 @@ fn render_docs(mut out: std.bytes.Bytes, resp: u8, idx: u64) {
     if c.replaced_by.len > 0u64 {
         pulse.resp.bulk(mut out, "replaced_by")
         pulse.resp.bulk_str(mut out, c.replaced_by)
+    }
+    if c.hist_count.to_u64() > 0u64 {
+        pulse.resp.bulk(mut out, "history")
+        pulse.resp.set(mut out, resp, c.hist_count.to_u64())
+        for i in 0..c.hist_count.to_u64() {
+            let h = pulse.table.HISTORY[c.hist_first.to_u64() + i]
+            pulse.resp.array(mut out, 2u64)
+            pulse.resp.bulk_str(mut out, h.since)
+            pulse.resp.bulk_str(mut out, h.change)
+        }
     }
     if c.arg_count.to_u64() > 0u64 {
         pulse.resp.bulk(mut out, "arguments")
@@ -356,13 +356,55 @@ fn extract_keys(p: pulse.resp.Parser, buf: [u8], start: u64, cmd_idx: u64, mut k
     true
 }
 
+/// The keys of command `id`, whose name is at `start`. False when the arguments don't add up.
+fn find_keys(p: pulse.resp.Parser, buf: [u8], start: u64, id: u64, mut keys: Vec<KeyRef>) -> bool {
+    let name = pulse.table.COMMANDS[id].name
+    if name == "xread" || name == "xreadgroup" { return read_keys(p, buf, start, mut keys) }
+    if name == "sort" || name == "georadius" || name == "georadiusbymember" {
+        push_key(mut keys, start + 1, pulse.table.KS_RO | pulse.table.KS_ACCESS)
+        // Of several keys to store in, the last one counts.
+        let to: u64 = 0
+        let i = start + if name == "sort" { 2 } else { 5 }
+        while i + 1 < p.argc() {
+            let o = p.arg(buf, i)
+            if pulse.cmd.name_is(o, "STORE") || name != "sort" && pulse.cmd.name_is(o, "STOREDIST") {
+                i += 1
+                to = i
+            } else if name == "sort" {
+                if pulse.cmd.name_is(o, "LIMIT") { i += 2 } else if pulse.cmd.name_is(o, "BY") || pulse.cmd.name_is(o, "GET") { i += 1 }
+            }
+            i += 1
+        }
+        if to != 0 { push_key(mut keys, to, pulse.table.KS_OW | pulse.table.KS_UPDATE) }
+        return true
+    }
+    if name == "migrate" {
+        let flags = pulse.table.KS_RW | pulse.table.KS_ACCESS | pulse.table.KS_DELETE
+        let i = start + 6
+        while i < p.argc() {
+            let o = p.arg(buf, i)
+            if pulse.cmd.name_is(o, "KEYS") {
+                if p.arg(buf, start + 3).len() != 0 { return false }
+                for k in i + 1..p.argc() { push_key(mut keys, k, flags) }
+                return true
+            }
+            i += if pulse.cmd.name_is(o, "AUTH") { 2 } else if pulse.cmd.name_is(o, "AUTH2") { 3 } else { 1 }
+        }
+        push_key(mut keys, start + 3, flags)
+        return true
+    }
+    if !extract_keys(p, buf, start, id, mut keys, start) { return false }
+    // A channel counts for the slot of a cluster, but is no key.
+    keys.retain(|k: KeyRef| -> bool { k.flags & pulse.table.KS_NOT_KEY == 0 })
+    true
+}
+
 /// Where the arguments of command `id` have its keys.
 pub fn keys_of(p: pulse.resp.Parser, buf: [u8], id: u64) -> Vec<u64> {
     let keys: Vec<KeyRef> = []
-    let good = if pulse.table.FAMILY[id] == pulse.table.F_STREAM && pulse.table.COMMANDS[id].name.starts_with("xread") { read_keys(p, buf, 0, mut keys) }
-        else { extract_keys(p, buf, 0, id, mut keys, 0) }
+    let good = find_keys(p, buf, 0, id, mut keys)
     let at: Vec<u64> = []
-    if good { for k in keys { if k.flags & pulse.table.KS_NOT_KEY == 0 { at.push(k.idx) } } }
+    if good { for k in keys { at.push(k.idx) } }
     at
 }
 
@@ -383,6 +425,13 @@ fn read_keys(p: pulse.resp.Parser, buf: [u8], start: u64, mut keys: Vec<KeyRef>)
                 || pulse.cmd.name_is(t, "MAXCOUNT") || pulse.cmd.name_is(t, "MAXSIZE") { 2 } else { return false }
     }
     false
+}
+
+/// The command a client names in one word, such as `get` or `config|set`.
+fn named(name: [u8]) -> Option<u64> {
+    let bar = std.bytes.find_byte(name, 0, name.len(), '|')
+    if bar >= name.len() { return pulse.table.lookup(name) }
+    pulse.table.lookup_sub(pulse.table.lookup(name[0..bar]) ?? return .None, name[bar + 1..name.len()])
 }
 
 fn resolve_command(p: pulse.resp.Parser, buf: [u8], start: u64) -> Option<u64> {
@@ -409,12 +458,20 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
         return
     }
     let c = pulse.table.COMMANDS[ci]
+    let any = false
+    for i in 0..c.spec_count.to_u64() {
+        if pulse.table.KEY_SPECS[c.spec_first.to_u64() + i].flags & pulse.table.KS_NOT_KEY == 0 { any = true }
+    }
+    if !any {
+        pulse.resp.error(mut out, "ERR The command has no key arguments")
+        return
+    }
     if !arity_ok(c.arity, vargc) {
         pulse.resp.error(mut out, "ERR Invalid number of arguments specified for command")
         return
     }
     let keys2: Vec<KeyRef> = []
-    let good = if c.name.starts_with("xread") { read_keys(p, buf, start, mut keys2) } else { extract_keys(p, buf, start, ci, mut keys2, start) }
+    let good = find_keys(p, buf, start, ci, mut keys2)
     if c.name.starts_with("eval") || c.name.starts_with("fcall") {
         // A script may have no keys, and one with a wrong number of them counts as such.
         if !good { keys2.clear() }
@@ -425,17 +482,6 @@ fn render_getkeys(mut out: std.bytes.Bytes, resp: u8, p: pulse.resp.Parser, buf:
     } else if !good {
         pulse.resp.error(mut out, "ERR Invalid arguments specified for command")
         return
-    }
-    // SORT/SORT_RO STORE is a movable key not described by the table's index specs.
-    let cname = pulse.table.COMMANDS[ci].name
-    if (pulse.ctx.str_eq_ci(cname, "sort") || pulse.ctx.str_eq_ci(cname, "sort_ro")) && p.argc() > start + 1u64 {
-        let ai: u64 = start + 1u64
-        while ai + 1u64 < p.argc() {
-            if pulse.cmd.name_is(p.arg(buf, ai), "STORE") {
-                push_key(mut keys2, ai + 1u64, pulse.table.KS_OW | pulse.table.KS_UPDATE)
-            }
-            ai += 1u64
-        }
     }
     if keys2.len() == 0u64 {
         pulse.resp.error(mut out, "ERR The command has no key arguments")
@@ -506,7 +552,7 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         pulse.resp.array(mut out, argc - 2u64)
         let i: u64 = 2
         while i < argc {
-            if pulse.table.lookup(p.arg(buf, i)) is .Some(idx) {
+            if named(p.arg(buf, i)) is .Some(idx) {
                 render_cmd_info(mut out, ses.resp, idx)
             } else {
                 pulse.resp.null_bulk_resp(mut out, ses.resp)
@@ -532,16 +578,7 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         }
         let aclbit: u32 = 0
         if mode == 2u8 {
-            // Match ACL category with or without leading '@'.
-            let raw = filt
-            let namebuf = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
-            if raw.len() > 0u64 && raw[0] == '@' {
-                namebuf.push_bytes(raw.view_of())
-            } else {
-                namebuf.push_byte('@')
-                namebuf.push_bytes(raw.view_of())
-            }
-            let cat = namebuf.to_str() ?? ""
+            let cat = "@${pulse.ctx.bytes_to_str(filt)}"
             for i in 0..22u64 {
                 if pulse.ctx.str_eq_ci(pulse.table.ACL_NAMES[i], cat) { aclbit = 1u32 << i.to_u32() }
             }
@@ -591,14 +628,14 @@ fn cmd_command(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp
         let found: u64 = 0
         let k: u64 = 2
         while k < argc {
-            if pulse.table.lookup(p.arg(buf, k)) is .Some(_) { found += 1 }
+            if named(p.arg(buf, k)) is .Some(_) { found += 1 }
             k += 1
         }
         pulse.resp.map(mut out, ses.resp, found)
         let i: u64 = 2
         while i < argc {
             let nm = p.arg(buf, i)
-            if pulse.table.lookup(nm) is .Some(idx) {
+            if named(nm) is .Some(idx) {
                 pulse.resp.bulk_str(mut out, pulse.table.COMMANDS[idx].name)
                 render_docs(mut out, ses.resp, idx)
             }

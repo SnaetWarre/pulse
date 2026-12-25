@@ -178,4 +178,26 @@ def build():
         cmd("RESET"),
     ], cleanup=(("SELECT", "1"), ("FLUSHDB",))))
 
+    cases.append(C("reset-himport-fieldsets", "reset", [
+        cmd("HIMPORT", "PREPARE", "f", "a", "b"),
+        cmd("RESET"),
+        cmd("HIMPORT", "SET", "h", "f", "1", "2"),
+        cmd("HIMPORT", "DISCARDALL"),
+        cmd("EXISTS", "h"),
+    ]))
+
+    cases.append(C("subcommand-as-one-word", "client", [
+        cmd("CLIENT|ID", "id"),
+        cmd("SET", "k", "v"),
+        cmd("CONFIG|GET", "get", "maxmemory"),
+        cmd("CONFIG|SET", "set", "maxmemory", "0"),
+        cmd("OBJECT|ENCODING", "encoding", "k"),
+        cmd("COMMAND", "GETKEYS", "OBJECT|ENCODING", "encoding", "k"),
+        cmd("COMMAND", "INFO", "config|set", "config|nosuch", "get|x", "|get"),
+        cmd("COMMAND", "DOCS", "config|set"),
+        cmd("MULTI"),
+        cmd("CLIENT|ID", "id"),
+        cmd("EXEC"),
+    ]))
+
     return cases

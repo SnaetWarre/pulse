@@ -622,59 +622,31 @@ pub fn exec(mut db: pulse.db.Db, p: pulse.resp.Parser, buf: [u8], now: i64, mut 
 // ---------------------------------------------------------------------------
 // Arguments that several families share.
 
-@derive(Copy, Eq)
-pub enum TimeoutParse { Bad, Negative, OutOfRange, Infinite, Ms(i64) }
-
-/// The timeout of a blocking command, in seconds with a fraction.
-pub fn parse_timeout(s: [u8]) -> TimeoutParse {
-    let text: str = try {
-        std.text.from_utf8_slice(s)?
-    } catch {
-        std.Malformed { .. } => return .Bad
-    }
-    let v: f64 = try {
-        std.num.parse_f64(text)?
-    } catch {
-        std.Malformed { .. } => return .Bad,
-    }
-    if v != v { return .Bad }
-    if v < 0.0 { return .Negative }
-    if v == 0.0 { return .Infinite }
-    if v > 9_000_000_000.0 { return .OutOfRange }
-    let ms_f = v * 1000.0
-    if ms_f > 9_223_372_036_854_775_807.0 { return .OutOfRange }
-    let ms: i64 = if ms_f < 1.0 { 1i64 } else { ms_f.to_i64() }
-    .Ms(ms)
-}
-
-pub fn timeout_error(mut out: std.bytes.Bytes, t: TimeoutParse) {
-    if t == .Negative {
-        pulse.resp.error(mut out, "ERR timeout is negative")
-    } else if t == .OutOfRange {
-        pulse.resp.error(mut out, "ERR timeout is out of range")
-    } else {
+/// When a blocking command stops waiting, 0 for never, from its timeout in seconds. None when the
+/// error is in `out`.
+pub fn deadline(s: [u8], now: i64, mut out: std.bytes.Bytes) -> Option<i64> {
+    let .Some(secs) = pulse.num.parse_ext(s) else {
         pulse.resp.error(mut out, "ERR timeout is not a float or out of range")
+        return .None
     }
-}
-
-/// When a wait with timeout `t` ends, 0 for never.
-pub fn deadline_of(t: TimeoutParse, now: i64) -> Option<i64> {
-    if t == .Infinite { return .Some(0i64) }
-    if t is .Ms(ms) {
-        let at = try { ms.checked_add(now)? } catch { std.Overflow { .. } => return .None }
-        return .Some(at)
+    let ms = secs.thousandfold()
+    if ms < 0 {
+        pulse.resp.error(mut out, "ERR timeout is negative")
+        return .None
     }
-    .None
+    if ms > std.i64.MAX - now {
+        pulse.resp.error(mut out, "ERR timeout is out of range")
+        return .None
+    }
+    .Some(if ms == 0 { 0 } else { now + ms })
 }
 
 /// Waits for one of `keys` to hold a `kind`, or replies null inside a transaction, where nothing may wait.
-pub fn wait_for(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move keys: Vec<Vec<u8>>, kind: pulse.db.Kind, t: TimeoutParse, now: i64, mut out: std.bytes.Bytes) -> Action {
+pub fn wait_for(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, move keys: Vec<Vec<u8>>, kind: pulse.db.Kind, until: i64, mut out: std.bytes.Bytes) -> Action {
     if ses.in_exec {
         pulse.resp.null_array_resp(mut out, ses.resp)
-    } else if deadline_of(t, now) is .Some(at) {
-        ctx.block(mut ses, move keys, .Some(kind), at)
     } else {
-        timeout_error(mut out, .OutOfRange)
+        ctx.block(mut ses, move keys, .Some(kind), until)
     }
     .Continue
 }

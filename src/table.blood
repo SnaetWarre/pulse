@@ -3640,7 +3640,8 @@ pub fn lookup_at(buf: [u8], at: u64, n: u64) -> Option<u64> {
     lookup(buf[at..at + n])
 }
 
-/// Case-insensitive command lookup: position in `COMMANDS`, or None.
+/// Case-insensitive command lookup: position in `COMMANDS`, or None for a subcommand such as
+/// `client|id`, which no request can name like that.
 pub fn lookup(name: [u8]) -> Option<u64> {
     if name.len() == 0 { return .None }
     let h = fnv_name(name)
@@ -3651,7 +3652,7 @@ pub fn lookup(name: [u8]) -> Option<u64> {
         let w = LOOKUP[(s + probes) & mask]
         if w == 0 { return .None }
         let idx = (w - 1).to_u64()
-        if name_eq(COMMANDS[idx].name, name) { return .Some(idx) }
+        if COMMANDS[idx].parent < 0 && name_eq(COMMANDS[idx].name, name) { return .Some(idx) }
         probes += 1
     }
     .None

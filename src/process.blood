@@ -4,11 +4,15 @@ namespace pulse.process
 @repr(C) @derive(Copy)
 struct Usage { words: [i64; 18] }
 
+@repr(C) @derive(Copy)
+struct Limit { soft: u64, hard: u64 }
+
 @repr(C)
 struct Names { text: [u8; 390] }
 
 pub shareable extern service Sys {
     priv fn getpid() -> i32 = "getpid";
+    priv fn getrlimit(what: i32, mut out: Limit) -> i32 = "getrlimit";
     priv fn getrusage(who: i32, mut out: Usage) -> i32 = "getrusage";
     priv fn uname(mut out: Names) -> i32 = "uname";
     priv fn readlink(path: std.ffi.CStr, mut to: [u8]) -> i64 = "readlink";
@@ -29,6 +33,8 @@ pub struct Facts {
     pub dir: str = ""
     /// Of this machine, in bytes.
     pub memory: u64 = 0
+    /// How many bytes this process may map.
+    pub may_map: u64 = std.u64.MAX
     pub all: CpuTime = CpuTime {}
     pub main: CpuTime = CpuTime {}
 }
@@ -47,6 +53,9 @@ pub fn Facts.read() -> Facts needs { Sys } {
     }
     f.executable = target(c"/proc/self/exe")
     f.dir = target(c"/proc/self/cwd")
+    // RLIMIT_AS
+    let l = Limit { soft: 0, hard: 0 }
+    if Sys.getrlimit(9, mut l) == 0 { f.may_map = l.soft }
     f.refresh()
     f
 }

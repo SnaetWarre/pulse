@@ -147,6 +147,8 @@ fn cmd_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Pa
             if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
             typ = .Some(p.arg(buf, i + 1u64))
             i += 2u64
+        } else if pulse.cmd.name_is(o, "NOVALUES") {
+            return pulse.cmd.fail_with(mut out, "ERR NOVALUES option can only be used in HSCAN")
         } else {
             return pulse.cmd.reply_syntax(mut out)
         }
@@ -842,7 +844,7 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
     let count: u64 = 10u64
     let i: u64 = 4u64
     if i < argc {
-        if !pulse.cmd.name_is(p.arg(buf, i), "COUNT") || i + 1u64 >= argc {
+        if !pulse.cmd.name_is(p.arg(buf, i), "COUNT") || argc != 6 {
             return pulse.cmd.reply_syntax(mut out)
         }
         let .Some(c) = pulse.cmd.parse_int(p.arg(buf, i + 1u64)) else {
@@ -852,8 +854,6 @@ fn cmd_bless_scan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.r
             return pulse.cmd.fail_with(mut out, "ERR value is out of range, value must between 1 and 9223372036854775807")
         }
         count = c.to_u64()
-        i += 2u64
-        if i < argc { return pulse.cmd.reply_syntax(mut out) }
     }
     let idxs: Vec<u64> = []
     let next = ctx.db.scan_into(cursor, count, mut idxs)

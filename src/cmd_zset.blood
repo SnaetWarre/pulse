@@ -922,14 +922,22 @@ fn cmd_zrangestore(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 fn cmd_zrevrange(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
     let withscores = false
+    let limited = false
     let oi: u64 = 4u64
     while oi < argc {
-        if !pulse.cmd.name_is(p.arg(buf, oi), "WITHSCORES") {
+        if pulse.cmd.name_is(p.arg(buf, oi), "WITHSCORES") {
+            withscores = true
+            oi += 1u64
+        } else if pulse.cmd.name_is(p.arg(buf, oi), "LIMIT") && oi + 2 < argc {
+            // Redis reads it, and minds only a count that isn't -1.
+            if pulse.cmd.parse_int(p.arg(buf, oi + 1)) is .None { return pulse.cmd.reply_not_integer(mut out) }
+            limited = (pulse.cmd.parse_int(p.arg(buf, oi + 2)) ?? return pulse.cmd.reply_not_integer(mut out)) != -1
+            oi += 3
+        } else {
             return pulse.cmd.reply_syntax(mut out)
         }
-        withscores = true
-        oi += 1u64
     }
+    if limited { return pulse.cmd.fail_with(mut out, "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX") }
     let .Some(r1) = pulse.cmd.parse_int(p.arg(buf, 2)) else {
         return pulse.cmd.fail_with(mut out, "ERR value is not an integer or out of range")
     }
@@ -956,7 +964,6 @@ fn cmd_legacy_range(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
     while i < argc {
         let o = p.arg(buf, i)
         if pulse.cmd.name_is(o, "WITHSCORES") {
-            if kind == 2u8 { return pulse.cmd.fail_with(mut out, "ERR syntax error, WITHSCORES not supported in combination with BYLEX") }
             rc.withscores = true
             i += 1u64
         } else if pulse.cmd.name_is(o, "LIMIT") {
@@ -975,6 +982,7 @@ fn cmd_legacy_range(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse
             return pulse.cmd.reply_syntax(mut out)
         }
     }
+    if rc.withscores && kind == 2 { return pulse.cmd.fail_with(mut out, "ERR syntax error, WITHSCORES not supported in combination with BYLEX") }
     let a1 = p.arg(buf, 2)
     let a2 = p.arg(buf, 3)
     if kind == 1u8 {
@@ -1204,13 +1212,10 @@ fn cmd_zmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     if after >= argc { return pulse.cmd.reply_syntax(mut out) }
     let .Some(max) = parse_where(p.arg(buf, after)) else { return pulse.cmd.reply_syntax(mut out) }
     let .Some(count) = parse_count(p, buf, after + 1u64, 1u64, mut out) else { return .Continue }
-    let t: pulse.cmd.TimeoutParse = .Bad
+    let until: i64 = 0
     if blocking {
-        t = pulse.cmd.parse_timeout(p.arg(buf, 1))
-        if t == .Bad || t == .Negative || t == .OutOfRange {
-            pulse.cmd.timeout_error(mut out, t)
-            return .Continue
-        }
+        let .Some(at) = pulse.cmd.deadline(p.arg(buf, 1), now, mut out) else { return .Continue }
+        until = at
     }
     for i in at + 1u64..after {
         let k = p.arg(buf, i)
@@ -1238,7 +1243,7 @@ fn cmd_zmpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     }
     let keys: Vec<Vec<u8>> = Vec.with_capacity(nk)
     for i in at + 1u64..after { keys.push(p.arg(buf, i).to_vec()) }
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, until, mut out)
 }
 
 /// The sorted set a move takes from, and the one it adds to when that exists already.
@@ -1402,11 +1407,7 @@ fn cmd_zmovemember(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.
 
 fn cmd_bzpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser, buf: [u8], now: i64, mut out: std.bytes.Bytes, max: bool) -> pulse.cmd.Action fails { pulse.db.WrongType } {
     let argc = p.argc()
-    let t = pulse.cmd.parse_timeout(p.arg(buf, argc - 1u64))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, argc - 1u64), now, mut out) else { return .Continue }
     let last = argc - 1u64
     let i: u64 = 1u64
     while i < last {
@@ -1432,7 +1433,7 @@ fn cmd_bzpop(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     }
     let keys: Vec<Vec<u8>> = Vec.with_capacity(last - 1u64)
     for j in 1u64..last { keys.push(p.arg(buf, j).to_vec()) }
-    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, t, now, mut out)
+    pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, until, mut out)
 }
 
 
@@ -1440,16 +1441,12 @@ fn cmd_bzmove(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.
     let src = p.arg(buf, 1)
     let dst = p.arg(buf, 2)
     let .Some(max) = parse_where(p.arg(buf, 3)) else { return pulse.cmd.reply_syntax(mut out) }
-    let t = pulse.cmd.parse_timeout(p.arg(buf, 4))
-    if t == .Bad || t == .Negative || t == .OutOfRange {
-        pulse.cmd.timeout_error(mut out, t)
-        return .Continue
-    }
+    let .Some(until) = pulse.cmd.deadline(p.arg(buf, 4), now, mut out) else { return .Continue }
     let .Some(count) = parse_count(p, buf, 5u64, 1u64, mut out) else { return .Continue }
     if ctx.db.look(src, .ZSet, now)? is .None {
         let keys: Vec<Vec<u8>> = []
         keys.push(src.to_vec())
-        return pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, t, now, mut out)
+        return pulse.cmd.wait_for(mut ctx, mut ses, move keys, .ZSet, until, mut out)
     }
     let .Some(m) = read_move(mut ctx, src, dst, now)? else {
         pulse.resp.null_array_resp(mut out, ses.resp)
@@ -1833,6 +1830,7 @@ fn cmd_zscan(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     let i: u64 = 3
     while i < argc {
         let o = p.arg(buf, i)
+        if pulse.cmd.name_is(o, "NOVALUES") { return pulse.cmd.fail_with(mut out, "ERR NOVALUES option can only be used in HSCAN") }
         if i + 1u64 >= argc { return pulse.cmd.reply_syntax(mut out) }
         if pulse.cmd.name_is(o, "MATCH") {
             pat = .Some(p.arg(buf, i + 1u64))

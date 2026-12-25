@@ -324,4 +324,30 @@ def build():
         cmd("ZCARD", "set"),
     ]))
 
+    cases.append(C("score-bound-zero-byte", "zcount", [
+        cmd("ZADD", "z", "1", "a", "2", "b", "0", "c"),
+        cmd("ZCOUNT", "z", b"1\x00zzz", "+inf"),
+        cmd("ZRANGEBYSCORE", "z", b"\x00", "+inf"),
+        cmd("ZRANGEBYSCORE", "z", b"(1\x00", "+inf"),
+        cmd("ZCOUNT", "z", b" \x00", "+inf"),
+        cmd("ZCOUNT", "z", b"x\x00", "+inf"),
+        cmd("ZREMRANGEBYSCORE", "z", b"2\x00x", "+inf"),
+    ]))
+
+    cases.append(C("legacy-range-options", "zrevrange", [
+        cmd("ZADD", "z", "1", "a", "2", "b", "3", "c"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "-1"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "1"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "x", "1"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "-1", "WITHSCORES"),
+        cmd("ZREVRANGE", "z", "0", "-1", "LIMIT", "0", "1", "foo"),
+        cmd("ZREVRANGE", "z", "0", "x", "LIMIT", "0", "1"),
+        cmd("ZRANGEBYLEX", "z", "-", "+", "WITHSCORES", "foo"),
+        cmd("ZRANGEBYLEX", "z", "-", "+", "WITHSCORES"),
+        cmd("ZREVRANGEBYLEX", "z", "+", "-", "WITHSCORES", "LIMIT", "x", "1"),
+        cmd("ZSCAN", "z", "0", "NOVALUES"),
+        cmd("ZSCAN", "z", "0", "NOVALUES", "1"),
+    ]))
+
     return cases

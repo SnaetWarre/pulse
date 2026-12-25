@@ -688,6 +688,7 @@ fn cmd_reset(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.P
     ctx.stop_monitor(ses.id)
     ses.reply_mode = 0
     ses.skip_replies = 0
+    ses.fieldsets = []
     ses.authenticated = !ctx.password_set
     for kind in [pulse.ctx.CHANNEL, pulse.ctx.PATTERN, pulse.ctx.SHARD] { let _ = ctx.unsubscribe_all(ses.slot, kind) }
     ses.restricted_pubsub = false

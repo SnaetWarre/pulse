@@ -115,3 +115,24 @@ test "doubles of more than 19 digits are refused when they don't fit" {
     assert parse_double(b"1e-342") is .Some(_)
     assert parse_double(b"1e-343") is .None
 }
+
+fn thousandfold(text: str) -> i64 { (parse_ext(std.bytes.of_str(text)) ?? Ext.zero(false)).thousandfold() }
+
+test "a thousand times a number, rounded up" {
+    assert thousandfold("0") == 0
+    assert thousandfold("-0") == 0
+    assert thousandfold("1") == 1000
+    assert thousandfold("0.001") == 1
+    assert thousandfold("0.0011") == 2
+    assert thousandfold("0x1p-7") == 8
+    assert thousandfold("1e-400") == 1
+    assert thousandfold("-1e-400") == 0
+    assert thousandfold("-0.0009") == 0
+    assert thousandfold("-0.0011") == -1
+    assert thousandfold("-2.5") == -2500
+    assert thousandfold("9223372036854775") == 9223372036854775000
+    assert thousandfold("9223372036854775.807") == std.i64.MAX
+    assert thousandfold("9223372036854776") == std.i64.MAX
+    assert thousandfold("1e4000") == std.i64.MAX
+    assert thousandfold("-inf") == std.i64.MIN
+}

@@ -14,16 +14,26 @@ pub struct Table {
     width: u64
 }
 
+/// How many bytes `fill` takes at most, for strings of `n` and `m` bytes.
+pub fn Table.size(n: u64, m: u64, keep: bool) -> u64 {
+    let rows = if keep { n + 1 } else { 1 }
+    let masks = if n < 256 { n + 1 } else { 257 }
+    (rows + masks).saturating_mul((m + 63) / 64 * 8)
+}
+
 /// The table of `a` and `b`, neither of them empty. With `keep` off it only has the last row, which
 /// is enough for `length`.
 @overflow(wrap)
 pub fn Table.fill(a: [u8], b: [u8], keep: bool) -> Table {
     let words = (b.len() + 63) / 64
-    // For each byte that is in `b`, where it is. The first row is for all others.
+    // For each byte that is in both, where it is in `b`. The first row is for all others.
     let which: [u64; 256] = [0; 256]
+    let wanted: [bool; 256] = [false; 256]
+    for c in a { wanted[c.to_u64()] = true }
     let masks: Vec<u64> = Vec.filled(words, 0)
     for j in 0..b.len() {
         let c = b[j].to_u64()
+        if !wanted[c] { continue }
         if which[c] == 0 {
             which[c] = masks.len()
             for _ in 0..words { masks.push(0) }
