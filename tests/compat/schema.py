@@ -670,7 +670,7 @@ def _auto_cases_for_command(name, doc, tokens, fam):
             cases.append(mk([st], f"error-{len(cases)}"))
         return cases
 
-    cases.append(mk(basic_steps, "basic"))
+    cases.append(mk(basic_steps, "basic", cleanup=cleanup))
 
     # 2) options/alternatives/conflict/order/case case
     if name not in NO_AUTO_OPTIONS:

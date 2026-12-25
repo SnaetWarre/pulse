@@ -200,9 +200,9 @@ test "rename and renamenx keep values, expiry and flags" {
     expect(mut db, rq(["BLESS", "GET", "e2"]), 1000, b"*1\r\n$8\r\nNO-EVICT\r\n")
     // Renaming a list moves its pool slot unchanged.
     expect(mut db, rq(["RPUSH", "l", "a", "b"]), 1000, b":2\r\n")
-    let f = db.look(b"l", .List, 1000)? ?? return
+    let .Some(f) = db.look(b"l", .List, 1000)? else { assert false; return }
     expect(mut db, rq(["RENAME", "l", "l2"]), 1000, b"+OK\r\n")
-    let g = db.look(b"l2", .List, 1000)? ?? return
+    let .Some(g) = db.look(b"l2", .List, 1000)? else { assert false; return }
     assert g.id == f.id
     expect(mut db, rq(["LRANGE", "l2", "0", "-1"]), 1000, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")
 }
@@ -233,9 +233,9 @@ test "copy duplicates values across databases and keeps expiry" {
     assert std.bytes.eq(send(mut ctx, mut ses, rq(["SELECT", "0"]), 1000).view_of(), b"+OK\r\n")
     // A copied list is independent from its source.
     let _ = send(mut ctx, mut ses, rq(["RPUSH", "l", "a", "b"]), 1000)
-    let id1 = ctx.db.look(b"l", .List, 1000)? ?? return
+    let .Some(id1) = ctx.db.look(b"l", .List, 1000)? else { assert false; return }
     let _ = send(mut ctx, mut ses, rq(["COPY", "l", "l2"]), 1000)
-    let id2 = ctx.db.look(b"l2", .List, 1000)? ?? return
+    let .Some(id2) = ctx.db.look(b"l2", .List, 1000)? else { assert false; return }
     assert id1.id != id2.id
     let _ = send(mut ctx, mut ses, rq(["LPUSH", "l", "c"]), 1000)
     assert std.bytes.eq(send(mut ctx, mut ses, rq(["LRANGE", "l2", "0", "-1"]), 1000).view_of(), b"*2\r\n$1\r\na\r\n$1\r\nb\r\n")

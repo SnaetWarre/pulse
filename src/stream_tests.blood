@@ -1988,7 +1988,7 @@ test "nacked release and claim stay ordered and fast" {
 test "one entry with 100000 distinct fields is linear" {
     let s = fresh()
     let n: u64 = 100000
-    let names: Vec<u8> = Vec.with_capacity(n * 4)
+    let names: Vec<u8> = Vec.with_capacity(n * 8)
     let i: u64 = 0
     while i < n {
         names.push_u64_le(i)
@@ -1998,17 +1998,17 @@ test "one entry with 100000 distinct fields is linear" {
     let fs: Vec<FieldArg> = []
     i = 0
     while i < n {
-        fs.push(fa(nv[i * 4..i * 4 + 4], b"v"))
+        fs.push(fa(nv[i * 8..i * 8 + 8], b"v"))
         i += 1
     }
     let id = s.add(.Explicit { id: Id { ms: 1, seq: 0 } }, fs.view_of(), AddOpts.new(), 0)?
     assert s.len() == 1
-    let v = s.entry(id) ?? return
+    let .Some(v) = s.entry(id) else { assert false; return }
     assert v.field_count() == n
     let count: u64 = 0
     v.for_each_field(|name: [u8], value: [u8]| {
-        assert name.len() == 4
-        assert name.eq(nv[count * 4..count * 4 + 4])
+        assert name.len() == 8
+        assert name.eq(nv[count * 8..count * 8 + 8])
         assert value.eq(b"v")
         count += 1
     })

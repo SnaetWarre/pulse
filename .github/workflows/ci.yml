@@ -73,6 +73,7 @@ jobs:
         with:
           name: pulse
       - run: chmod +x pulse
+      - run: python3 tests/compat/selftest.py
       - name: Compare with Redis 8.12.2
         run: >
           python3 tests/compat/run.py --pulse ./pulse --score --expected tests/compat/expected_failures.txt

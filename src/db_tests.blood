@@ -784,7 +784,7 @@ test "rename move swap keep pool positions and copy is independent" {
     let _ = db.push(b"l", b"a", false, 1000)?
     let _ = db.push(b"l", b"b", false, 1000)?
     assert Db.rename_key(mut db, b"l", b"l2", 1000) == .Renamed
-    let g = db.look(b"l2", .List, 1000)? ?? return
+    let .Some(g) = db.look(b"l2", .List, 1000)? else { assert false; return }
     assert g.id == id
     assert db.lists.at[id].items.len() == 2u64
     assert db.set_expiry(b"l2", 5000, 1000)
@@ -794,7 +794,7 @@ test "rename move swap keep pool positions and copy is independent" {
     assert db.move_key(b"l2", 1, 1000) == .Moved
     assert db.expiry(b"l2", 1000) is .None
     assert db.use_db(1)
-    let h = db.look(b"l2", .List, 1000)? ?? return
+    let .Some(h) = db.look(b"l2", .List, 1000)? else { assert false; return }
     assert h.id == id
     assert db.expiry(b"l2", 1000) == .Some(5000)
     assert db.key_flags(b"l2", 1000) == .Some(KEY_NO_EVICT)
@@ -811,7 +811,7 @@ test "rename move swap keep pool positions and copy is independent" {
     assert db.swap_db(0, 1)
     assert db.find(b"l2", 1000) is .Some(_)
     assert db.use_db(1)
-    let back = db.look(b"l2", .List, 1000)? ?? return
+    let .Some(back) = db.look(b"l2", .List, 1000)? else { assert false; return }
     assert back.id == id
     // COPY duplicates the list and its flags, but uses another pool slot.
     assert db.use_db(0)
@@ -834,10 +834,10 @@ test "rename move swap keep pool positions and copy is independent" {
     let lsrc = db.make(b"cl", .List, 1000)?
     let _ = db.push(b"cl", b"x", false, 1000)?
     assert db.copy_key(b"cl", b"cl2", 0, false, 1000) == .Copied
-    let fl2 = db.look(b"cl2", .List, 1000)? ?? return
+    let .Some(fl2) = db.look(b"cl2", .List, 1000)? else { assert false; return }
     assert fl2.id != lsrc.id
     let _ = db.pop(b"cl", false, 1000)?
-    let c2 = db.look(b"cl2", .List, 1000)? ?? return
+    let .Some(c2) = db.look(b"cl2", .List, 1000)? else { assert false; return }
     assert db.lists.at[c2.id].items.len() == 1u64
 }
 
@@ -914,7 +914,7 @@ test "copy duplicates set, sorted set and stream values" {
     let _ = db.hashes.at[fs.id].map.set(b"a", b"")
     db.hashes.at[fs.id].ints = false
     assert db.copy_key(b"s", b"s2", 0, false, 1000) == .Copied
-    let fs2 = db.look(b"s2", .Set, 1000)? ?? return
+    let .Some(fs2) = db.look(b"s2", .Set, 1000)? else { assert false; return }
     assert fs2.id != fs.id
     assert db.hashes.at[fs2.id].map.contains(b"a")
     assert !db.hashes.at[fs2.id].ints
@@ -927,7 +927,7 @@ test "copy duplicates set, sorted set and stream values" {
     db.zsets.at[fz.id].order.insert(1.0, b"m")
     db.zsets.at[fz.id].big = true
     assert db.copy_key(b"z", b"z2", 0, false, 1000) == .Copied
-    let fz2 = db.look(b"z2", .ZSet, 1000)? ?? return
+    let .Some(fz2) = db.look(b"z2", .ZSet, 1000)? else { assert false; return }
     assert fz2.id != fz.id
     assert db.zsets.at[fz2.id].order.len() == 1u64
     assert db.zsets.at[fz2.id].scores.contains(b"m")
@@ -944,7 +944,7 @@ test "copy duplicates set, sorted set and stream values" {
     db.streams.at[fst.id].group_create(b"g", pulse.stream.Id.new(0u64, 0u64), .None)?
     assert db.streams.at[fst.id].group_createconsumer(b"g", b"c", 1000)?
     assert db.copy_key(b"st", b"st2", 0, false, 1000) == .Copied
-    let fst2 = db.look(b"st2", .Stream, 1000)? ?? return
+    let .Some(fst2) = db.look(b"st2", .Stream, 1000)? else { assert false; return }
     assert fst2.id != fst.id
     assert pulse.stream.Stream.len(db.streams.at[fst2.id]) == 1u64
     assert db.streams.at[fst2.id].group_exists(b"g")
@@ -955,6 +955,6 @@ test "copy duplicates set, sorted set and stream values" {
     )?
     assert pulse.stream.Stream.len(db.streams.at[fst.id]) == 2u64
     assert pulse.stream.Stream.len(db.streams.at[fst2.id]) == 1u64
-    let ev = db.streams.at[fst2.id].entry(pulse.stream.Id.new(1u64, 1u64)) ?? return
+    let .Some(ev) = db.streams.at[fst2.id].entry(pulse.stream.Id.new(1u64, 1u64)) else { assert false; return }
     assert ev.field_count() == 1u64
 }

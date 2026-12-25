@@ -325,10 +325,6 @@ priv fn around(center: Point, lat_half: f64, lon_half: f64) -> Rect {
     Rect { min_lon: from, max_lon: to, min_lat: if low < LAT_MIN { LAT_MIN } else { low }, max_lat: if high > LAT_MAX { LAT_MAX } else { high } }
 }
 
-pub fn in_radius(p: Point, center: Point, radius_m: f64, unit: Unit) -> bool {
-    distance(center, p) <= radius_m * unit_factor(unit)
-}
-
 /// Reference BYBOX membership: a latitude arc check plus a same-latitude parallel arc check
 /// for longitude.
 pub fn in_box(p: Point, center: Point, w: f64, h: f64) -> bool {

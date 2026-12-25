@@ -1678,8 +1678,8 @@ def legacy_payload(rng, typ, idx):
                 items.append(rng.choice([0, 1, 12, 123, -1, -128, 300, -5000, 70000, -100000, 2**40]))
             else:
                 items.append(rand_val(rng))
-        if idx % 30 == 0:
-            items.append(b"z" * 5000)
+        if idx % 30 == 5:
+            items.insert(0, b"z" * 5000)
         body = b"\x0a" + rdb_rawstr(make_ziplist(items))
         kind = "list"
     elif typ == 11:
@@ -2001,7 +2001,6 @@ def main():
         ap.error("bits needs --pulse")
 
     redis_server = args.redis_server or find_program("redis-server", ("REDIS_SERVER", "REDIS8"))
-    blood = args.blood or find_program("blood", ("BLOOD",))
     tmpdir = tempfile.mkdtemp(prefix="pulse-codec-diff.")
     servers = ServerManager(redis_server, tmpdir)
     results = Results()
@@ -2010,7 +2009,7 @@ def main():
         if args.tool:
             tool_path = args.tool
         else:
-            tool_path = build_tool(blood, tmpdir)
+            tool_path = build_tool(args.blood or find_program("blood", ("BLOOD",)), tmpdir)
         tool = Tool(tool_path)
         port, main_dir, main_proc = servers.start()
         r = Redis(port)
