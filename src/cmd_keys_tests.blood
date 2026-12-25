@@ -62,11 +62,6 @@ priv fn send(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, req: [u8], now:
     out.into_vec()
 }
 
-priv fn expect_s(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, args: [str], now: i64, want: [u8]) needs { std.test.Asserts } {
-    let got = send(mut ctx, mut ses, rq(args), now)
-    assert std.bytes.eq(got.view_of(), want)
-}
-
 test "keys matches glob classes ranges escapes and avoids exponential backtracking" {
     let db = new_db()
     let names: Vec<Vec<u8>> = [
@@ -217,7 +212,7 @@ test "copy duplicates values across databases and keeps expiry" {
     let ctx = pulse.cmd.lend(mut db, 1000)
     let ses = pulse.ctx.Session.new()
     ses.db = ctx.db.active
-    expect_s(mut ctx, mut ses, ["SET", "src", "v", "EX", "100"], 1000, b"+OK\r\n")
+    assert std.bytes.eq(send(mut ctx, mut ses, rq(["SET", "src", "v", "EX", "100"]), 1000).view_of(), b"+OK\r\n")
     let _ = send(mut ctx, mut ses, rq(["BLESS", "SET", "src", "NO-EVICT"]), 1000)
     assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "dst"]), 1000).view_of(), b":1\r\n")
     assert std.bytes.eq(send(mut ctx, mut ses, rq(["COPY", "src", "dst"]), 1000).view_of(), b":0\r\n")
@@ -469,25 +464,9 @@ test "keyspace commands emit events and journal replayable forms" {
 
 /// Runs `line`, whose words are the arguments (`""` is an empty one), and checks the raw reply.
 priv fn says(mut db: pulse.db.Db, line: str, want: [u8]) needs { std.test.Asserts } {
-    let req = std.bytes.Bytes.new()
     let words: Vec<str> = []
     for w in line.split(" ") { words.push(if w == "\"\"" { "" } else { w.clone() }) }
-    req.push_byte('*')
-    req.push_u64(words.len())
-    req.push_str("\r\n")
-    for w in words {
-        req.push_byte('$')
-        req.push_u64(w.len())
-        req.push_str("\r\n")
-        req.push_str(w)
-        req.push_str("\r\n")
-    }
-    let p = pulse.resp.Parser.new()
-    assert p.next(req.view_of()) is .Ready
-    let out = std.bytes.Bytes.new()
-    let _ = pulse.cmd.exec(mut db, p, req.view_of(), 1000, mut out)
-    p.finish()
-    assert std.bytes.eq(out.view_of(), want)
+    expect(mut db, rq(words), 1000, want)
 }
 
 test "sort orders by number, by text and by other keys" {

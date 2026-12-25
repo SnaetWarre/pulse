@@ -121,13 +121,7 @@ fn score_to_bits(score: f64) -> u64 {
         }
     } else {
         if score < two64 {
-            let y = score - two63
-            if y < two63 {
-                let s = y.to_i64().to_u64()
-                s.wrapping_add(0x8000_0000_0000_0000u64)
-            } else {
-                0u64
-            }
+            (score - two63).to_i64().to_u64().wrapping_add(0x8000_0000_0000_0000u64)
         } else {
             0u64
         }
@@ -140,15 +134,7 @@ pub fn decode_score(score: f64) -> Point {
 
 /// Haversine distance in meters between two points.
 pub fn distance(a: Point, b: Point) -> f64 {
-    let lat1r = a.lat * DEG2RAD
-    let lon1r = a.lon * DEG2RAD
-    let lat2r = b.lat * DEG2RAD
-    let lon2r = b.lon * DEG2RAD
-    let u = std.f64.sin((lat2r - lat1r) / 2.0f64)
-    let v = std.f64.sin((lon2r - lon1r) / 2.0f64)
-    let t = u * u + std.f64.cos(lat1r) * std.f64.cos(lat2r) * v * v
-    let s = if t < 0.0f64 { 0.0f64 } else { t.sqrt() }
-    2.0f64 * EARTH_RADIUS * std.f64.asin(if s > 1.0f64 { 1.0f64 } else { s })
+    Center.new(a).distance(b)
 }
 
 /// A point that many distances are measured from.
@@ -278,10 +264,6 @@ pub fn push_coord(mut out: str, v: f64) {
     pulse.num.push_double(mut out, v)
 }
 
-pub fn distance_between(center: Point, p: Point, unit: Unit) -> f64 {
-    distance(center, p) / unit_factor(unit)
-}
-
 priv fn geohash_string_from_point(p: Point) -> str {
     let lat_off = ((p.lat + 90.0f64) / 180.0f64 * GRID).to_u32()
     let lon_off = ((p.lon + 180.0f64) / 360.0f64 * GRID).to_u32()
@@ -313,8 +295,8 @@ pub fn geohash_lonlat(lon: f64, lat: f64) -> str {
 }
 
 /// The rectangle around a circle. Its longitudes may pass 180 degrees, and it is a little too large.
-pub fn radius_rect(center: Point, radius: f64, unit: Unit) -> Rect {
-    let delta = radius * unit_factor(unit) / EARTH_RADIUS
+pub fn radius_rect(center: Point, radius: f64) -> Rect {
+    let delta = radius / EARTH_RADIUS
     let sin_d = std.f64.sin(delta)
     let cos_lat = std.f64.cos(center.lat * DEG2RAD)
     // A circle around a pole, or of a quarter of the globe, may touch every longitude.
@@ -323,9 +305,9 @@ pub fn radius_rect(center: Point, radius: f64, unit: Unit) -> Rect {
 }
 
 /// The rectangle around a box, like `radius_rect`. The width is measured at each latitude.
-pub fn box_rect(center: Point, width: f64, height: f64, unit: Unit) -> Rect {
-    let lat_half = height * unit_factor(unit) / 2.0f64 / EARTH_RADIUS * RAD2DEG
-    let quarter = width * unit_factor(unit) / 4.0f64 / EARTH_RADIUS
+pub fn box_rect(center: Point, width: f64, height: f64) -> Rect {
+    let lat_half = height / 2.0f64 / EARTH_RADIUS * RAD2DEG
+    let quarter = width / 4.0f64 / EARTH_RADIUS
     // The box covers most degrees where it is nearest to a pole.
     let top = std.f64.abs(center.lat) + lat_half
     let cos_lat = if top >= LAT_MAX { std.f64.cos(LAT_MAX * DEG2RAD) } else { std.f64.cos(top * DEG2RAD) }
@@ -349,9 +331,7 @@ pub fn in_radius(p: Point, center: Point, radius_m: f64, unit: Unit) -> bool {
 
 /// Reference BYBOX membership: a latitude arc check plus a same-latitude parallel arc check
 /// for longitude.
-pub fn in_box(p: Point, center: Point, width_m: f64, height_m: f64, unit: Unit) -> bool {
-    let w = width_m * unit_factor(unit)
-    let h = height_m * unit_factor(unit)
+pub fn in_box(p: Point, center: Point, w: f64, h: f64) -> bool {
     if EARTH_RADIUS * std.f64.abs(p.lat * DEG2RAD - center.lat * DEG2RAD) > h / 2.0f64 { return false }
     let a = Point { lon: center.lon, lat: p.lat }
     let b = Point { lon: p.lon, lat: p.lat }

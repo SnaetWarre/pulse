@@ -212,7 +212,7 @@ test "lset and linsert touch only their own position" {
 
 test "lrem against a plain list" {
     let r: u64 = 99
-    for round in 0..400u64 {
+    for _ in 0..400u64 {
         let db = new_db()
         let model: Vec<str> = []
         let push: Vec<str> = ["RPUSH", "l"]
@@ -237,6 +237,5 @@ test "lrem against a plain list" {
         want.push_str("*${n - gone}\r\n")
         for j in 0..n { if keep[j] { pulse.resp.bulk_str(mut want, model[j]) } }
         expect(mut db, rq(["LRANGE", "l", "0", "-1"]), 10, want.view_of())
-        assert round < 400
     }
 }

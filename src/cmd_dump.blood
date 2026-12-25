@@ -82,7 +82,7 @@ pub fn write_key(mut ctx: pulse.ctx.Ctx, k: [u8], now: i64, mut out: Vec<u8>) ->
                 for _ in 0..n {
                     let (score, member) = c.prev(z.order) ?? break
                     pulse.rdb.write_string(mut out, member)
-                    pulse.rdb.push_u64_le(mut out, score.to_bits())
+                    out.push_u64_le(score.to_bits())
                 }
             } else {
                 let lp = pulse.rdb.lp_new()

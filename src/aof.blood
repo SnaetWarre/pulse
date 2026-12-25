@@ -24,10 +24,6 @@ const JOURNAL_CAP: u64 = 1_048_576
 /// sends can get much longer: APPEND makes values larger than any request, and popping them logs them.
 const MAX_LOGGED: u64 = 4_294_967_295
 
-priv fn named(e: std.sys.IoError, path: str) -> std.sys.IoError {
-    e.with_path(path)
-}
-
 priv fn truncate_quiet(fd: std.os.Fd, len: u64) needs { std.sys.Fs } {
     try {
         std.sys.Fs.truncate(fd, len)?
@@ -82,12 +78,12 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
                         try {
                             std.sys.Fs.truncate(fd, start)?
                         } catch {
-                            e => fail named(e, path)
+                            e => fail e.with_path(path)
                         }
                         try {
                             std.sys.Fs.sync(fd, .Ordered)?
                         } catch {
-                            e => fail named(e, path)
+                            e => fail e.with_path(path)
                         }
                     }
                     return dropped
@@ -95,7 +91,7 @@ priv fn replay_into(fd: std.os.Fd, path: str, mut ctx: pulse.ctx.Ctx) -> u64 nee
                 let n: u64 = try {
                     std.sys.Fs.read_at(fd, end, CHUNK, mut buf)?
                 } catch {
-                    e => fail named(e, path)
+                    e => fail e.with_path(path)
                 }
                 if n == 0 { eof = true }
                 end = end + n
@@ -112,12 +108,12 @@ pub fn Aof.open(path: str, mut db: pulse.db.Db) -> (Aof, u64) needs { std.sys.Fs
     try {
         std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
     } catch {
-        e => fail named(e, path)
+        e => fail e.with_path(path)
     }
     let size: u64 = try {
         std.sys.Fs.size(fd)?
     } catch {
-        e => fail named(e, path)
+        e => fail e.with_path(path)
     }
     if size == 0 {
         // Without this, a power cut could lose the name of a file just created. Syncing a directory
@@ -125,14 +121,14 @@ pub fn Aof.open(path: str, mut db: pulse.db.Db) -> (Aof, u64) needs { std.sys.Fs
         try {
             std.sys.Fs.sync_dir_os(std.path.OsPath.from_bytes(std.path.OsPath.from_str(path).parent() ?? b""))?
         } catch {
-            e => if e.kind is .Denied {} else { fail named(e, path) }
+            e => if e.kind is .Denied {} else { fail e.with_path(path) }
         }
     }
     let dropped: u64 = replay(fd, path, mut db)?
     let end: u64 = try {
         std.sys.Fs.size(fd)?
     } catch {
-        e => fail named(e, path)
+        e => fail e.with_path(path)
     }
     (Aof { fd: move fd, dirty: false, path: path.clone(), end: end }, dropped)
 }
@@ -148,7 +144,7 @@ pub fn Aof.append(mut a: Aof, mut db: pulse.db.Db) needs { std.sys.Fs } fails { 
     } catch {
         e => {
             truncate_quiet(a.fd, at)
-            fail named(e, a.path)
+            fail e.with_path(a.path)
         }
     }
     a.end = at + written
@@ -166,7 +162,7 @@ pub fn Aof.sync(mut a: Aof) needs { std.sys.Fs } fails { std.sys.IoError } {
     try {
         std.sys.Fs.sync(a.fd, .Ordered)?
     } catch {
-        e => fail named(e, a.path)
+        e => fail e.with_path(a.path)
     }
     a.dirty = false
 }
