@@ -46,7 +46,7 @@ def build():
         cmd("SET", "str", "v"),
         cmd("PFMERGE", "dst2", "str"),
         cmd("PFADD", "str", "a"),
-        cmd("PFSELFTEST"),
+        cmd("PFSELFTEST", timeout=4),  # Redis takes 0.5 s, or more on a busy machine.
         cmd("PFSELFTEST", "extra"),
         cmd("PFDEBUG", "GETREG", "a"),
         cmd("PFDEBUG", "ENCODING", "a"),

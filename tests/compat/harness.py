@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import errno
 import os
+import random
 import re
 import shutil
 import signal
@@ -21,7 +22,6 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-EXCLUDED_PORTS = set(range(6379, 6391))
 _PROCESS_LOCK = threading.Lock()
 ACTIVE_SERVERS = set()
 
@@ -342,15 +342,24 @@ def open_client(host, port, resp_ver=2, timeout=2.0, side="target"):
     return c
 
 
+_PORTS_USED = set()
+_PORTS_LOCK = threading.Lock()
+
+
 def free_port():
-    for _ in range(500):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        finally:
-            s.close()
-        if port not in EXCLUDED_PORTS:
+    # Linux gives ports from 32768 up to outgoing connections, so one of those can be taken
+    # again before the server binds it. Two workers never get the same port either.
+    with _PORTS_LOCK:
+        for _ in range(500):
+            port = random.randrange(10000, 32768)
+            if port in _PORTS_USED:
+                continue
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                try:
+                    s.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+            _PORTS_USED.add(port)
             return port
     raise RuntimeError("could not find a free port")
 

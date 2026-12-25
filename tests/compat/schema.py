@@ -618,8 +618,19 @@ def _auto_cases_for_command(name, doc, tokens, fam):
     # 1) basic case
     basic_steps = []
     cleanup = []
+    if name == "info":
+        # Else it shows the errors and the keys in other databases of cases that ran before, and
+        # which commands were slow because the machine was busy.
+        basic_steps += [cmd("CONFIG", "SET", "slowlog-log-slower-than", "-1"),
+                        cmd("FLUSHALL"), cmd("CONFIG", "RESETSTAT")]
+        cleanup.append(("CONFIG", "SET", "slowlog-log-slower-than", "10000"))
+    if name in ("slowlog|get", "slowlog|len"):
+        # Else it shows commands of cases before that were slow because the machine was busy.
+        basic_steps.append(cmd("SLOWLOG", "RESET"))
     min_cmp = DYNAMIC_BASIC.get(name)
-    basic_steps.append(cmd(*_to_args(render(f"{name}b0")), cmp=min_cmp))
+    # Redis takes 0.5 s for PFSELFTEST, or more on a busy machine.
+    basic_steps.append(cmd(*_to_args(render(f"{name}b0")), cmp=min_cmp,
+                           timeout=4 if name == "pfselftest" else None))
     if has_tokens_or_args:
         low_items = render(f"{name}l", lower_tokens=True)
         basic_steps.append(cmd(*_to_args(low_items), cmp=min_cmp))

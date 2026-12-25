@@ -372,7 +372,9 @@ priv fn find(ctx: pulse.ctx.Ctx, ids: Vec<u32>, op: Op, limit: u64) -> Vec<Pick>
     for w in 0..walk.len() {
         let id = walk[w]
         let d = ctx.db.hashes.at[id].map
-        for i in 0..d.len() {
+        let order = pulse.cmd.Scatter.over(if limit == std.u64.MAX { 0u64 } else { d.len() })
+        for turn in 0..d.len() {
+            let i = order.at(turn)
             if op == .Diff && taken.len() == 0u64 && steps >= patience && probe.len() > 0u64 { taken = marked(ctx, id, probe) }
             if taken.len() > 0u64 && taken[i] { continue }
             let m = d.at(i).0

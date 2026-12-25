@@ -1,0 +1,34 @@
+name: Blood
+description: Puts Blood 0.0.21 on PATH and fetches the packages in package.lock
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.blood
+          .blood/pkgs
+        key: blood-0.0.21-ubuntu-24.04-${{ hashFiles('.github/actions/blood/action.yml', 'package.lock') }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        curl -fsSLO https://github.com/anomalyco/blood/raw/d6cd9adce8456e9d58f76d82a2e7a7ff00c560d9/tools/install/install.sh
+        sh install.sh --version 0.0.21
+        rm install.sh
+    - shell: bash
+      run: |
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        # The runner image has Clang 18, but not under the name `clang`.
+        echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
+    # Checks the hashes in package.lock, also of cached packages.
+    - shell: bash
+      run: blood pkg fetch
+    # Saved here and not after the job, so that a failing test doesn't lose it.
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.blood
+          .blood/pkgs
+        key: ${{ steps.cache.outputs.cache-primary-key }}

@@ -52,6 +52,8 @@ def parse_args(argv=None):
                    help="print per-family score and write JSON")
     p.add_argument("--json", default=None,
                    help="path for --score JSON (default: tests/compat/score.json)")
+    p.add_argument("--expected", default=None, metavar="FILE",
+                   help="fail unless exactly the cases listed in FILE fail")
     args = p.parse_args(argv)
     if not args.reference and not args.pulse:
         p.error("--pulse BINARY is required unless --reference is used")
@@ -331,6 +333,20 @@ def main(argv=None):
             json.dump(score, f, indent=2, sort_keys=True)
             f.write("\n")
         print(f"score written to {json_path}")
+
+    if args.expected:
+        with open(args.expected, encoding="utf-8") as f:
+            known = {l.strip() for l in f if l.strip() and l[0] != "#"}
+        expected = {(c.id, rv) for c in selected for rv in resp_modes if c.id in known}
+        failing = {(r.case_id, r.resp) for r in all_results if r.status != "pass"}
+        gone = known - {c.id for c in cases}
+        for case_id, rv in sorted(failing - expected):
+            print(f"NEW FAILURE {case_id} (RESP{rv})")
+        for case_id, rv in sorted(expected - failing):
+            print(f"NOW PASSES {case_id} (RESP{rv}): take it out of {args.expected}")
+        for case_id in sorted(gone):
+            print(f"NO SUCH CASE {case_id}: take it out of {args.expected}")
+        return 0 if failing == expected and not gone else 1
 
     return 0 if failed == 0 else 1
 
