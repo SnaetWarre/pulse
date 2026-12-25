@@ -3478,7 +3478,7 @@ def expiry_sweep(ctx):
         expect_raw(c, ("DBSIZE",), reply_int(5))
         deadline = 5.0
         t0 = time.monotonic()
-        last = initial
+        last = reply_int(5)
         while time.monotonic() - t0 < deadline:
             raw, _ = c.command("DBSIZE")
             last = raw
