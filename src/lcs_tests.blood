@@ -1,0 +1,33 @@
+namespace pulse.lcs
+
+/// Random strings of few different bytes, so that much is in common. Checks every cell.
+test "every cell is as in the plain table" (seed: u64) {
+    let r = seed | 1
+    for round in 0u64..40 {
+        let a = letters(mut r, 1 + round * 3, 2 + round % 5)
+        let b = letters(mut r, 1 + (round * 37) % 200, 2 + round % 5)
+        let wide = b.len() + 1
+        let plain: Vec<u64> = Vec.filled((a.len() + 1) * wide, 0)
+        let t = Table.fill(a, b, true)
+        for i in 1..a.len() + 1 {
+            for j in 1..wide {
+                let (up, left) = (plain[(i - 1) * wide + j], plain[i * wide + j - 1])
+                plain[i * wide + j] = if a[i - 1] == b[j - 1] { plain[(i - 1) * wide + j - 1] + 1 } else if up > left { up } else { left }
+                assert t.steps(i, j) == (plain[i * wide + j] > left)
+            }
+        }
+        assert t.length() == plain[a.len() * wide + b.len()]
+        assert Table.fill(a, b, false).length() == t.length()
+    }
+}
+
+priv fn letters(mut r: u64, n: u64, kinds: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n {
+        r ^= r << 13
+        r ^= r >> 7
+        r ^= r << 17
+        v.push_byte('a' + ((r >> 16) % kinds).to_u8())
+    }
+    v
+}

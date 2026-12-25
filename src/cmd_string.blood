@@ -1155,26 +1155,12 @@ fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
     if cells.saturating_mul(4u64) > max_bulk(ctx) {
         return pulse.cmd.fail_with(mut out, "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len")
     }
-    let stride = m + 1u64
-    let dp: Vec<u32> = Vec.filled(cells, 0u32)
-    let ii: u64 = 1u64
-    while ii <= n {
-        let ai = av[ii - 1u64]
-        let jj: u64 = 1u64
-        while jj <= m {
-            let cur = ii * stride + jj
-            if ai == bv[jj - 1u64] {
-                dp[cur] = dp[cur - stride - 1u64] + 1u32
-            } else {
-                let up = dp[cur - stride]
-                let left = dp[cur - 1u64]
-                dp[cur] = if up >= left { up } else { left }
-            }
-            jj += 1u64
-        }
-        ii += 1u64
+    let table = pulse.lcs.Table.fill(av, bv, !want_len)
+    let lcs_len = table.length()
+    if want_len {
+        pulse.resp.integer(mut out, lcs_len.to_i64())
+        return .Continue
     }
-    let lcs_len = dp[n * stride + m].to_u64()
     let matches: Vec<MatchRun> = []
     let rev: Vec<u8> = Vec.with_capacity(lcs_len)
     let bi = n
@@ -1196,17 +1182,8 @@ fn lcs(mut ctx: pulse.ctx.Ctx, mut ses: pulse.ctx.Session, p: pulse.resp.Parser,
             bj -= 1u64
         } else {
             in_run = false
-            let cur = bi * stride + bj
-            if dp[cur - stride] > dp[cur - 1u64] {
-                bi -= 1u64
-            } else {
-                bj -= 1u64
-            }
+            if table.steps(bi, bj) { bi -= 1u64 } else { bj -= 1u64 }
         }
-    }
-    if want_len {
-        pulse.resp.integer(mut out, lcs_len.to_i64())
-        return .Continue
     }
     if want_idx {
         let kept: u64 = 0u64

@@ -1,0 +1,67 @@
+/// The longest common subsequence of two byte strings, 64 cells of the usual table at a time
+/// (Hyyrö, "Bit-parallel LCS-length computation revisited", 2004).
+///
+/// Next to each other in a row of that table, two lengths are equal or one apart. So one bit is
+/// enough for a cell, and a row of bits follows from the one above it with an addition.
+namespace pulse.lcs
+
+pub struct Table {
+    /// Rows of `words` words, the first for no bytes of `a` at all. Bit `j` of a row is clear when
+    /// byte `j` of `b` makes the subsequence longer.
+    rows: Vec<u64> = []
+    words: u64
+    /// The length of `b`.
+    width: u64
+}
+
+/// The table of `a` and `b`, neither of them empty. With `keep` off it only has the last row, which
+/// is enough for `length`.
+@overflow(wrap)
+pub fn Table.fill(a: [u8], b: [u8], keep: bool) -> Table {
+    let words = (b.len() + 63) / 64
+    // For each byte that is in `b`, where it is. The first row is for all others.
+    let which: [u64; 256] = [0; 256]
+    let masks: Vec<u64> = Vec.filled(words, 0)
+    for j in 0..b.len() {
+        let c = b[j].to_u64()
+        if which[c] == 0 {
+            which[c] = masks.len()
+            for _ in 0..words { masks.push(0) }
+        }
+        masks[which[c] + j / 64] |= 1u64 << (j % 64)
+    }
+    let rows: Vec<u64> = Vec.filled(if keep { (a.len() + 1) * words } else { words }, std.u64.MAX)
+    let from: u64 = 0
+    for i in 0..a.len() {
+        let to = if keep { from + words } else { from }
+        let mask = which[a[i].to_u64()]
+        let carry: u64 = 0
+        for w in 0..words {
+            let v = rows[from + w]
+            let u = v & masks[mask + w]
+            let sum = v + u
+            let all = sum + carry
+            carry = if sum < v || all < sum { 1 } else { 0 }
+            rows[to + w] = all | (v & ~u)
+        }
+        from = to
+    }
+    Table { rows: move rows, words, width: b.len() }
+}
+
+/// How long the subsequence is.
+pub fn Table.length(t: Table) -> u64 {
+    let from = t.rows.len() - t.words
+    let n: u64 = 0
+    for j in 0..t.words {
+        // Past the end of `b` every bit is set.
+        n += (~t.rows[from + j]).popcount()
+    }
+    n
+}
+
+/// Whether the first `i` bytes of `a` and `j` of `b` have a longer subsequence than with `j - 1`.
+@inline(always)
+pub fn Table.steps(t: Table, i: u64, j: u64) -> bool {
+    t.rows[i * t.words + (j - 1) / 64] >> ((j - 1) % 64) & 1 == 0
+}
