@@ -229,6 +229,15 @@ priv fn set_expiry_at(mut d: Wide, i: u64, expire_ms: i64) {
     trim_due(mut d)
 }
 
+/// Frees the last `n` entries of a dict that nobody uses any more. It must not be used after this.
+pub fn Wide.free_some(mut d: Wide, n: u64) {
+    d.slots = []
+    d.volatile = 0
+    drop_expiries(mut d)
+    let len = d.entries.len()
+    d.entries.truncate(if len > n { len - n } else { 0 })
+}
+
 /// Frees the expiry storage once no entry expires.
 priv fn drop_expiries(mut d: Wide) {
     d.expiries = []

@@ -21,6 +21,9 @@ priv struct Limits {
     behind: u64 = 33_554_432
 }
 priv const SWEEP_NS: u64 = 100_000_000
+/// How soon the next sweep comes when the last one could not finish, and how many keys one removes.
+priv const SWEEP_AGAIN_NS: u64 = 10_000_000
+priv const SWEEP_KEYS: u64 = 5000
 priv const SYNC_NS: u64 = 1_000_000_000
 
 @derive(Copy, Eq)
@@ -203,7 +206,7 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
     let stopped = false
 
     while true {
-        let base_timeout: Option<u64> = if ctx.evicting { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now()) }
+        let base_timeout: Option<u64> = if ctx.evicting || ctx.db.wasting() { .Some(0) } else { next_timeout(aof.is_some(), if ctx.db.expiring() { 1u64 } else { 0u64 }, !listener_watched, next_sweep, next_sync, std.sys.Clock.now()) }
         let timeout = if ctx.next_wake() != 0 {
             let wall_now_ms = std.sys.Clock.wall().ns / 1_000_000
             cap_blocked_timeout(base_timeout, ctx, wall_now_ms)
@@ -221,14 +224,15 @@ priv fn serve(cfg: pulse.config.Start) needs { std.sys.Net, std.sys.Poll, std.sy
         if ctx.evicting || now_ns >= next_sweep { ctx.tend_memory() }
         if now_ns >= next_sweep {
             ctx.process.refresh()
-            if ctx.pause_until_ms == 0 && ctx.sweeping { ctx.db.tend(now_ms, 20000) }
-            next_sweep = advance(next_sweep, now_ns, SWEEP_NS)
+            let behind = ctx.pause_until_ms == 0 && ctx.sweeping && ctx.db.tend(now_ms, SWEEP_KEYS)
+            next_sweep = if behind { now_ns + SWEEP_AGAIN_NS } else { advance(next_sweep, now_ns, SWEEP_NS) }
             if !listener_watched {
                 std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
                 listener_watched = true
             }
         }
 
+        if ctx.db.wasting() { ctx.db.free_some() }
         serve_timeouts(mut ctx, mut conns, mut send_list, now_ms, lim)
         for i in 0..ready.len() {
             let ev = ready[i]

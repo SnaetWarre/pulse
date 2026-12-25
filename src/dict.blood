@@ -238,6 +238,11 @@ pub fn Dict.value_mut(mut d: Dict, k: [u8]) -> Option<[u8]> from { d } {
 /// Removes every entry and frees the storage; the key stays.
 pub fn Dict.clear(mut d: Dict) { d = Dict.new(d.key) }
 
+/// Frees the last `n` entries of a dict that nobody uses any more. It must not be used after this.
+pub fn Dict.free_some(mut d: Dict, n: u64) {
+    if is_wide(d) { d.wide[0].free_some(n) } else { d.clear() }
+}
+
 /// Makes room for `additional` more entries.
 pub fn Dict.reserve(mut d: Dict, additional: u64) {
     if additional == 0 { return }
