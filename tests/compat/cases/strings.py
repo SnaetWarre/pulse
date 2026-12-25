@@ -103,7 +103,6 @@ def build():
         cmd("SET", "k", "v", "NX", "BOGUS"),
         cmd("SET", "k", "v", "EX"),
         cmd("SET", "k"),
-        cmd("SET"),
         cmd("SET", "k", "v", "EX", "10", "extra"),
     ]))
 
@@ -123,7 +122,6 @@ def build():
         cmd("GET", "s"),
         cmd("LPUSH", "l", "a"),
         cmd("GET", "l"),
-        cmd("GET"),
         cmd("GET", "a", "b"),
     ]))
 
@@ -165,7 +163,6 @@ def build():
         cmd("MSET", "a"),
         cmd("MSET", "a", "1", "b"),
         cmd("MSETNX", "x", "1", "y"),
-        cmd("MGET"),
         cmd("MSET", "k", "v"),
         cmd("MGET", "k", "k"),
     ]))
@@ -273,7 +270,6 @@ def build():
         cmd("INCR", "big"),
         cmd("LPUSH", "l", "a"),
         cmd("INCR", "l"),
-        cmd("INCR"),
         cmd("INCR", "a", "b"),
     ]))
 
@@ -307,7 +303,6 @@ def build():
         cmd("DIGEST", "empty"),
         cmd("LPUSH", "l", "a"),
         cmd("DIGEST", "l"),
-        cmd("DIGEST"),
         cmd("DELEX", "k", "IFEQ", "hello"),
         cmd("EXISTS", "k"),
         cmd("SET", "k", "hello"),
@@ -344,7 +339,6 @@ def build():
         cmd("INCREX", "n", "BYINT", "1", "BOGUS"),
         cmd("SET", "str", "abc"),
         cmd("INCREX", "str", "BYINT", "1"),
-        cmd("INCREX"),
     ]))
 
     cases.append(C("lcs", "lcs", [

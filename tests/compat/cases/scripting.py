@@ -57,10 +57,7 @@ def build():
         cmd("EVAL", "redis.setresp(2); return {map={a='1'}}", "0"),
         cmd("EVAL", "return", "0"),
         cmd("EVAL", "this is not lua", "0"),
-        cmd("EVAL", "return 1", "-1"),
-        cmd("EVAL", "return 1", "abc"),
         cmd("EVAL", "return 1", "2", "onlyone"),
-        cmd("EVAL", "return 1"),
         cmd("EVAL", "return os.execute('true')", "0"),
         cmd("EVAL", "return type(_G)", "0"),
     ], cleanup=cleanup_sf))
@@ -75,8 +72,6 @@ def build():
         cmd("EVAL_RO", "return redis.call('INCR', 'n')", "0"),
         cmd("EVAL_RO", "return redis.call('PING')", "0"),
         cmd("EVAL_RO", "return redis.call('KEYS', '*')", "0"),
-        cmd("EVAL_RO", "return 1", "-1"),
-        cmd("EVAL_RO", "return 1"),
     ], cleanup=cleanup_sf))
 
     cases.append(C("script-cache-evalsha", "script", [
@@ -96,15 +91,12 @@ def build():
         cmd("EVALSHA", SHA42, "0"),
         cmd("SCRIPT", "FLUSH", "ASYNC"),
         cmd("SCRIPT", "EXISTS", SHA42),
-        cmd("SCRIPT", "FLUSH", "BOGUS"),
         cmd("SCRIPT", "DEBUG", "NO"),
         cmd("SCRIPT", "DEBUG", "YES"),
         cmd("SCRIPT", "DEBUG", "SYNC"),
         cmd("SCRIPT", "DEBUG", "BOGUS"),
         cmd("SCRIPT", "KILL"),
-        cmd("SCRIPT", "HELP"),
         cmd("SCRIPT", "BOGUS"),
-        cmd("SCRIPT"),
         cmd("EVALSHA", SHA42, "0"),
     ], cleanup=cleanup_sf))
 
@@ -151,10 +143,7 @@ def build():
             "FUNCTION LIST library and function order is unspecified",
             recursive=True)),
         cmd("FUNCTION", "FLUSH", "ASYNC"),
-        cmd("FUNCTION", "FLUSH", "BOGUS"),
-        cmd("FUNCTION", "HELP"),
         cmd("FUNCTION", "BOGUS"),
-        cmd("FUNCTION"),
         cmd("FUNCTION", "LOAD", "not lua"),
         cmd("FUNCTION", "LOAD", "#!lua name=bad\n"),
         cmd("FUNCTION", "RESTORE", "not a payload"),

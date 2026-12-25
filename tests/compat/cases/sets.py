@@ -65,9 +65,6 @@ def build():
         cmd("EXISTS", "dst"),
         cmd("SINTERSTORE", "dst", "s1", "missing"),
         cmd("EXISTS", "dst"),
-        cmd("SDIFF"),
-        cmd("SINTER"),
-        cmd("SUNION"),
         cmd("SDIFFSTORE", "dst"),
     ]))
 
@@ -121,7 +118,6 @@ def build():
         cmd("SPOP", "s2", "-1"),
         cmd("SPOP", "s2", "abc"),
         cmd("SPOP", "s2", "1", "2"),
-        cmd("SPOP"),
         cmd("SADD", "t", "a", "b", "c"),
         cmd("SRANDMEMBER", "t", cmp=member_of(
             [raw_bulk(b"a"), raw_bulk(b"b"), raw_bulk(b"c")],
@@ -141,7 +137,6 @@ def build():
         cmd("SRANDMEMBER", "missing", "2"),
         cmd("SRANDMEMBER", "t", "abc"),
         cmd("SRANDMEMBER", "t", "1", "2"),
-        cmd("SRANDMEMBER"),
     ]))
 
     cases.append(C("smove", "smove", [

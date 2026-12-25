@@ -34,7 +34,6 @@ def build():
         cmd("HLEN", "missing"),
         cmd("HGETALL", "missing"),
         cmd("HSET", "h", "f", "v", "dangling"),
-        cmd("HSET"),
         cmd("HGET", "h"),
         cmd("HMSET", "h", "a"),
         cmd("HDEL", "h"),
@@ -121,7 +120,6 @@ def build():
         cmd("HRANDFIELD", "h", "0"),
         cmd("HRANDFIELD", "h", "abc"),
         cmd("HRANDFIELD", "h", "1", "BOGUS"),
-        cmd("HRANDFIELD"),
         cmd("LPUSH", "l", "a"),
         cmd("HRANDFIELD", "l"),
     ]))

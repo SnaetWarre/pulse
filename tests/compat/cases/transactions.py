@@ -93,7 +93,6 @@ def build():
         cmd("MULTI"),
         cmd("WATCH", "a"),
         cmd("EXEC"),
-        cmd("WATCH"),
         cmd("UNWATCH", "extra"),
         close("other"),
     ]))

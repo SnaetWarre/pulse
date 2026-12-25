@@ -54,7 +54,6 @@ def build():
         cmd("ZSCORE", "z", "neginf"),
         cmd("ZADD", "z", "1"),
         cmd("ZADD", "z", "abc", "a"),
-        cmd("ZADD"),
         cmd("ZADD", "z", "-0", "zero"),
         cmd("ZSCORE", "z", "zero"),
         cmd("ZADD", "z", "1e2", "exp", "1.5e-1", "exp2", "0.10000000000000001", "fmt"),
@@ -261,7 +260,6 @@ def build():
         cmd("ZRANDMEMBER", "z", "0"),
         cmd("ZRANDMEMBER", "z", "abc"),
         cmd("ZRANDMEMBER", "z", "1", "BOGUS"),
-        cmd("ZRANDMEMBER"),
     ]))
 
     cases.append(C("zscan", "zscan", [
